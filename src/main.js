@@ -2,6 +2,7 @@
 // P1 追加：Rust 索引触发与轮询、双向链接面板、全局搜索、悬浮预览（在 editor-view 里挂）、
 // 自动保存 + 库内备份、HTML 导出、打印。
 import { selectAllStaged } from './select-all.js'
+import { normalizeAiMath } from './ai-markdown.js'
 import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
 import { createFrontmatterPanel } from './frontmatter-panel.js'
@@ -967,7 +968,9 @@ function persistAi(next) {
 // 模型产出按 markdown 解析成 ProseMirror 文档片段再插入（保结构：列表 / 代码块 /
 // 引用都还原成节点），解析失败退化为纯文本（inst.insertPlainText 已处理换行）。
 function insertAiMarkdown(inst, md, opts = {}) {
-  const text = String(md || '').trim()
+  // 模型习惯写 LaTeX 的 \(…\) / \[…\]，仓库的 tokenizer 只认 $…$ 与独占一行的 $$ 块；
+  // 不换的话整段公式原样落成字面反斜杠，用户得逐处手改（见 ai-markdown.js 顶部说明）
+  const text = normalizeAiMath(String(md || '')).trim()
   if (!text || !inst) return null
 
   const view = inst.view
