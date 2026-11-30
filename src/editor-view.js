@@ -350,15 +350,18 @@ export function createEditor(opts) {
     qdPlugin(opts.getFeatures, opts.evalQd),
     mermaidPlugin(),
     footnotePlugin(),
-    // 查找装饰的窗口化：钩子动态判虚拟（普通模式返回 null，行为与原先一致）
-    findPlugin(() =>
-      virtual
+    // 查找装饰的窗口化：钩子动态判模式（普通模式返回 null，行为与原先一致）。
+    // 源码态返回 isSource：PM 被 display:none 藏起来，它那份 inline 装饰既看不见、位置也是
+    // 纯文本偏移（PM 坐标体系外），所以那边一律不铺，高亮交给 CodeMirror 自己。
+    findPlugin(() => {
+      if (sourceMode) return { isSource: true }
+      return virtual
         ? {
             getDoc: () => virtual.doc,
             toWin: (p) => virtual.masterToWinPos(p),
           }
         : null
-    ),
+    }),
     modes.plugin,
     fold.plugin,
     // 行号装订线的全文前缀：虚拟模式行号从窗口前的估算行数续起
@@ -856,12 +859,27 @@ export function createEditor(opts) {
     isVirtual() {
       return virtual != null
     },
-    /** 查找栏钩子（main.js 建 createFindBar 时传入；函数每次调用动态判虚拟，
-     *  普通模式返回 null 走原路径）。命中/替换在 master，装饰与跳转按窗口。 */
+    /** 查找栏钩子（main.js 建 createFindBar 时传入；函数每次调用动态判模式）。
+     *  三种口径，命中坐标系各不同：
+     *   · 源码态（kind: 'source'）   → 命中是 CodeMirror 纯文本偏移，高亮 / 定位 / 替换全交给 CM
+     *   · 虚拟模式（kind: 'virtual'）→ 命中在 master，装饰与跳转按窗口
+     *   · 普通模式（null）           → 走 PM 原生路径，行为与原先逐字一致 */
     getFindHooks() {
-      return () =>
-        virtual
+      return () => {
+        if (sourceMode && src)
+          return {
+            kind: 'source',
+            getText: () => src.getDoc(),
+            getSelectionText: () => src.getSelectionText(),
+            setMarks: (matches, activeIndex) => src.setFindMarks(matches, activeIndex),
+            reveal: (from, to) => src.revealRange(from, to),
+            replace: (ranges, text) => src.replaceRanges(ranges, text),
+            collapse: () => src.collapseSelection(),
+            focus: () => src.focus(),
+          }
+        return virtual
           ? {
+              kind: 'virtual',
               getDoc: () => virtual.doc,
               toWin: (p) => virtual.masterToWinPos(p),
               jumpTo: (p) => jumpToPos(p),
@@ -875,6 +893,7 @@ export function createEditor(opts) {
               applyMasterTr: (tr) => virtual.applyMasterTr(tr),
             }
           : null
+      }
     },
     // frontmatter：读原始文本 + 解析后的对象；解析失败/非对象时降级为 {}（不抛，原文仍在 raw）
     // 源码态从 CodeMirror 全文现取 fm（原文里的 --- 块），WYSIWYG 态取 fmRaw
