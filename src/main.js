@@ -4220,13 +4220,15 @@ function registerAppCommands() {
   app('app.openFile', 'Mod-o', () => openSingleFile())
   app('app.openFolder', 'Mod-Shift-o', () => openFolder())
   // Ctrl+F = 当前文档内查找（Typora/Obsidian 语义）；全库搜索改到 Ctrl+Shift+F
+  // 源码模式同样可用：那边查的是 CodeMirror 的原文，高亮 / 定位 / 替换都走 CM
+  // （原先这里带 !editor.isSourceMode()，源码态按 Ctrl+F 一点反应都没有）
   app('app.findInDoc', 'Mod-f', () => {
-    if (editor && state.mode === 'md' && !editor.isSourceMode()) findBar && findBar.open()
+    if (editor && state.mode === 'md') findBar && findBar.open()
   })
   // Ctrl+H：打开同一查找栏，但焦点落在替换框（替换行常显）
   // mac 上 ⌘H 是系统「隐藏」的角色键，原生菜单会静默丢掉这条快捷键，故 mac 绑 ⌥⌘F
   app('app.replace', 'Mod-h', () => {
-    if (editor && state.mode === 'md' && !editor.isSourceMode()) findBar && findBar.open('replace')
+    if (editor && state.mode === 'md') findBar && findBar.open('replace')
   }, 'Mod-Alt-f')
   app('app.search', 'Mod-Shift-f', () => { setSidebar(false); els.searchInput.focus(); els.searchInput.select() })
   // 新建文件（Ctrl+N）：建到系统临时目录，不要求先开知识库；Ctrl+S / 关闭时再选保存位置

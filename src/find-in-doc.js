@@ -44,6 +44,31 @@ export function findMatches(doc, query, caseSensitive = false) {
 }
 
 /**
+ * 纯逻辑：在纯文本上收集命中区间（源码模式用；WYSIWYG 用上面的 findMatches）。
+ * 源码态看到的就是带 ** / # / ``` 的原文，命中范围按原文算才和眼睛对得上——
+ * 拿 PM doc 去查会漏掉这些标记，命中位置也换不回 CM 偏移。
+ * @param {string} text
+ * @param {string} query 查找词（空串 → 无命中）
+ * @param {boolean} caseSensitive 默认不敏感
+ * @returns {Array<{from:number,to:number}>} 文本偏移（CodeMirror 坐标）
+ */
+export function findMatchesInText(text, query, caseSensitive = false) {
+  const matches = []
+  if (!query || !text) return matches
+  const hay = caseSensitive ? text : text.toLowerCase()
+  const needle = caseSensitive ? query : query.toLowerCase()
+  if (!needle) return matches
+  let i = 0
+  for (;;) {
+    const idx = hay.indexOf(needle, i)
+    if (idx < 0) break
+    matches.push({ from: idx, to: idx + needle.length })
+    i = idx + needle.length // 不重叠，与 findMatches 同口径
+  }
+  return matches
+}
+
+/**
  * 纯逻辑：在 state 上构造一个「把给定命中替换成 replacement」的事务（可离线测）。
  * - 多个命中合并到同一个事务 = 一步撤销即可全撤回；从后往前替换避免位置串动。
  * - replacement 为空串时等价于删除该命中。
@@ -98,7 +123,11 @@ export function findPlugin(hooksRef) {
         const meta = tr.getMeta(findKey)
         if (meta) return { ...old, ...meta } // 控制器算好命中后整体覆盖
         if (!tr.docChanged) return old
-        if (hooks && hooks()) return old // 虚拟模式：master 坐标命中不随窗口平移（stale 容忍）
+        const h = hooks && hooks()
+        // 源码态：PM 的 doc 是进入源码模式那一刻的快照，这里的偏移属于 CM 文本，
+        // 拿 mapping 去平移毫无意义（PM 也没变），原样留着等控制器重算。
+        // 虚拟模式：master 坐标命中不随窗口平移（stale 容忍）。
+        if (h) return old
         // 文档被编辑：用 mapping 平移既有命中，删除导致的空命中丢弃（下次输入会重算）
         const mapped = []
         for (const m of old.matches) {
@@ -116,6 +145,9 @@ export function findPlugin(hooksRef) {
         const st = findKey.getState(state)
         if (!st || !st.matches.length) return null
         const h = hooks && hooks()
+        // 源码态：PM 是 display:none，且这里的 from/to 是 CM 文本偏移，铺给 PM 会越界。
+        // 高亮由 CodeMirror 自己那份 Decoration 承担（见 source-editor.js 的 buildFindSupport）
+        if (h && h.isSource) return null
         const decos = []
         st.matches.forEach((m, i) => {
           // 虚拟模式：master 坐标 → 窗口坐标，窗外命中不铺装饰（滚动到时由 reveal 移窗）
@@ -280,20 +312,33 @@ export function createFindBar({ view, paneEl, hooks }) {
     return st || { query: '', matches: [], activeIndex: -1, caseSensitive }
   }
 
-  // 查找范围的 doc：虚拟模式 = master doc（全篇命中），普通模式 = 编辑器 doc
+  // 当前生效的钩子（每次调用现取：进 / 出源码模式后立刻换口径，不用重建查找栏）
+  function activeHooks() {
+    return hooks && hooks()
+  }
+
+  // 查找范围的 doc：虚拟模式 = master doc（全篇命中），普通模式 = 编辑器 doc。
+  // 既有约定是「钩子非 null 且不是源码态 = 虚拟模式」（虚拟钩子历史上不带 kind 字段）。
   function scopeDoc() {
-    const h = hooks && hooks()
-    return h ? h.getDoc() : view.state.doc
+    const h = activeHooks()
+    return h && h.kind !== 'source' ? h.getDoc() : view.state.doc
   }
 
   function runFind(resetIndex) {
     const query = input.value
-    lastMatches = findMatches(scopeDoc(), query, caseSensitive)
+    const h = activeHooks()
+    // 源码态查 CodeMirror 的原文（含 ** / # / ``` 这些标记），WYSIWYG 查 PM doc
+    lastMatches =
+      h && h.kind === 'source'
+        ? findMatchesInText(h.getText(), query, caseSensitive)
+        : findMatches(scopeDoc(), query, caseSensitive)
     let idx
     if (!lastMatches.length) idx = -1
     else idx = resetIndex ? 0 : Math.min(Math.max(findState().activeIndex, 0), lastMatches.length - 1)
     setState({ query, matches: lastMatches, activeIndex: idx, caseSensitive })
     updateCount()
+    // 源码态的高亮铺在 CodeMirror 里，每次重算都要同步一次（PM 那份此时不生效）
+    if (h && h.kind === 'source') h.setMarks(lastMatches, idx)
     if (idx >= 0) reveal(idx)
   }
 
@@ -304,6 +349,9 @@ export function createFindBar({ view, paneEl, hooks }) {
     const idx = (((st.activeIndex + dir) % n) + n) % n // 回绕
     setState({ activeIndex: idx })
     updateCount()
+    // 源码态没有 PM 装饰可重绘，当前命中换色全靠这一步把 activeIndex 推给 CodeMirror
+    const h = activeHooks()
+    if (h && h.kind === 'source') h.setMarks(st.matches, idx)
     reveal(idx)
   }
 
@@ -319,9 +367,16 @@ export function createFindBar({ view, paneEl, hooks }) {
   function reveal(idx) {
     const m = findState().matches[idx]
     if (!m) return
-    const h = hooks && hooks()
+    const h = activeHooks()
+    // 源码态：位置是 CM 纯文本偏移。选中、滚动、高亮全在 CodeMirror 侧完成——
+    // PM 此刻 display:none，往它身上 setSelection / coordsAtPos 都拿不到真实几何。
+    if (h && h.kind === 'source') {
+      h.reveal(m.from, m.to)
+      return
+    }
     let from = m.from
     let to = m.to
+    // 非源码态的钩子 = 虚拟模式（历史约定：虚拟钩子不带 kind）
     if (h) {
       const f = h.toWin(m.from)
       if (f == null) {
@@ -379,7 +434,14 @@ export function createFindBar({ view, paneEl, hooks }) {
   function doReplaceOne() {
     const st = findState()
     if (st.activeIndex < 0 || !st.matches[st.activeIndex]) return
-    const h = hooks && hooks()
+    const h = activeHooks()
+    // 源码态：改 CodeMirror 的文档（进它自己的 history，Ctrl+Z 一步撤回）
+    if (h && h.kind === 'source') {
+      h.replace([st.matches[st.activeIndex]], replaceInput.value)
+      runFind(false)
+      return
+    }
+    // 走到这里的非空钩子 = 虚拟模式（源码态已在上面 return）
     if (h) {
       const tr = buildReplaceTr(h.getMasterState(), [st.matches[st.activeIndex]], replaceInput.value)
       if (tr) h.applyMasterTr(tr)
@@ -403,7 +465,14 @@ export function createFindBar({ view, paneEl, hooks }) {
         return
       }
     }
-    const h = hooks && hooks()
+    const h = activeHooks()
+    if (h && h.kind === 'source') {
+      h.replace(st.matches, replaceInput.value)
+      runFind(true)
+      h.focus && h.focus()
+      return
+    }
+    // 走到这里的非空钩子 = 虚拟模式（源码态已在上面 return）
     if (h) {
       const tr = buildReplaceTr(h.getMasterState(), st.matches, replaceInput.value)
       if (tr) h.applyMasterTr(tr)
@@ -424,9 +493,15 @@ export function createFindBar({ view, paneEl, hooks }) {
     if (replaceRow) replaceRow.style.display = focus === 'replace' ? '' : 'none'
     paneEl.addEventListener('scroll', pin)
     pin()
-    // 若编辑器有非空文本选区，用它预填查找词并立刻定位
-    const sel = view.state.selection
-    const selText = sel && !sel.empty ? view.state.doc.textBetween(sel.from, sel.to, '\n', '\n') : ''
+    // 若编辑器有非空文本选区，用它预填查找词并立刻定位（源码态取 CodeMirror 的选区）
+    const h = activeHooks()
+    let selText = ''
+    if (h && h.kind === 'source') {
+      selText = h.getSelectionText ? h.getSelectionText() : ''
+    } else {
+      const sel = view.state.selection
+      selText = sel && !sel.empty ? view.state.doc.textBetween(sel.from, sel.to, '\n', '\n') : ''
+    }
     if (selText && !/[\n\r]/.test(selText)) input.value = selText
     runFind(true)
     if (focus === 'replace') replaceInput.focus()
@@ -443,6 +518,15 @@ export function createFindBar({ view, paneEl, hooks }) {
     paneEl.removeEventListener('scroll', pin)
     lastMatches = []
     setState({ query: '', matches: [], activeIndex: -1 })
+    const h = activeHooks()
+    if (h && h.kind === 'source') {
+      // 源码态：高亮铺在 CodeMirror 里，清掉；范围选区同样收成光标（否则关栏后接着打字
+      // 会覆盖命中词，与 WYSIWYG 侧 QA GU-012 同一条），再把焦点还给编辑器
+      if (h.setMarks) h.setMarks([], -1)
+      if (h.collapse) h.collapse()
+      if (h.focus) h.focus()
+      return
+    }
     // reveal() 留下的是范围选区：不收掉的话 Esc 关栏后命中词仍是选中态，接着打字
     // 会把正文覆盖掉（QA GU-012）。收成光标再还焦点
     const sel = view.state.selection

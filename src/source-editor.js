@@ -126,6 +126,42 @@ function buildCodeHighlight(CM, isDark) {
   return CM.language.HighlightStyle.define(spec, { themeType: isDark ? 'dark' : 'light' })
 }
 
+// 查找命中装饰：源码态下的 Ctrl+F 由应用自己的查找栏驱动，高亮必须铺在 CodeMirror 里——
+// ProseMirror 在源码态是 display:none，那边铺的 inline 装饰看不见，coordsAtPos 也只能给全零
+// 矩形（这正是「按了没反应」的根因）。类名与 WYSIWYG 侧共用同一条 CSS（.nl-find-match /
+// .nl-find-match-active），两种模式的配色天然一致。
+function buildFindSupport(CM) {
+  const setFind = CM.state.StateEffect.define()
+  const field = CM.state.StateField.define({
+    create: () => CM.view.Decoration.none,
+    update(deco, tr) {
+      // 编辑时先随 changes 平移（与 WYSIWYG 侧 findPlugin 的 mapping 同口径），
+      // 重算由控制器在输入后触发一次 setFind 覆盖
+      deco = deco.map(tr.changes)
+      for (const e of tr.effects) {
+        if (!e.is(setFind)) continue
+        const { matches, activeIndex } = e.value || {}
+        const len = tr.state.doc.length
+        const ranges = []
+        for (let i = 0; i < (matches ? matches.length : 0); i++) {
+          const m = matches[i]
+          // 越界 / 空区间一律丢：这里的位置是纯文本偏移，和当时那次文档快照绑定
+          if (!m || m.from < 0 || m.from >= m.to || m.to > len) continue
+          ranges.push(
+            CM.view.Decoration.mark({
+              class: 'nl-find-match' + (i === activeIndex ? ' nl-find-match-active' : ''),
+            }).range(m.from, m.to)
+          )
+        }
+        deco = ranges.length ? CM.view.Decoration.set(ranges, true) : CM.view.Decoration.none
+      }
+      return deco
+    },
+    provide: (f) => CM.view.EditorView.decorations.from(f),
+  })
+  return { setFind, field }
+}
+
 /**
  * 创建源码编辑器（异步：首次调用会加载 CM 依赖）。
  * @param {object} cfg
@@ -140,6 +176,7 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
   let applying = false // 程序化写入标志：期间不回调 onChange（避免进入/切文件被误判为“编辑”）
   const themeComp = new CM.state.Compartment()
   const editableComp = new CM.state.Compartment() // 空态（没打开文档）时整体关掉编辑
+  const findSupport = buildFindSupport(CM)
 
   const buildExt = (isDark) => [
     buildTheme(CM, isDark, themeExtra),
@@ -165,6 +202,7 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
       CM.view.lineNumbers(),
       CM.view.EditorView.lineWrapping,
       CM.commands.history(),
+      findSupport.field,
       CM.language.bracketMatching(),
       CM.langmd.markdown({
         // 围栏代码块子语言高亮：根据 ```lang 信息串自动匹配、动态 import 对应
@@ -187,6 +225,53 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
   })
 
   const view = new CM.view.EditorView({ state: startState, parent: mountEl })
+
+  // —— 查找定位的外层滚动 ——
+  // 纵向滚动归 .nl-pane（.nl-source .cm-scroller 是 overflow:visible），CM 自己的
+  // scrollIntoView 只对 scroller 生效、在这里等于空操作。更麻烦的是 CM 虚拟化：只渲染
+  // 视口内约 50 行，命中行多半根本不在 DOM 里，量不到矩形。所以先按 lineBlockAt 的
+  // 文档坐标（未渲染行由 CM 按前后行高估算，够用）滚外层，再等 CM 量完做一次精校。
+  const PANE_MARGIN = 72
+  function paneOf() {
+    return mountEl && mountEl.closest ? mountEl.closest('.nl-pane') : null
+  }
+  function scrollPosIntoPane(pos) {
+    const pane = paneOf()
+    if (!pane) return
+    let block = null
+    try {
+      block = view.lineBlockAt(pos)
+    } catch (_) {
+      return
+    }
+    if (!block) return
+    const paneRect = pane.getBoundingClientRect()
+    const scrollerRect = view.scrollDOM.getBoundingClientRect()
+    // .cm-scroller 顶部在「窗格内容坐标系」（scrollTop 所用的那一套）里的位置
+    const base = scrollerRect.top - paneRect.top + pane.scrollTop
+    const top = base + block.top
+    const viewTop = pane.scrollTop
+    const viewBottom = viewTop + pane.clientHeight
+    // 已完整可见就不动：连续「下一个」时视图不抖
+    if (top >= viewTop + PANE_MARGIN && top + block.height <= viewBottom - PANE_MARGIN) return
+    pane.scrollTop = Math.max(0, top - PANE_MARGIN)
+    // 滚完这一帧 CM 才会渲染目标行，届时用真实矩形补一次（估算行高在多行块上会偏）
+    view.requestMeasure()
+    requestAnimationFrame(() => {
+      const p = paneOf()
+      if (!p) return
+      let c = null
+      try {
+        c = view.coordsAtPos(pos)
+      } catch (_) {
+        return
+      }
+      if (!c) return
+      const pr = p.getBoundingClientRect()
+      if (c.top < pr.top + PANE_MARGIN) p.scrollTop -= pr.top + PANE_MARGIN - c.top
+      else if (c.bottom > pr.bottom - PANE_MARGIN) p.scrollTop += c.bottom - (pr.bottom - PANE_MARGIN)
+    })
+  }
 
   return {
     setDoc(text) {
@@ -213,6 +298,51 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
     getSelection() {
       const r = view.state.selection.main
       return { from: r.from, to: r.to }
+    },
+    // —— 查找（源码态）——
+    // 位置一律是纯文本偏移（CM 坐标），与 WYSIWYG 侧的 PM 坐标是两套，互不换算：
+    // 源码里看得见的是带 ** / # 的原文，命中范围本就该按原文算。
+    setFindMarks(matches, activeIndex) {
+      view.dispatch({
+        effects: findSupport.setFind.of({
+          matches: matches || [],
+          activeIndex: activeIndex == null ? -1 : activeIndex,
+        }),
+      })
+    },
+    // 选中命中区间并滚进可视区（查找栏「下一个 / 上一个」的落点）
+    revealRange(from, to) {
+      const len = view.state.doc.length
+      const a = clampSel(from, len)
+      const b = clampSel(to == null ? from : to, len)
+      view.dispatch({ selection: { anchor: a, head: b } })
+      scrollPosIntoPane(a)
+    },
+    // 批量替换：ranges 须按 from 升序（findMatchesInText 顺序扫描天然满足），
+    // 一个事务改完，Ctrl+Z 一步撤回，与 WYSIWYG 侧「多个命中合并成一个事务」同口径
+    replaceRanges(ranges, text) {
+      if (!ranges || !ranges.length) return
+      const len = view.state.doc.length
+      const changes = []
+      for (const r of ranges) {
+        const a = clampSel(r.from, len)
+        const b = clampSel(r.to, len)
+        if (a >= b) continue
+        changes.push({ from: a, to: b, insert: String(text == null ? '' : text) })
+      }
+      if (!changes.length) return
+      view.dispatch({ changes })
+    },
+    // 查找栏打开时预填用：源码态取 CM 自己的选区，不是 PM 的
+    getSelectionText() {
+      const r = view.state.selection.main
+      return r.empty ? '' : view.state.sliceDoc(r.from, r.to)
+    },
+    // 关查找栏时把范围选区收成光标（不动视口，否则关个查找栏视图会跳一下）
+    collapseSelection() {
+      const r = view.state.selection.main
+      if (r.empty) return
+      view.dispatch({ selection: { anchor: r.from, head: r.from } })
     },
     setTheme(name) {
       view.dispatch({ effects: themeComp.reconfigure(buildExt(name !== 'light')) })
