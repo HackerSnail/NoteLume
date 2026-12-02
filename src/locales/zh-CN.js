@@ -478,6 +478,7 @@ export default {
   'status.nothingToSave': '没有可保存的文档',
   'status.saved': '已保存：{name} · {time}',
   'status.autoSaved': '自动保存：{name} · {time}',
+  'status.namedFromHeading': '已按首行标题命名为 {name}',
   'status.savedTemp': '已保存到临时目录（未选择保存位置）',
   'status.savedAs': '已另存为：{target}',
   'msg.saveAsFailed': '另存为失败：{err}',

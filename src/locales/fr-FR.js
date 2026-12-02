@@ -478,6 +478,7 @@ export default {
   'status.nothingToSave': 'Rien à enregistrer',
   'status.saved': 'Enregistré : {name} · {time}',
   'status.autoSaved': 'Enregistré auto : {name} · {time}',
+  'status.namedFromHeading': 'Nommé d’après le premier titre : {name}',
   'status.savedTemp': 'Enregistré dans le dossier temporaire (aucun emplacement choisi)',
   'status.savedAs': 'Enregistré sous : {target}',
   'msg.saveAsFailed': 'Enregistrement sous impossible : {err}',

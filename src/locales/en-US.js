@@ -479,6 +479,7 @@ export default {
   'status.nothingToSave': 'Nothing to save',
   'status.saved': 'Saved: {name} · {time}',
   'status.autoSaved': 'Auto-saved: {name} · {time}',
+  'status.namedFromHeading': 'Named after the first heading: {name}',
   'status.savedTemp': 'Saved to the temp dir (no location chosen)',
   'status.savedAs': 'Saved as: {target}',
   'msg.saveAsFailed': 'Save as failed: {err}',

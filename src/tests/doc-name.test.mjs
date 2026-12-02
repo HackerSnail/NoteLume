@@ -3,10 +3,10 @@
 //
 // 背景（群里 艺 的反馈）：新建 md 时不先问名字，写正文之后保存，希望文件名自动取首行一级标题，
 // 遇到文件名不支持的字符就删掉；检测不到标题就还按默认名，让用户手输。
-// 这里钉住「认哪个标题、怎么清洗」两件事（另存为对话框的默认名靠这两步得出）。
+// 这里钉住「认哪个标题、怎么清洗、什么时候才允许改名」三件事。
 
 import assert from 'node:assert'
-import { firstHeading, sanitizeFileName, suggestFileName } from '../doc-name.js'
+import { firstHeading, sanitizeFileName, suggestFileName, isDefaultDocName } from '../doc-name.js'
 
 let pass = 0
 let fail = 0
@@ -112,6 +112,28 @@ check('标题全是非法字符 → 也回默认名（不产生 ".md" 这种空�
 })
 check('标题带路径分隔符 → 不会意外生成子目录', () => {
   assert.equal(suggestFileName('# a/b\\c', '未命名.md'), 'abc.md')
+})
+
+console.log('isDefaultDocName：只有默认名才允许自动改名')
+check('中文默认名（带时间戳）', () => {
+  assert.equal(isDefaultDocName('未命名-20261202-140130.md', '未命名'), true)
+})
+check('中文默认名（不带时间戳）', () => {
+  assert.equal(isDefaultDocName('未命名.md', '未命名'), true)
+})
+check('用户自己起的名字不动', () => {
+  assert.equal(isDefaultDocName('项目周报.md', '未命名'), false)
+})
+check('长得像默认名的名字不算（未命名草稿）', () => {
+  assert.equal(isDefaultDocName('未命名草稿.md', '未命名'), false)
+})
+check('切过语言的老文件也认（untitled / unbenannt / sans titre）', () => {
+  assert.equal(isDefaultDocName('untitled-20260101-010101.md', '未命名'), true)
+  assert.equal(isDefaultDocName('unbenannt.md', '未命名'), true)
+  assert.equal(isDefaultDocName('sans-titre.md', '未命名'), true)
+})
+check('当前语言词由调用方传入时以它为准', () => {
+  assert.equal(isDefaultDocName('sans titre.md', 'sans titre'), true)
 })
 
 console.log(`\n${pass} 通过 / ${fail} 失败`)

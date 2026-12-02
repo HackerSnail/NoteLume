@@ -1,7 +1,9 @@
 // doc-name.js —— 从正文推导「建议文件名」（纯逻辑，无 DOM、无 Tauri）
 //
-// 用途：给「另存为」对话框预填一个默认名，省得新建文档落到磁盘时永远叫
-// 未命名-20261202-140130.md。调用点只有一处：main.js 的 saveScratchAs。
+// 用途：新建的文档还挂着默认名（未命名-20261202-140130.md）时，按首行一级标题给个名字。
+// 两个调用点：
+//   · 手动保存（另存为对话框的默认名）——见 main.js 的 saveScratchAs
+//   · 自动保存成功后把临时文件改名——见 main.js 的 autoNameScratchPane
 //
 // 口径（与用户反馈一致）：
 //   · 只认 ATX 一级标题 `# 标题`；取不到就返回空串，调用方保持默认名让用户手输。
@@ -81,4 +83,21 @@ export function suggestFileName(md, fallback = '') {
   const base = sanitizeFileName(firstHeading(md))
   if (!base) return fallback
   return base + '.md'
+}
+
+/**
+ * 判断这个名字是不是「新建文档的默认名」（未命名 / untitled / 未命名-20261202-140130）。
+ * 只有默认名才允许被自动改名：用户自己起过的名字（或已经改过一次的名字）一律不动。
+ * @param {string} name 文件名（可带 .md）
+ * @param {string} untitledWord 当前语言的「未命名」（t('doc.untitled')）
+ */
+export function isDefaultDocName(name, untitledWord = '') {
+  const base = String(name == null ? '' : name).replace(/\.md$/i, '')
+  const word = String(untitledWord || '').trim()
+  if (word) {
+    const esc = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`^${esc}(-\\d{8}-\\d{6})?$`, 'i').test(base)) return true
+  }
+  // 兜底：用户切过界面语言后，老文件的默认名还是别的语种，别当成「用户起的名」
+  return /^(未命名|untitled|unbenannt|sans[ -]titre)(-\d{8}-\d{6})?$/i.test(base)
 }

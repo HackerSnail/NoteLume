@@ -478,6 +478,7 @@ export default {
   'status.nothingToSave': 'Nichts zu speichern',
   'status.saved': 'Gespeichert: {name} · {time}',
   'status.autoSaved': 'Automatisch gespeichert: {name} · {time}',
+  'status.namedFromHeading': 'Nach der ersten Überschrift benannt: {name}',
   'status.savedTemp': 'Im Temp-Ordner gespeichert (kein Speicherort gewählt)',
   'status.savedAs': 'Gespeichert als: {target}',
   'msg.saveAsFailed': 'Speichern unter fehlgeschlagen: {err}',

@@ -7,7 +7,7 @@ import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
 import { createFrontmatterPanel } from './frontmatter-panel.js'
 import { splitFrontmatter } from './frontmatter.js'
-import { suggestFileName } from './doc-name.js'
+import { suggestFileName, isDefaultDocName } from './doc-name.js'
 import {
   pickFolder,
   pickFile,
@@ -3327,6 +3327,63 @@ function cssEscape(s) {
   return (window.CSS && CSS.escape && CSS.escape(s)) || s.replace(/["\\]/g, '\\$&')
 }
 
+/**
+ * 新建未定落的临时文档（未命名-20261202-140130.md）在内容落盘后跟一次名字：
+ * 首行有一级标题就改名成标题（文件名不支持的字符删掉、同名加序号），没有就保持默认名。
+ *
+ * 为什么放在保存之后：这需求落在「保存」这个动作上，不能等用户去按另存为——
+ * 开着自动保存的人根本不会按，文件名就永远是「未命名-时间戳」。写盘先完成再改名，
+ * 改名失败最多是名字没跟上，正文一定已经在磁盘上。
+ *
+ * 只在「名字还是默认名」时才动：改过一次就不再跟，用户后面改标题不会把文件满盘搬。
+ * 自动保存也走这条路，所以这里不弹框、失败静默（临时文件，下次保存还会再试）。
+ */
+async function autoNameScratchPane(paneId, md) {
+  const ctx = paneCtx(paneId)
+  if (!ctx.scratch || !ctx.vaultRoot || !ctx.rel) return
+  const oldRel = ctx.rel
+  const oldName = baseName(oldRel)
+  if (!isDefaultDocName(oldName, t('doc.untitled'))) return
+  const want = suggestFileName(md, '') // 取不到 H1 是空串：保持默认名，让用户存的时候自己输
+  if (!want) return
+  const dirRel = parentOf(oldRel)
+  const stem = want.replace(/\.md$/i, '')
+  for (let i = 1; i <= 5; i++) {
+    const name = (i === 1 ? stem : stem + '-' + i) + '.md'
+    if (name === oldName) return
+    const to = joinRel(dirRel, name)
+    try {
+      await renameItem(ctx.vaultRoot, oldRel, to)
+    } catch (_) {
+      continue // 重名（或目标已存在）：换个序号再试，最多 5 次
+    }
+    remapScratchRename(oldRel, to)
+    // 索引跟着换：先摘旧路径再按新路径入库，免得搜索里留一条打不开的记录
+    try { await removeIndexDoc(oldRel) } catch (_) {}
+    try { await updateIndexDoc(to, md) } catch (_) {}
+    setStatus(t('status.namedFromHeading', { name }))
+    return
+  }
+}
+
+// 临时文档改名后的指针同步：所有窗格里指着这个文件的上下文与标签都换到新 rel。
+// 分栏下同一篇可能开在两个窗格，只更焦点窗格会留下一条写旧路径的上下文。
+function remapScratchRename(from, to) {
+  for (const id of paneIds(panes.tree)) {
+    const c = panes.ctx.get(id)
+    if (!c || c.rel !== from) continue
+    c.rel = to
+    const strip = panes.strips.get(id)
+    const act = strip && strip.tabs.active()
+    if (act && act.rel === from) strip.tabs.update(act.id, { rel: to })
+  }
+  if (state.currentFile === from) {
+    state.currentFile = to
+    if (els.filename) els.filename.textContent = to
+  }
+  highlightActiveFile()
+}
+
 // —— 打开/切换文档 ——
 // 兼容入口：文件树 / wikilink / 搜索 / 命令面板 / 最近打开都经它落焦点窗格。
 // preview = true 是预览入口（拖入打开 / 单实例二次唤起），false 是固定入口（文件树 / 其余全部）。
@@ -3525,6 +3582,9 @@ async function savePane(paneId, manual = true) {
       }
       // 备份：手动保存一定做一次；自动保存受间隔约束（在 scheduleAutosave 里）
       await maybeBackup(snap.root, snap.rel, md, manual)
+      // 新建未定落的临时文档：正文已安全落盘，再把临时文件名对齐到首行标题。
+      // 只有文档没被换掉（sameDoc）才动，否则改的是别人家的文件名
+      if (cur.scratch && sameDoc) await autoNameScratchPane(paneId, md)
       if (snapshotPanel && manual && paneId === panes.focused) snapshotPanel.refresh()
       if (gitPanel && manual && paneId === panes.focused) gitPanel.refresh()
     } catch (e) {
