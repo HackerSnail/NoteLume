@@ -477,11 +477,14 @@ tokenizer.use(footnote)
 // 对未知 token 跳过，编辑器会丢字，故不能用那个插件（见 emoji-text.js 头注）
 mountEmojiRenderer(tokenizer)
 
-// 图片整体位置的落盘语法：真 HTML <img align="…">，这样浏览器 / Typora / Obsidian 都直接认；
-// data-* 只给本项目回读 width / embed，其他工具忽略。html:false 下行内 HTML 本会按文本处理，
-// 故在 html_inline 前只截获「带 align 的 img」，其余 HTML 保持原行为。
+// 行内 <img> 一律解析成图片节点：
+// ① 图片整体位置的落盘语法就是真 HTML `<img align="…">`（浏览器 / Typora / Obsidian 都直接认，
+//    data-* 只给本项目回读 width / embed，其他工具忽略），得能读回来；
+// ② 主 tokenizer 是 html:false，行内 HTML 本会原样当文本。表格单元格从网页 / Word / 飞书复制进来
+//    的 `<img src="…">` 因此一直显示成源码文字（其他编辑器直接出图），与「所写即所得」不符。
+// 故在 html_inline 前截获 <img>：带不带 align 都收，其余行内 HTML 保持原行为。
 const IMG_ATTR_RE = /\b([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g
-tokenizer.inline.ruler.before('html_inline', 'nl_aligned_image', (state, silent) => {
+tokenizer.inline.ruler.before('html_inline', 'nl_html_image', (state, silent) => {
   const src = state.src
   const pos = state.pos
   if (src.charCodeAt(pos) !== 0x3c /* < */) return false
@@ -495,16 +498,17 @@ tokenizer.inline.ruler.before('html_inline', 'nl_aligned_image', (state, silent)
     attrs[key] = state.md.utils.unescapeAll(am[2] != null ? am[2] : am[3] != null ? am[3] : am[4] || '')
   }
   const align = normalizeBlockAlign(attrs.align || attrs['data-align'])
-  if (!align || !attrs.src) return false // 无 align 的 <img> 交回原规则，不改既有行为
+  if (!attrs.src) return false // 无 src 的 <img>（占位/懒加载壳）交回原规则，保持为文本
   const styleM = /width\s*:\s*([^;]+)/i.exec(attrs.style || '')
-  const w = pxNum(attrs['data-width']) || pxNum(styleM && styleM[1])
+  // width 三种来源：本项目写的 data-width、原生 width 属性（网页复制最常见）、行内 style
+  const w = pxNum(attrs['data-width']) || pxNum(attrs.width) || pxNum(styleM && styleM[1])
   const href = state.md.normalizeLink(attrs.src)
   if (!state.md.validateLink(href)) return false
   if (!silent) {
     const token = state.push('image', 'img', 0)
     token.content = attrs.alt || ''
     token.attrSet('src', href)
-    token.attrSet('align', align)
+    if (align) token.attrSet('align', align)
     if (attrs.title) token.attrSet('title', attrs.title)
     if (w) token.attrSet('width', String(w))
     if (attrs['data-embed'] === '1') token.attrSet('embed', '1')
