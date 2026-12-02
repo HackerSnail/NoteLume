@@ -664,9 +664,35 @@ body {
   width: var(--nl-side-w, 280px);
   /* 层级靠底色差区分（--bg-panel 比编辑区深/浅一档），不画硬边框 */
   background: var(--bg-panel);
-  overflow-y: auto;
+  /* 外框定高、内层滚动（与右栏 .inspector → #insp-body 同一套结构）。
+     整栏当滚动容器的话，滚文件树 / 大纲会把「文件 · 大纲」页签和搜索框一起
+     带出视野，用户滚到一半就找不到页签了 */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: 10px;
   flex-shrink: 0;
+}
+/* 栏内唯一面板撑满整栏；.panel 的底部间距在这里没有意义 */
+.sidebar > .panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  margin-bottom: 0;
+}
+/* 固定头：页签 / 搜索框 / 搜索结果不参与滚动 */
+.sidebar .side-tabs,
+.sidebar .search-box,
+.sidebar #search-results {
+  flex: 0 0 auto;
+}
+/* 列表自身滚动 */
+.sidebar #filetree,
+.sidebar #outline {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 /* 栏宽分隔条：按住直接拖（不借按钮/弹窗），双击回默认宽；宽度写进 .body 的 CSS 变量 */
 .nl-gutter {
@@ -946,6 +972,11 @@ details.panel[open] > summary::before {
   padding: 0 2px 6px 2px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 4px;
+  /* 层级档位常驻：大纲行滚动时工具条钉在顶端（滚动容器是 #outline 自己） */
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-panel);
 }
 .outline-toolbar button {
   background: transparent;

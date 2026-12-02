@@ -42,6 +42,7 @@
     "test:empty-context-menu": "node tests/empty-context-menu.test.mjs",
     "test:app-name": "node tests/app-name.test.mjs",
     "test:drag-region-cursor": "node tests/drag-region-cursor.test.mjs",
+    "test:sidebar-pinned-header": "node tests/sidebar-pinned-header.test.mjs",
     "test:split-source": "node tests/split-source.test.mjs",
 
     "test:slides-export": "node tests/slides-export.test.mjs",
@@ -78,6 +79,7 @@
     "test:clip-report": "node tests/clip-report.test.mjs",
     "test:clip-notice": "node tests/clip-notice.test.mjs",
     "test:ai-tasks": "node tests/ai-tasks.test.mjs",
+    "test:ai-markdown": "node tests/ai-markdown.test.mjs",
     "test:ai-agent": "node tests/ai-agent.test.mjs",
     "test:ai-agent-dom": "node tests/ai-agent-dom.test.mjs",
     "test:ai-panel-error": "node tests/ai-panel-error.test.mjs",
