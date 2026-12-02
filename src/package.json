@@ -99,6 +99,7 @@
     "test:ai-data-flow": "node tests/ai-data-flow.test.mjs",
     "test:outline-rail": "node tests/outline-rail.test.mjs",
     "test:outline-rail-dom": "node tests/outline-rail-dom.test.mjs",
+    "test:doc-name": "node tests/doc-name.test.mjs",
     "audit:osv": "node tools/osv-audit.mjs"
 
   },

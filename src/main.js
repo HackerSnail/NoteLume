@@ -7,6 +7,7 @@ import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
 import { createFrontmatterPanel } from './frontmatter-panel.js'
 import { splitFrontmatter } from './frontmatter.js'
+import { suggestFileName } from './doc-name.js'
 import {
   pickFolder,
   pickFile,
@@ -3275,7 +3276,10 @@ async function saveScratchAs() {
   try {
     const md = editor.getMarkdown()
     const version = editor.getVersion ? editor.getVersion() : 0
-    const abs = await pickSaveAs(state.currentFile || t('doc.untitledMd'))
+    // 另存为对话框的默认名：首行有一级标题就用它（删掉文件名不支持的字符），
+    // 没有标题就还是「未命名-时间戳」，让用户自己输——不猜、不硬编
+    const fallbackName = state.currentFile || t('doc.untitledMd')
+    const abs = await pickSaveAs(suggestFileName(md, fallbackName))
     if (!abs) {
       setStatus(t('status.saveCanceled'))
       return false
