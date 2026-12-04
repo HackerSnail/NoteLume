@@ -172,7 +172,7 @@ function toHex6(v) {
  * @param {(msg: string) => void} deps.setStatus
  */
 export function createAppearanceSettings(deps) {
-  const { getAppearance, apply, flush, setStatus, getFeatures, setFeature } = deps
+  const { getAppearance, apply, flush, setStatus, getFeatures, setFeature, getRailSide, setRailSide } = deps
   let overlay = null
   let bodyEl = null
   let offLocale = null
@@ -425,6 +425,34 @@ export function createAppearanceSettings(deps) {
     hint('ap.splitHint')
   }
 
+  // 正文侧边大纲悬浮条（outline-rail.js）：位置存 localStorage，不进 settings.json
+  // ——纯界面口味，坏了大不了回默认，不牵连文档与其它设置
+  function renderRail() {
+    if (!getRailSide || !setRailSide) return
+    const row = document.createElement('div')
+    row.className = 'nl-ap-row'
+
+    const label = document.createElement('span')
+    label.className = 'nl-ap-label'
+    label.textContent = t('ap.rail')
+    row.appendChild(label)
+
+    const sel = document.createElement('select')
+    // 三选一的下拉不该像字体那样拉满整行（字体是栈名，长）
+    sel.className = 'nl-ap-select nl-ap-select-short'
+    sel.setAttribute('aria-label', t('ap.rail'))
+    for (const v of ['left', 'right', 'off']) {
+      const opt = document.createElement('option')
+      opt.value = v
+      opt.textContent = t('rail.' + v)
+      sel.appendChild(opt)
+    }
+    sel.value = getRailSide()
+    sel.addEventListener('change', () => setRailSide(sel.value))
+    row.appendChild(sel)
+    bodyEl.appendChild(row)
+  }
+
   // 功能开关（feature-flags）：全部关闭即标准模式，关掉的只是显示 / 输出层增强，源文件不变。
   // 改动经 setFeature 落 settings.json 并广播各编辑器重扫装饰。
   const FEATURE_ROWS = [
@@ -488,6 +516,9 @@ export function createAppearanceSettings(deps) {
     hint('ap.wrapHint')
     section('ap.split')
     renderSplit()
+    section('ap.rail')
+    renderRail()
+    hint('ap.railHint')
     section('ap.features')
     renderFeatures()
   }
