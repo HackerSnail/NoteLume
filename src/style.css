@@ -1658,6 +1658,10 @@ details.panel[open] > summary::before {
   flex: 1;
   min-width: 0;
 }
+.nl-ap-select-short {
+  flex: 0 0 auto;
+  width: 128px;
+}
 .nl-ap-val {
   flex: none;
   min-width: 72px;
@@ -6292,4 +6296,211 @@ html.nl-dragging * {
 .nl-ai-pop-foot .nl-ks-btn:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+/* —— 正文侧边大纲悬浮条（outline-rail.js）——
+   不占栏位：左栏停在「文件」、甚至整栏收起只看正文时，大纲仍在正文两侧的空白里，
+   宽屏时正好补上两边的空。紧凑态是一列短横（层级只看长短，同一基线对齐），
+   鼠标移到这条上才展开成带标题文字的列表，面板上的 📌 可固定。 */
+.nl-rail {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 6;
+  width: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.nl-rail[hidden] {
+  display: none;
+}
+.nl-rail-ticks {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  align-items: flex-start;
+  transition: opacity 0.12s ease;
+}
+.nl-rail[data-side='right'] .nl-rail-ticks {
+  align-items: flex-end;
+}
+/* 条本身：同一基线（左侧 rail 左对齐、右侧 rail 右对齐），层级只靠长短区分，
+   一级最长、每深一级短 6px —— 设计稿里就是这样「一眼看出深浅」 */
+.nl-rail-tick {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 3px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.nl-rail[data-side='right'] .nl-rail-tick {
+  justify-content: flex-end;
+}
+.nl-rail-bar {
+  display: block;
+  width: max(8px, calc(26px - (var(--lv, 1) - 1) * 6px));
+  height: 2px;
+  border-radius: 1px;
+  background: var(--muted);
+  opacity: 0.42;
+  transition: width 0.16s ease, opacity 0.16s ease, background-color 0.16s ease;
+}
+.nl-rail-tick:hover .nl-rail-bar {
+  opacity: 0.8;
+}
+/* 当前小节：蓝色长横。宽度加长 4px，正好是设计稿里「短横变长横」 */
+.nl-rail-tick.active .nl-rail-bar {
+  width: max(12px, calc(30px - (var(--lv, 1) - 1) * 6px));
+  height: 3px;
+  background: var(--accent);
+  opacity: 1;
+}
+.nl-rail-gap {
+  display: block;
+  width: 100%;
+  height: 8px;
+  font-size: 9px;
+  line-height: 8px;
+  color: var(--muted);
+  opacity: 0.5;
+  text-align: center;
+  user-select: none;
+}
+.nl-rail[data-side='right'] .nl-rail-gap {
+  text-align: right;
+  padding-right: 2px;
+}
+.nl-rail-tick:focus-visible,
+.nl-rail-item:focus-visible,
+.nl-rail-pin:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* 展开面板：从条上「长出来」。left/right 两个方向各自朝正文里侧展开 */
+.nl-rail-panel {
+  position: absolute;
+  top: 50%;
+  width: 252px;
+  max-height: 58vh;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  /* 用比正文深一档的底色：暗色主题下与正文同色会糊成一片，只靠阴影分不开 */
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-50%) scale(0.98);
+  transform-origin: left center;
+  transition: opacity 0.14s ease, transform 0.16s ease, visibility 0s linear 0.16s;
+}
+.nl-rail[data-side='left'] .nl-rail-panel {
+  /* 向内咬 8px：鼠标从条上滑进面板不会穿过空隙，展开不会闪 */
+  left: calc(100% - 8px);
+}
+.nl-rail[data-side='right'] .nl-rail-panel {
+  right: calc(100% - 8px);
+  transform-origin: right center;
+}
+.nl-rail:hover .nl-rail-panel,
+.nl-rail.pinned .nl-rail-panel {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(-50%) scale(1);
+  transition-delay: 0s;
+}
+/* 展开时短横让位（仍占布局，panel 是绝对定位不受影响） */
+.nl-rail:hover .nl-rail-ticks,
+.nl-rail.pinned .nl-rail-ticks {
+  opacity: 0;
+}
+:root[data-theme='dark'] .nl-rail-panel,
+:root[data-theme='vampire'] .nl-rail-panel {
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+.nl-rail-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 6px 6px;
+}
+.nl-rail-title {
+  flex: 1;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+.nl-rail-pin {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.nl-rail-pin:hover {
+  background: var(--hover);
+  color: var(--fg);
+}
+.nl-rail.pinned .nl-rail-pin {
+  color: var(--accent);
+}
+.nl-rail-pin .nl-ico {
+  width: 14px;
+  height: 14px;
+}
+.nl-rail-list {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 2px 0;
+}
+.nl-rail-item {
+  display: block;
+  width: 100%;
+  padding: 3px 8px 3px calc(9px + (var(--lv, 1) - 1) * 14px);
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  text-align: start;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  position: relative;
+}
+.nl-rail-item:hover {
+  background: var(--hover);
+}
+.nl-rail-item.active {
+  color: var(--accent);
+  font-weight: 500;
+}
+/* 当前条目的左侧小竖条：钉在面板左沿，不跟着层级缩进走 */
+.nl-rail-item.active::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 12px;
+  border-radius: 1px;
+  background: var(--accent);
 }

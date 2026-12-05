@@ -140,6 +140,7 @@ import { createSettingsStore } from './settings-store.js'
 import { t, getLocale, setLocale, applyStaticDom, onLocaleChange, localeName } from './i18n.js'
 import { LOCALES } from './locales/index.js'
 import { analyzeOutline, hiddenRows } from './outline-tree.js'
+import { createOutlineRail, normalizeRailSide } from './outline-rail.js'
 import { sanitizeHtml } from './html-sanitize.js'
 import MarkdownIt from 'markdown-it'
 import { tempDir, join } from '@tauri-apps/api/path'
@@ -728,6 +729,7 @@ let outlineItems = []
 let outlineCollapsed = new Set()
 let outlineFoldDoc
 function renderOutline() {
+  if (outlineRail) outlineRail.sync() // 侧栏大纲与正文侧边悬浮条同源，一次刷新两处
   const ol = els.outline
   if (!ol) return
   const rows = analyzeOutline(outlineItems)
@@ -789,6 +791,58 @@ function renderOutline() {
     ol.appendChild(row)
   })
   syncOutlineTab(outlineItems.length > 0)
+}
+
+// —— 正文侧边的大纲悬浮条（outline-rail.js）——
+// 与左栏「大纲」页签同源：侧栏停在「文件」或整栏收起时，正文两侧仍能看到大纲。
+// 位置偏好（左 / 右 / 关）存 localStorage —— 纯界面口味，与左栏大纲档位同一口径，
+// 不进 settings.json：写坏了大不了回默认，不牵连文档与其它设置。
+const RAIL_KEY = 'nl-outline-rail'
+let outlineRail = null
+
+function railSide() {
+  try {
+    return normalizeRailSide(localStorage.getItem(RAIL_KEY))
+  } catch (e) {
+    return 'left' // 隐私模式读不到：本次按默认走
+  }
+}
+
+/** 当前焦点窗格的滚动容器：悬浮条贴着它的正文框定位（分栏后各格都能用） */
+function focusedPaneEl() {
+  const el = document.querySelector('.nl-pane[data-pane-id="' + panes.focused + '"]')
+  return el || els.editorPane
+}
+
+function setRailSide(side) {
+  const next = normalizeRailSide(side)
+  try {
+    localStorage.setItem(RAIL_KEY, next)
+  } catch (e) {
+    /* 隐私模式：本次会话生效即可 */
+  }
+  if (outlineRail) outlineRail.setSide()
+  // 报实际位置：选了左侧但左边被行号占着、自动换到右边时，别让提示跟用户撒个谎
+  const shown = outlineRail ? outlineRail.visibleSide() : ''
+  setStatus(t('status.railSide', { side: t('rail.' + (shown || next)) }))
+}
+
+function mountOutlineRail() {
+  outlineRail = createOutlineRail({
+    host: els.editorPane,
+    getPaneEl: focusedPaneEl,
+    getItems: () => outlineItems,
+    // 源码模式下 ProseMirror 被 display:none 藏着，posAtCoords 量出来的是零矩形，
+    // 算出来的「当前章节」全是错的——不如不更新，保留切模式前的位置
+    getView: () => (editor && !editor.isSourceMode() && editor.view) || null,
+    // 源码模式整条收起（见 outline-rail.js 里 sync 的注释）
+    isSourceMode: () => !!(editor && editor.isSourceMode()),
+    jumpTo: (pos) => {
+      if (editor) editor.jumpToPos(pos)
+    },
+    getSide: railSide,
+  })
+  outlineRail.sync()
 }
 
 // 自动保存开关的唯一入口：复选框与命令注册表（含 mac 菜单勾选项）都走这里
@@ -877,6 +931,7 @@ async function toggleSourceMode() {
   if (els.btnSource) els.btnSource.classList.toggle('active', on)
 
   syncFmtBars()
+  if (outlineRail) outlineRail.sync() // 源码模式收起悬浮条，切回来再出现
   setStatus(on ? t('status.sourceOn') : t('status.sourceOff'))
 }
 
@@ -4318,6 +4373,11 @@ function registerAppCommands() {
   app('app.focusMode', 'Mod-Shift-`', () => toggleFocusMode())
   app('app.typewriterMode', 'Mod-Shift-t', () => toggleTypewriterMode())
   app('app.toggleSidebar', 'Mod-Shift-s', () => toggleSidebar())
+  // 正文侧边大纲悬浮条：左 → 右 → 关 三档循环（与设置-外观里的选择同一份状态）
+  app('app.outlineRail', null, () => {
+    const cur = railSide()
+    setRailSide(cur === 'left' ? 'right' : cur === 'right' ? 'off' : 'left')
+  })
   // 检查器改到 Ctrl+Shift+B：Ctrl+Shift+I 让给「插入图片」
   app('app.toggleInspector', 'Mod-Shift-b', () => toggleInspector())
   // 以下原先只挂在窗口内的平铺菜单里：入注册表后 mac 原生菜单与 win/linux 菜单条都直接取用（一处定义，多处消费）
@@ -5043,6 +5103,7 @@ async function focusPaneUi(paneId) {
   panes.focused = paneId
   await syncFocusedEditor()
   updatePaneChrome() // 焦点环跟着焦点走：打印只打焦点窗格，环留在旧窗格会误导
+  if (outlineRail) outlineRail.sync() // 悬浮条跟着焦点窗格挪位置、换文档
   const inst = panes.editors.get(paneId)
   if (inst) inst.focus()
 }
@@ -5575,6 +5636,7 @@ async function boot() {
   hlBar = panes.hlBars.get(panes.focused) || null
   await syncFocusedEditor() // 焦点可能不是首窗格：els.editor 等挂载点指针跟着焦点走
   updatePaneChrome()
+  mountOutlineRail() // 正文侧边大纲悬浮条：窗格与焦点都就位后再挂，首次定位才准
   // 上次会话里文件夹是被当库打开的：先把目录树铺回来，标签里的文档随后装载。
   // 只在 folderVault 为真时铺——单文件打开记住的根不该在重启后摊成整个文件夹。
   const wsBoot = settingsStore.get().workspace || {}
@@ -5749,6 +5811,8 @@ async function boot() {
       setFeature(settingsStore, key, val)
       refreshFeatureFlags()
     },
+    getRailSide: railSide,
+    setRailSide,
   })
   // 「网页剪藏」：设置写 settings.json 的 clip 段，「保存」时经 clip_server_apply
   // 让 Rust 侧停旧起新本地 HTTP 服务；面板关着时服务照常运行
