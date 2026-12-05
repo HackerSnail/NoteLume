@@ -835,6 +835,8 @@ function mountOutlineRail() {
     // 源码模式下 ProseMirror 被 display:none 藏着，posAtCoords 量出来的是零矩形，
     // 算出来的「当前章节」全是错的——不如不更新，保留切模式前的位置
     getView: () => (editor && !editor.isSourceMode() && editor.view) || null,
+    // 源码模式整条收起（见 outline-rail.js 里 sync 的注释）
+    isSourceMode: () => !!(editor && editor.isSourceMode()),
     jumpTo: (pos) => {
       if (editor) editor.jumpToPos(pos)
     },
@@ -929,6 +931,7 @@ async function toggleSourceMode() {
   if (els.btnSource) els.btnSource.classList.toggle('active', on)
 
   syncFmtBars()
+  if (outlineRail) outlineRail.sync() // 源码模式收起悬浮条，切回来再出现
   setStatus(on ? t('status.sourceOn') : t('status.sourceOff'))
 }
 

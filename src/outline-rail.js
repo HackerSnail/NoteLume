@@ -29,13 +29,19 @@ export function activeIndex(items, pos) {
   const list = Array.isArray(items) ? items : []
   const p0 = Number(pos)
   if (!list.length || !Number.isFinite(p0)) return -1
+  const posOf = (it) => (it == null ? NaN : Number(it.pos))
   let lo = 0
   let hi = list.length - 1
   let ans = -1
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
-    const p = Number(list[mid] && list[mid].pos)
-    if (Number.isFinite(p) && p <= p0) {
+    const p = posOf(list[mid])
+    if (!Number.isFinite(p)) {
+      // 脏数据里真出现过 null / undefined 成员：取不到 pos 就不知道往哪半边收，
+      // 二分到此为止，退回线性扫一遍（正常数据走不到这里，代价可以忽略）
+      return lastAtOrBefore(list, p0, posOf)
+    }
+    if (p <= p0) {
       ans = mid
       lo = mid + 1
     } else {
@@ -43,6 +49,46 @@ export function activeIndex(items, pos) {
     }
   }
   return ans
+}
+
+function lastAtOrBefore(list, p0, posOf) {
+  let ans = -1
+  for (let i = 0; i < list.length; i++) {
+    const p = posOf(list[i])
+    if (Number.isFinite(p) && p <= p0) ans = i
+  }
+  return ans
+}
+
+/**
+ * 这条该放哪一侧、x 落在哪（坐标都相对 host 左上角）。纯计算，方便单测。
+ * 规则：优先用户选的那侧；那侧留白不够就换到另一侧；两侧都挤不下返回 null（调用方隐藏）。
+ * @param {object} g
+ * @param {'left'|'right'} g.side 用户选的位置
+ * @param {number} g.hostLeft host 左边
+ * @param {number} g.paneLeft / g.paneRight 窗格左右边界（不给出去）
+ * @param {number} g.contentLeft / g.contentRight 正文框左右边界
+ * @param {number} g.padLeft / g.padRight 正文框内边距（纯空白，可占用）
+ * @param {boolean} g.hasGutter 左侧是否有行号装订线（占着那边距，不能占）
+ * @param {number} g.railW / g.gap 条宽与离文字的最小间距
+ * @returns {{side:'left'|'right', x:number}|null}
+ */
+export function railPlacement(g) {
+  const minX = g.paneLeft - g.hostLeft + 2
+  const maxX = g.paneRight - g.hostLeft - g.railW - 2
+  const padL = g.hasGutter ? 0 : Number(g.padLeft) || 0
+  const padR = Number(g.padRight) || 0
+  const xLeft = g.contentLeft - g.hostLeft + padL - g.gap - g.railW // 右端离文字 gap
+  const xRight = g.contentRight - g.hostLeft - padR + g.gap
+  const fitLeft = xLeft >= minX
+  const fitRight = xRight <= maxX
+  const want = g.side === 'right' ? 'right' : 'left'
+  if (want === 'left' && fitLeft) return { side: 'left', x: xLeft }
+  if (want === 'right' && fitRight) return { side: 'right', x: xRight }
+  // 首选那侧没空间：换到有空间的一侧，比直接消失有用
+  if (fitLeft) return { side: 'left', x: xLeft }
+  if (fitRight) return { side: 'right', x: xRight }
+  return null
 }
 
 /**
@@ -102,9 +148,10 @@ const PIN_KEY = 'nl-outline-rail-pin'
  * @param {() => object|null} deps.getView 当前窗格 ProseMirror 视图（用于算当前章节）
  * @param {(pos:number) => void} deps.jumpTo 点条目跳转
  * @param {() => string} deps.getSide 当前位置（'left'|'right'|'off'）
+ * @param {() => boolean} [deps.isSourceMode] 是否在源码模式（那时整条隐藏）
  */
 export function createOutlineRail(deps) {
-  const { host, getPaneEl, getItems, getView, jumpTo, getSide } = deps
+  const { host, getPaneEl, getItems, getView, jumpTo, getSide, isSourceMode } = deps
   if (!host) return { sync() {}, setSide() {}, destroy() {} }
 
   const rail = document.createElement('div')
@@ -289,10 +336,11 @@ export function createOutlineRail(deps) {
   }
 
   /**
-   * 定位：优先贴正文框外侧的留白；留白不够就占用正文自己的左右内边距
-   * （那是纯空白，压不到字）。行号装订线占着左边距，开了行号时左侧视为没空间。
-   * 两侧都挤不下（窗口太窄）返回 false，调用方隐藏——设计口径是「利用横屏两侧
-   * 太空的空间」，硬挤会压到行号或首字，不如不显示。
+   * 定位：量一遍几何，丢给 railPlacement 算。
+   * 留白不够时允许占用正文自己的左右内边距（那是纯空白，压不到字）；
+   * 行号装订线占着左边距，开了行号时左侧视为没空间。
+   * 两侧都挤不下就返回 false，调用方隐藏——设计口径是「利用横屏两侧太空的空间」，
+   * 硬挤会压到行号或首字，不如不显示。
    * @returns {boolean} 是否放得下
    */
   function layout() {
@@ -301,49 +349,37 @@ export function createOutlineRail(deps) {
     const hostRect = host.getBoundingClientRect()
     const paneRect = paneEl.getBoundingClientRect()
     const contentEl = paneEl.querySelector('.editor') || paneEl
-    const contentRect = contentEl.getBoundingClientRect()
     if (!paneRect.width) return false
+    const contentRect = contentEl.getBoundingClientRect()
     const cs = getComputedStyle(contentEl)
-    const hasGutter = contentEl.classList.contains('nl-has-gutter')
-    // 行号画在左边距里（宽 44），这块不算可用空白
-    const padL = hasGutter ? 0 : parseFloat(cs.paddingLeft) || 0
-    const padR = parseFloat(cs.paddingRight) || 0
-    const base = contentRect.left - hostRect.left
-    const minX = paneRect.left - hostRect.left + 2
-    const maxX = paneRect.right - hostRect.left - RAIL_W - 2
-    const xLeft = base + padL - GAP - RAIL_W // 右端离文字 GAP
-    const xRight = contentRect.right - hostRect.left - padR + GAP
-    const fitLeft = xLeft >= minX
-    const fitRight = xRight <= maxX
-    const want = getSide ? getSide() : 'left'
-    let side = null
-    let x = null
-    if (want === 'left' && fitLeft) {
-      side = 'left'
-      x = xLeft
-    } else if (want === 'right' && fitRight) {
-      side = 'right'
-      x = xRight
-    } else if (fitLeft) {
-      // 首选那侧没空间：换到有空间的一侧，比直接消失有用
-      side = 'left'
-      x = xLeft
-    } else if (fitRight) {
-      side = 'right'
-      x = xRight
-    } else {
-      return false
-    }
-    rail.dataset.side = side
-    rail.style.left = Math.round(x) + 'px'
+    const place = railPlacement({
+      side: getSide ? getSide() : 'left',
+      hostLeft: hostRect.left,
+      paneLeft: paneRect.left,
+      paneRight: paneRect.right,
+      contentLeft: contentRect.left,
+      contentRight: contentRect.right,
+      padLeft: parseFloat(cs.paddingLeft),
+      padRight: parseFloat(cs.paddingRight),
+      hasGutter: contentEl.classList.contains('nl-has-gutter'),
+      railW: RAIL_W,
+      gap: GAP,
+    })
+    if (!place) return false
+    rail.dataset.side = place.side
+    rail.style.left = Math.round(place.x) + 'px'
     return true
   }
 
-  /** 数据 / 位置 / 主题变化后整体重画 */
+  /** 数据 / 位置 / 主题 / 编辑模式变化后整体重画 */
   function sync() {
     const side = getSide ? getSide() : 'left'
     const items = getItems() || []
-    const show = side !== 'off' && items.length >= 2
+    // 源码模式不出现：那时滚动的是 CodeMirror 的 .cm-scroller，标题位置是行号一套坐标，
+    // 而跳转还是走 ProseMirror（被 display:none 藏着），亮着一条不会动、点也不跳的东西，
+    // 不如整条收起来
+    const inSource = !!(isSourceMode && isSourceMode())
+    const show = side !== 'off' && !inSource && items.length >= 2
     if (!show) {
       rail.hidden = true
       ticks.innerHTML = ''
@@ -368,19 +404,35 @@ export function createOutlineRail(deps) {
     sync()
   }
 
-  // 滚动（任一窗格）与尺寸变化都要重算：滚动改当前章节，尺寸改左右定位
+  // 滚动与尺寸变化都要重算：滚动改当前章节，尺寸改左右定位。
+  // 滚动容器不一定是 .nl-pane 本身——源码模式滚的是里面 CodeMirror 的 .cm-scroller，
+  // 长文档某些布局下也可能是 .editor；只认 .nl-pane 的话高亮就不跟着走了。
+  // 改成「滚的是本窗格自己或它内部任何元素都算」。
   const onScroll = (e) => {
-    if (!rail.hidden && e.target && e.target.classList && e.target.classList.contains('nl-pane')) schedulePaint()
+    if (rail.hidden) return
+    const t = e.target
+    const paneEl = getPaneEl && getPaneEl()
+    if (!paneEl || !t || t.nodeType !== 1) return
+    if (t !== paneEl && !paneEl.contains(t)) return
+    schedulePaint()
   }
   document.addEventListener('scroll', onScroll, true)
-  // 尺寸变了要整条重算：不仅是挪位置——先前因两侧没留白而隐藏的，窗口拉宽后要回来
+  // 尺寸变了要整条重算：不仅是挪位置——先前因两侧没留白而隐藏的，窗口拉宽后要回来。
+  // 拖窗口 / 拖分隔条会连发几十次 resize，走 rAF 合并到一帧，免得每来一次就重排一遍列表
+  let syncRaf = 0
+  function scheduleSync() {
+    if (syncRaf) return
+    syncRaf = requestAnimationFrame(() => {
+      syncRaf = 0
+      sync()
+    })
+  }
   let ro = null
   if (typeof ResizeObserver === 'function') {
-    ro = new ResizeObserver(() => sync())
+    ro = new ResizeObserver(() => scheduleSync())
     ro.observe(host)
   }
-  const onResize = () => sync()
-  window.addEventListener('resize', onResize)
+  window.addEventListener('resize', scheduleSync)
 
   syncPin()
 
@@ -393,9 +445,10 @@ export function createOutlineRail(deps) {
     },
     destroy() {
       document.removeEventListener('scroll', onScroll, true)
-      window.removeEventListener('resize', onResize)
+      window.removeEventListener('resize', scheduleSync)
       if (ro) ro.disconnect()
       if (raf) cancelAnimationFrame(raf)
+      if (syncRaf) cancelAnimationFrame(syncRaf)
       if (rail.parentNode) rail.parentNode.removeChild(rail)
     },
   }

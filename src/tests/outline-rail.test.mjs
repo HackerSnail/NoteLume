@@ -17,9 +17,14 @@
 // 13  当前章节被采样漏掉                                 必须出现在结果里      正例
 // 14  maxRows 为 1 / 0 / NaN / 负数                      不抛、至少 1 行       负例
 // 15  gap 语义：与上一行之间省略几条                     重算正确              正例
+// 16  数组里有 null 成员                                不被当成 pos 0         负例
+// 17  railPlacement 首选左 / 右且放得下                  按首选                正例
+// 18  railPlacement 首选那侧没空间                       自动换另一侧          边界
+// 19  railPlacement 两侧都挤不下                         null                  负例
+// 20  railPlacement 开了行号                             不吃左侧内边距         正例
 
 import assert from 'node:assert'
-import { normalizeRailSide, activeIndex, compactRows } from '../outline-rail.js'
+import { normalizeRailSide, activeIndex, compactRows, railPlacement } from '../outline-rail.js'
 
 let pass = 0
 let fail = 0
@@ -138,6 +143,54 @@ t('15 gap = 与上一行之间省略的条数', () => {
   assert.deepEqual(idx(r), [0, 4])
   assert.equal(r[0].gap, 0)
   assert.equal(r[1].gap, 3)
+})
+
+t('16 数组里有 null 成员：不被当成 pos 0', () => {
+  // 旧写法 Number(list[mid] && list[mid].pos) → null 变 0，滚到第一条之前也会报「第 0 条」
+  assert.equal(activeIndex([null, { pos: 10 }], 5), -1)
+  assert.equal(activeIndex([{ pos: 0 }, null, { pos: 30 }], 20), 0)
+  assert.equal(activeIndex([{ pos: 0 }, null, { pos: 30 }], 30), 2)
+})
+
+// 几何夹具：host 左上角为原点，窗格 100..1500，正文框 200..1400，左右内边距 40 / 30
+const GEO = {
+  side: 'left',
+  hostLeft: 0,
+  paneLeft: 100,
+  paneRight: 1500,
+  contentLeft: 200,
+  contentRight: 1400,
+  padLeft: 40,
+  padRight: 30,
+  hasGutter: false,
+  railW: 34,
+  gap: 6,
+}
+
+t('17 首选侧放得下：左 / 右各自成立', () => {
+  // 左：200 + 40 - 6 - 34
+  assert.deepEqual(railPlacement(GEO), { side: 'left', x: 200 })
+  // 右：1400 - 30 + 6
+  assert.deepEqual(railPlacement({ ...GEO, side: 'right' }), { side: 'right', x: 1376 })
+})
+
+t('18 首选那侧没空间：自动换边', () => {
+  // 窗格左边压到 195，左侧 200 - 6 - 34 = 160 < 197 → 换右
+  const g = { ...GEO, side: 'left', paneLeft: 195, padLeft: 0 }
+  assert.deepEqual(railPlacement(g), { side: 'right', x: 1376 })
+  // 右侧压到 1405，右侧 1376 > 1369 → 换左
+  const g2 = { ...GEO, side: 'right', paneRight: 1405 }
+  assert.deepEqual(railPlacement(g2), { side: 'left', x: 200 })
+})
+
+t('19 两侧都挤不下：null（调用方隐藏）', () => {
+  const g = { ...GEO, paneLeft: 195, paneRight: 205, padLeft: 0 }
+  assert.equal(railPlacement(g), null)
+})
+
+t('20 开了行号装订线：不吃左侧那 40px 内边距', () => {
+  // 有行号时 padLeft 记 0，条整体左移 40 —— 那 40px 是装订线，占了会压到行号
+  assert.deepEqual(railPlacement({ ...GEO, hasGutter: true }), { side: 'left', x: 160 })
 })
 
 console.log('\n' + (fail ? 'FAILED' : 'OK') + '  ' + pass + ' passed, ' + fail + ' failed')
