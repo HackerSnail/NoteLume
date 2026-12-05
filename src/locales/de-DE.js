@@ -424,6 +424,8 @@ export default {
   'outline.railPin': 'Gliederung fixieren',
   'outline.railUnpin': 'Fixierung lösen',
   'ui.noDocOpen': '(kein Dokument geöffnet)',
+  'ui.saveToFormal': 'An dauerhaftem Ort speichern',
+  'ui.tipSaveToFormal': 'Die Datei liegt noch im temporären Ordner und kann gelöscht werden; klicken Sie, um einen dauerhaften Ort zu wählen',
   'doc.untitled': 'unbenannt',
   'doc.untitledMd': 'unbenannt.md',
   'doc.canvasName': 'Leinwand',

@@ -424,6 +424,8 @@ export default {
   'outline.railPin': '固定大纲',
   'outline.railUnpin': '取消固定',
   'ui.noDocOpen': '（无打开文档）',
+  'ui.saveToFormal': '保存到正式位置',
+  'ui.tipSaveToFormal': '文件还在临时目录，系统清理会丢；点一下选个正式位置',
   'doc.untitled': '未命名',
   'doc.untitledMd': '未命名.md',
   'doc.canvasName': '画布',

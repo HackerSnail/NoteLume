@@ -424,6 +424,8 @@ export default {
   'outline.railPin': 'Épingler le plan',
   'outline.railUnpin': 'Détacher le plan',
   'ui.noDocOpen': '(aucun document ouvert)',
+  'ui.saveToFormal': 'Enregistrer à un emplacement définitif',
+  'ui.tipSaveToFormal': 'Le fichier est encore dans le dossier temporaire et peut être supprimé ; cliquez pour choisir un emplacement définitif',
   'doc.untitled': 'sans titre',
   'doc.untitledMd': 'sans-titre.md',
   'doc.canvasName': 'canevas',

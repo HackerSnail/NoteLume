@@ -425,6 +425,8 @@ export default {
   'outline.railPin': 'Pin outline',
   'outline.railUnpin': 'Unpin outline',
   'ui.noDocOpen': '(no document open)',
+  'ui.saveToFormal': 'Save to a permanent location',
+  'ui.tipSaveToFormal': 'The file is still in the temp folder and may be cleaned up; click to pick a permanent location',
   'doc.untitled': 'untitled',
   'doc.untitledMd': 'untitled.md',
   'doc.canvasName': 'canvas',

@@ -8,6 +8,7 @@ import { createFindBar } from './find-in-doc.js'
 import { createFrontmatterPanel } from './frontmatter-panel.js'
 import { splitFrontmatter } from './frontmatter.js'
 import { suggestFileName, isDefaultDocName } from './doc-name.js'
+import { createSaveHint } from './save-hint.js'
 import {
   pickFolder,
   pickFile,
@@ -215,6 +216,7 @@ const els = {
   tagsGlobalDocs: $('tags-global-docs'),
   editor: $('editor'),
   filename: $('filename'),
+  saveHint: $('save-hint'),
   tabs: null,
   tabsSplit: null,
   btnTheme: $('btn-theme'),
@@ -280,6 +282,10 @@ function setStatus(msg) {
   // 在这里挂一次重建即可覆盖全部；spec 内容没变时 syncMacChrome 自行跳过
   scheduleMacChrome()
 }
+
+// 临时文档按首行标题改名后的「保存到正式位置」提示：改名只解决名字难看，文件还在临时目录，
+// 系统清理会丢。轻、可点、不打断——不弹窗，点了才走另存为（老师 2026-12-05 拍的口径）
+const saveHint = createSaveHint({ el: els.saveHint, onSave: () => saveScratchAs() })
 
 // —— 分栏（P5 §6.1，完整模式 spec 2026-10-18-pane-tab-groups）——
 // 编辑器区是一棵 SplitPane 树（split-pane.js）：叶子窗格各持一个编辑器实例、一条
@@ -3056,6 +3062,7 @@ async function openDocInPane(paneId, doc, { preview = false } = {}) {
  */
 async function loadDocIntoPane(paneId, doc) {
   const ctx = paneCtx(paneId)
+  saveHint.hide() // 换文档了，之前的「保存到正式位置」提示指向的是上一篇
   const rootChangedNow = rootChanged(ctx.vaultRoot, doc.root)
   // 失败回滚用：读取 / 装载半路抛错时上下文退回原状。留着 doc.rel 的「幽灵 ctx」
   // 会让 openFile 的同文档早退误命中——窗格明明是空态，点那个文件却再没反应
@@ -3316,6 +3323,7 @@ async function saveScratchAs() {
     if (gitPanel) gitPanel.refresh()
     if (pluginManager) pluginManager.reload()
     setStatus(t('status.savedTo', { abs }))
+    saveHint.hide() // 已落到正式位置，提示的使命结束
     return true
   } catch (e) {
     await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
@@ -3362,6 +3370,8 @@ async function autoNameScratchPane(paneId, md) {
     try { await removeIndexDoc(oldRel) } catch (_) {}
     try { await updateIndexDoc(to, md) } catch (_) {}
     setStatus(t('status.namedFromHeading', { name }))
+    // 名字好看了，但文件还在 %TEMP% 的 scratch 目录里：挂一条可点提示，用户点才走另存为
+    saveHint.show()
     return
   }
 }
