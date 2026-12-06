@@ -7,6 +7,8 @@ import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
 import { createFrontmatterPanel } from './frontmatter-panel.js'
 import { splitFrontmatter } from './frontmatter.js'
+import { suggestFileName, isDefaultDocName } from './doc-name.js'
+import { createSaveHint } from './save-hint.js'
 import {
   pickFolder,
   pickFile,
@@ -214,6 +216,7 @@ const els = {
   tagsGlobalDocs: $('tags-global-docs'),
   editor: $('editor'),
   filename: $('filename'),
+  saveHint: $('save-hint'),
   tabs: null,
   tabsSplit: null,
   btnTheme: $('btn-theme'),
@@ -279,6 +282,10 @@ function setStatus(msg) {
   // 在这里挂一次重建即可覆盖全部；spec 内容没变时 syncMacChrome 自行跳过
   scheduleMacChrome()
 }
+
+// 临时文档按首行标题改名后的「保存到正式位置」提示：改名只解决名字难看，文件还在临时目录，
+// 系统清理会丢。轻、可点、不打断——不弹窗，点了才走另存为（老师 2026-12-05 拍的口径）
+const saveHint = createSaveHint({ el: els.saveHint, onSave: () => saveScratchAs() })
 
 // —— 分栏（P5 §6.1，完整模式 spec 2026-10-18-pane-tab-groups）——
 // 编辑器区是一棵 SplitPane 树（split-pane.js）：叶子窗格各持一个编辑器实例、一条
@@ -3055,6 +3062,7 @@ async function openDocInPane(paneId, doc, { preview = false } = {}) {
  */
 async function loadDocIntoPane(paneId, doc) {
   const ctx = paneCtx(paneId)
+  saveHint.hide() // 换文档了，之前的「保存到正式位置」提示指向的是上一篇
   const rootChangedNow = rootChanged(ctx.vaultRoot, doc.root)
   // 失败回滚用：读取 / 装载半路抛错时上下文退回原状。留着 doc.rel 的「幽灵 ctx」
   // 会让 openFile 的同文档早退误命中——窗格明明是空态，点那个文件却再没反应
@@ -3275,7 +3283,10 @@ async function saveScratchAs() {
   try {
     const md = editor.getMarkdown()
     const version = editor.getVersion ? editor.getVersion() : 0
-    const abs = await pickSaveAs(state.currentFile || t('doc.untitledMd'))
+    // 另存为对话框的默认名：首行有一级标题就用它（删掉文件名不支持的字符），
+    // 没有标题就还是「未命名-时间戳」，让用户自己输——不猜、不硬编
+    const fallbackName = state.currentFile || t('doc.untitledMd')
+    const abs = await pickSaveAs(suggestFileName(md, fallbackName))
     if (!abs) {
       setStatus(t('status.saveCanceled'))
       return false
@@ -3312,6 +3323,7 @@ async function saveScratchAs() {
     if (gitPanel) gitPanel.refresh()
     if (pluginManager) pluginManager.reload()
     setStatus(t('status.savedTo', { abs }))
+    saveHint.hide() // 已落到正式位置，提示的使命结束
     return true
   } catch (e) {
     await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
@@ -3321,6 +3333,65 @@ async function saveScratchAs() {
 
 function cssEscape(s) {
   return (window.CSS && CSS.escape && CSS.escape(s)) || s.replace(/["\\]/g, '\\$&')
+}
+
+/**
+ * 新建未定落的临时文档（未命名-20261202-140130.md）在内容落盘后跟一次名字：
+ * 首行有一级标题就改名成标题（文件名不支持的字符删掉、同名加序号），没有就保持默认名。
+ *
+ * 为什么放在保存之后：这需求落在「保存」这个动作上，不能等用户去按另存为——
+ * 开着自动保存的人根本不会按，文件名就永远是「未命名-时间戳」。写盘先完成再改名，
+ * 改名失败最多是名字没跟上，正文一定已经在磁盘上。
+ *
+ * 只在「名字还是默认名」时才动：改过一次就不再跟，用户后面改标题不会把文件满盘搬。
+ * 自动保存也走这条路，所以这里不弹框、失败静默（临时文件，下次保存还会再试）。
+ */
+async function autoNameScratchPane(paneId, md) {
+  const ctx = paneCtx(paneId)
+  if (!ctx.scratch || !ctx.vaultRoot || !ctx.rel) return
+  const oldRel = ctx.rel
+  const oldName = baseName(oldRel)
+  if (!isDefaultDocName(oldName, t('doc.untitled'))) return
+  const want = suggestFileName(md, '') // 取不到 H1 是空串：保持默认名，让用户存的时候自己输
+  if (!want) return
+  const dirRel = parentOf(oldRel)
+  const stem = want.replace(/\.md$/i, '')
+  for (let i = 1; i <= 5; i++) {
+    const name = (i === 1 ? stem : stem + '-' + i) + '.md'
+    if (name === oldName) return
+    const to = joinRel(dirRel, name)
+    try {
+      await renameItem(ctx.vaultRoot, oldRel, to)
+    } catch (_) {
+      continue // 重名（或目标已存在）：换个序号再试，最多 5 次
+    }
+    remapScratchRename(oldRel, to)
+    // 索引跟着换：先摘旧路径再按新路径入库，免得搜索里留一条打不开的记录
+    try { await removeIndexDoc(oldRel) } catch (_) {}
+    try { await updateIndexDoc(to, md) } catch (_) {}
+    setStatus(t('status.namedFromHeading', { name }))
+    // 名字好看了，但文件还在 %TEMP% 的 scratch 目录里：挂一条可点提示，用户点才走另存为
+    saveHint.show()
+    return
+  }
+}
+
+// 临时文档改名后的指针同步：所有窗格里指着这个文件的上下文与标签都换到新 rel。
+// 分栏下同一篇可能开在两个窗格，只更焦点窗格会留下一条写旧路径的上下文。
+function remapScratchRename(from, to) {
+  for (const id of paneIds(panes.tree)) {
+    const c = panes.ctx.get(id)
+    if (!c || c.rel !== from) continue
+    c.rel = to
+    const strip = panes.strips.get(id)
+    const act = strip && strip.tabs.active()
+    if (act && act.rel === from) strip.tabs.update(act.id, { rel: to })
+  }
+  if (state.currentFile === from) {
+    state.currentFile = to
+    if (els.filename) els.filename.textContent = to
+  }
+  highlightActiveFile()
 }
 
 // —— 打开/切换文档 ——
@@ -3521,6 +3592,9 @@ async function savePane(paneId, manual = true) {
       }
       // 备份：手动保存一定做一次；自动保存受间隔约束（在 scheduleAutosave 里）
       await maybeBackup(snap.root, snap.rel, md, manual)
+      // 新建未定落的临时文档：正文已安全落盘，再把临时文件名对齐到首行标题。
+      // 只有文档没被换掉（sameDoc）才动，否则改的是别人家的文件名
+      if (cur.scratch && sameDoc) await autoNameScratchPane(paneId, md)
       if (snapshotPanel && manual && paneId === panes.focused) snapshotPanel.refresh()
       if (gitPanel && manual && paneId === panes.focused) gitPanel.refresh()
     } catch (e) {

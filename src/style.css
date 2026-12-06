@@ -371,6 +371,33 @@ body {
   content: ' •';
   color: var(--accent);
 }
+/* 临时文档改名后的「保存到正式位置」提示：轻、可点、常驻（不弹窗打断）。
+   状态文字显示早在 55d8aba 去掉，这里作为那条「可点提示」的落点挂在文件名旁 */
+.save-hint {
+  margin-left: 6px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.7;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.save-hint:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--hover);
+}
+.save-hint:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.save-hint[hidden] {
+  display: none;
+}
 .toolbar .spacer {
   flex: 1;
   cursor: default; /* 与 .appbar-lead 同为拖拽区，别在空白热区显示输入光标 */

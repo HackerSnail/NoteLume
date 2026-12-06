@@ -96,6 +96,10 @@
         <!-- 文件名是动态内容，全由 main.js 写（无文档时占位走 ui.noDocOpen）。这里不能挂 data-i18n：
              applyStaticDom 切语言时会把带该属性的元素整片重刷，真实文件名会被占位文案顶掉 -->
         <span id="filename" class="filename">（无打开文档）</span>
+        <!-- 临时文档按首行标题改名后出现的可点提示：文件还在临时目录，系统清理会丢。
+             常驻、不打断，用户点了才走另存为（「轻一点的做法」老师的口径）。
+             状态文字显示早在 55d8aba 就去掉了，所以这里挂在文件名旁，不另起状态栏 -->
+        <button id="save-hint" class="save-hint" hidden data-i18n="ui.saveToFormal" data-i18n-title="ui.tipSaveToFormal" title="文件还在临时目录，系统清理会丢；点一下选个正式位置">保存到正式位置</button>
         <span class="spacer" data-tauri-drag-region></span>
         <button id="btn-find" data-i18n-title="ui.tipFind" title="查找 (Ctrl+F)" data-i18n-aria-label="ui.find" aria-label="查找"><svg class="nl-ico"><use href="#i-search" /></svg></button>
         <button id="btn-replace" data-i18n-title="ui.tipReplace" title="查找替换 (Ctrl+H)" data-i18n-aria-label="ui.replace" aria-label="替换"><svg class="nl-ico"><use href="#i-replace" /></svg></button>
