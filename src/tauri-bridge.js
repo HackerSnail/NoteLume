@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { open, save, confirm as dialogConfirm, message as dialogMessage } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { t } from './i18n.js'
+import { attachmentFileName, attachmentLink } from './attachments.js'
 
 /** 打开文件夹选择器，返回选中的知识库根目录（取消返回 null） */
 export async function pickFolder() {
@@ -241,6 +242,25 @@ export async function saveImageFromFile(vaultRoot, mdRel, file) {
   const dataBase64 = await fileToBase64(file)
   const ext = extFromFile(file)
   return invoke('save_image_bytes', { vaultRoot, mdRel, args: { dataBase64, ext } })
+}
+
+/**
+ * 把粘贴 / 拖入的图片落进「附件存档目录」（设置里指定的库内目录），返回可写入 md 的相对链接。
+ * 与 saveImageFromFile 的分工：那个固定写**文档同级** assets/（这个功能加入之前的既有行为），
+ * 这个写用户指定的统一目录；两者都返回「相对当前文档」的链接。
+ *
+ * 落盘复用 Rust 的 import_vault_file：建目录、文件名净化、库内越界校验、以及
+ * 「同名同内容不重写 / 同名异内容追加内容指纹」都在那一边，**JS 不重算那份 FNV-1a**
+ * （理由与后果见 attachments.js 文件头第 2 条）。扩展名白名单与 save_image_bytes 同口径：
+ * 两边都不做魔数校验（页面侧已按 MIME 过滤过一轮），这里只是不让非图片混进来建目录。
+ */
+export async function saveAttachmentFromFile(vaultRoot, dirRel, mdRel, file) {
+  const ext = extFromFile(file)
+  if (!isImagePath('x.' + ext)) throw new Error('unsupported image type: ' + ext)
+  const dataBase64 = await fileToBase64(file)
+  const name = attachmentFileName(file.name, ext)
+  const rel = await invoke('import_vault_file', { vaultRoot, args: { destDirRel: dirRel, name, dataBase64 } })
+  return attachmentLink(mdRel, rel)
 }
 
 export function fileToBase64(file) {

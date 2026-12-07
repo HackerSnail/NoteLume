@@ -12,6 +12,7 @@
 // 纯逻辑部分不碰 DOM，可 Node 单测（tests/appearance.test.mjs）。
 import { t, onLocaleChange } from './i18n.js'
 import { setIcon } from './icons.js'
+import { normalizeAttachDir } from './attachments.js'
 
 /** 主题选项：前三个是具体主题，system 跟随 OS 的 prefers-color-scheme */
 export const THEME_CHOICES = ['light', 'dark', 'vampire', 'system']
@@ -170,9 +171,12 @@ function toHex6(v) {
  * @param {(next: object) => void} deps.apply 应用一次改动：main.js 负责写 CSS 变量、（防抖）落盘
  * @param {() => Promise} [deps.flush] 立即落盘（分栏滑块拖拽结束时调）
  * @param {(msg: string) => void} deps.setStatus
+ * @param {() => object} [deps.getAttachments] 附件段（attachments.js 的 normalizeAttachments 产物）
+ * @param {(patch: object) => void} [deps.setAttachments] 只报改动的那几项，main.js 侧归一并落盘
  */
 export function createAppearanceSettings(deps) {
   const { getAppearance, apply, flush, setStatus, getFeatures, setFeature, getRailSide, setRailSide } = deps
+  const { getAttachments, setAttachments } = deps
   let overlay = null
   let bodyEl = null
   let offLocale = null
@@ -491,6 +495,65 @@ export function createAppearanceSettings(deps) {
     hint('ap.featuresHint')
   }
 
+  // 附件（attachments.js 的 attachments 段）：统一存档目录 + 删除日志开关。
+  // 存档目录填错（盘符 / .. / 文件名禁用字符）当场拦下、不落盘：把非法目录留给 Rust，
+  // 用户要到下一次粘贴图片时才拿回一个难懂的后端报错（口径见 attachments.normalizeAttachDir）。
+  function renderAttachments() {
+    if (!getAttachments || !setAttachments) return
+    const cur = getAttachments()
+
+    const row = document.createElement('div')
+    row.className = 'nl-ap-row'
+    const label = document.createElement('span')
+    label.className = 'nl-ap-label'
+    label.textContent = t('ap.attachFolder')
+    row.appendChild(label)
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.className = 'nl-ap-text'
+    input.value = cur.folder || ''
+    input.placeholder = 'assets'
+    input.setAttribute('aria-label', t('ap.attachFolder'))
+    const err = document.createElement('div')
+    err.className = 'nl-ap-hint'
+    input.addEventListener('change', () => {
+      const r = normalizeAttachDir(input.value)
+      if (!r.ok) {
+        // 只提示、不改写输入框：用户自己看得见填了什么，才好改
+        err.textContent = t('ap.attachFolderBad')
+        return
+      }
+      err.textContent = ''
+      input.value = r.dir // 归一化结果回显（/attachments → attachments）
+      setAttachments({ folder: r.dir })
+    })
+    row.appendChild(input)
+    bodyEl.appendChild(row)
+    bodyEl.appendChild(err)
+    hint('ap.attachFolderHint')
+
+    const logRow = document.createElement('div')
+    logRow.className = 'nl-ap-row'
+    const logLabel = document.createElement('span')
+    logLabel.className = 'nl-ap-label'
+    logLabel.textContent = t('ap.attachLog')
+    logRow.appendChild(logLabel)
+    const chk = document.createElement('input')
+    chk.type = 'checkbox'
+    chk.checked = cur.showDeleteLog !== false
+    logRow.appendChild(chk)
+    const val = document.createElement('span')
+    val.className = 'nl-ap-val'
+    const syncVal = () => { val.textContent = t(chk.checked ? 'common.on' : 'common.off') }
+    syncVal()
+    chk.addEventListener('change', () => {
+      setAttachments({ showDeleteLog: chk.checked })
+      syncVal()
+    })
+    logRow.appendChild(val)
+    bodyEl.appendChild(logRow)
+  }
+
   function render() {
     bodyEl.innerHTML = ''
     section('ap.theme')
@@ -521,6 +584,8 @@ export function createAppearanceSettings(deps) {
     hint('ap.railHint')
     section('ap.features')
     renderFeatures()
+    section('ap.attachments')
+    renderAttachments()
   }
 
   function buildDom() {

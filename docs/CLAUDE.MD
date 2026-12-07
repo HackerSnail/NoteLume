@@ -638,6 +638,31 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * **入口闸门**：`paste-clean.js` 的 `PASTE_ELEMENT_LIMIT = 30000`，超限自动降级（`<img>` → alt 文字、拆 `div/section/span` 包裹层）；`cleanPastedHtmlWithReport()` 把降级结果报给 `editor-view.js`，后者 `setTimeout(0)` 之后回调 `opts.onPasteDegraded`，`main.js` 弹一次说明（`msg.pasteDegraded`，五语言）。`cleanPastedHtml()` 签名不变，内部转调带报告那支。
 * 实测（真 Chromium + 真编辑器）：1MB markdown 序列化 9,078ms → 2,975ms；独立基准 9,600 块 870ms → 12ms；14,645 元素页面整链 66 / 71 / 26ms（在闸门内不受影响）。测试 `src/tests/serialize-scale.test.mjs`、`src/tests/paste-clean.test.mjs`。
 * **残留**：`prosemirror-markdown` 逐节点的固有开销（split + esc + 两次追加 + GC）仍在，1MB 文档约 3 秒；要再压得把它的序列化渲染路径整个接管，风险不划算——这类文档靠入口闸门不让它产生。
+## 附件归档与未引用清理（2026-12-07）
+
+粘贴 / 拖入的图片默认落在**文档同级**的 `assets/`（Rust 的 `save_image_bytes` / `copy_image_asset`）。这一节加两件事，都不改那条既有行为，只加一个可选的统一去向与一个清理入口。
+
+**① 附件存档目录**（设置页「设置-外观」最末的「附件」区块，settings.json 的 `attachments` 段）
+
+* `folder`：库内相对目录，空串 = 维持各文档同级 `assets/`。开头的 `/` 按库根相对接受（`/attachments` → `attachments`）；盘符、`..`、文件名禁用字符当场拒绝并在输入框下提示（`attachments.js` 的 `normalizeAttachDir`）。
+* `showDeleteLog`：删除后是否弹日志，只有显式 `false` 算关。
+* `ignored`：用户点过「忽略此文件」的清单（库内相对路径），上限 2000 条。
+* 落盘路径：编辑器粘贴 / 拖入的唯一接缝是 `editor-view.js` 的 `insertImageFiles`。`ctx.attachDir` 非空时改走 `tauri-bridge.js` 的 `saveAttachmentFromFile` → Rust `import_vault_file`（建目录、净化文件名、库内越界校验、同名同内容不重写都在 Rust 侧），否则仍走 `save_image_bytes`。两条都返回**相对当前文档**的链接，`ctx.attachDir` 由 `main.js` 的 `createPaneEditor` 每次现读设置给出。
+* **不在 JS 里重算内容指纹**：`import_vault_file` 已经做「同名同内容不重写、同名异内容追加 FNV-1a 后缀」，JS 再实现一份 64 位哈希会漂移；剪贴板通用名（`image.png` 之类）退回 `pasted.<ext>`，靠上面这条语义天然去重。
+* **附件名把空白换成 `-`**：链接是裸路径，带空格会被 markdown-it 在空格处断词；中文名不编码，`read_image_data_uri` 解析失败时会 `percent_decode` 再按文件名全库回退查找。
+
+**② 未引用附件扫描**（命令 `app.cleanAttachments`，菜单条「文件」组 + 命令面板，`MENU_NEEDS_VAULT` 门控）
+
+* 面板 `attachment-cleanup.js`：扫描 → 列出候选（默认全勾）→ 逐行「忽略此文件」→ 确认后删除 → 删除日志（可关）。进度画在面板底部，因为 `setStatus` 早就不上屏。
+* 扫描范围**只到图片附件**：`scan_vault → scan_dir` 只把 `.md` / `.canvas` / `IMG_EXTS` 放进树，树里没有 pdf / mp3，所以不做「自定义附件类型」的设置（要扩范围得先放宽 Rust 的 `scan_dir`，属另一项）。
+* **判定保守**：附件的相对路径或文件名在任一正文里出现过就算被引用。`collectMentions` 抓所有 `xxx.ext` token（覆盖 `![]()`、`![[ ]]`、行内 `<img>`、frontmatter、画布 JSON、行内代码与纯文本），并额外记一份 `percent_decode` 后的真名。宁可漏报（留着不该留的）也不误报（删掉还在用的）。
+* 读不回来的文档会让结果偏保守，返回值里的 `failed` 在面板上明说。
+* 删除走既有 `delete_file`（系统回收站），逐个删、单个失败不中断；图片不进索引，删完仍调 `removeIndexDoc` 兜底，并**必须自己重扫文件树**——`fs_watcher` 有意忽略 `assets` 目录内的变动，等不到它推刷新。
+* I/O 全注入（`{ scanTree, readMd }`），与 `plain-export` / `site-export` 同一个整库口径：逐篇 `readMd`。大库会慢，面板上有进度。
+
+**测试**：`tests/attachments.test.mjs`（35 条，纯逻辑）、`tests/attachment-cleanup-dom.test.mjs`（13 条，jsdom 跑真面板 + 五语言词条齐全断言）。新增词条 30 条 × 5 语言，`t()` 键族 `att.*` / `ap.attach*` / `cmd.app.cleanAttachments`。
+
+**未实测**：菜单条目与面板在真机应用里的目视（本机没有 Rust 工具链，起不了 `tauri dev`）；`import_vault_file` 归档路径的真机落盘；mac / Linux。
 
 ## 当前状态
 

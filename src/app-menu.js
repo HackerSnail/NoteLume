@@ -185,6 +185,8 @@ export function buildMacMenuSpec(ctx = {}) {
         'app.exportSite',
       ], t('menu.exportPrefix')),
       'sep',
+      'app.cleanAttachments',
+      'sep',
       'app.dailyCapture',
       'app.autosave',
       'sep',
