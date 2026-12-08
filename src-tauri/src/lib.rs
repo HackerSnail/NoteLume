@@ -945,38 +945,20 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
 /// TIFF / SVG）。只挡「根本不是图片」的文件（扩展名叫 .png 的文本 / 二进制垃圾，
 /// QA GU-027 的 fake.png），不校验完整性——截断的真图仍放行，读取端自有降级。
 fn looks_like_image(bytes: &[u8]) -> bool {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return true; // PNG
+    if infer::is_image(bytes) {
+        return true;
     }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return true; // JPEG
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return true; // GIF
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return true; // WebP
-    }
-    if bytes.starts_with(b"BM") {
-        return true; // BMP
-    }
-    if bytes.len() >= 4 && &bytes[..4] == [0x00, 0x00, 0x01, 0x00] {
-        return true; // ICO
-    }
-    if bytes.starts_with(b"II*\x00") || bytes.starts_with(b"MM\x00*") {
-        return true; // TIFF
-    }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        let brand = std::str::from_utf8(&bytes[8..12]).unwrap_or("");
-        if matches!(brand, "avif" | "avis" | "heic" | "heix" | "hevc" | "hevx") {
-            return true; // AVIF / HEIF
-        }
-    }
-    // SVG 是文本：剥 BOM 与行首空白后以 <svg 开头，或 <?xml 声明后跟着 <svg
+    // SVG 是文本：infer 认不出，剥 BOM 与行首空白后以 <svg 开头，或 <?xml 声明后跟着 <svg
     let body = bytes.strip_prefix([0xEF, 0xBB, 0xBF].as_slice()).unwrap_or(bytes);
     let text = String::from_utf8_lossy(body);
     let text = text.trim_start();
-    text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg"))
+    if text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg")) {
+        return true;
+    }
+    // infer 的 HEIF 判断只认 heic/heix/mif1/msf1，hevc/hevx 需兜底放行
+    bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"hevc" || &bytes[8..12] == b"hevx")
 }
 
 /// 把库外图片拷入该文档同级的 assets/ 目录，返回可直接写入 md 的相对链接。
