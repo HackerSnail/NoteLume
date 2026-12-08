@@ -190,7 +190,7 @@
 
 ### Fixed
 
-
+* **macOS 下「双击 md 智能打开」测试的路径断言不再因 `/var` 软链假失败**：`src-tauri/src/lib.rs` 的 `inspect_md_open_target_single_doc_without_subdir` 直接拿 `std::env::temp_dir()` 拼出的路径与命令返回的 `fs::canonicalize` 结果比字符串，而 macOS 的 `TMPDIR` 是 `/var/folders/...`、`/var` 又指向 `/private/var`，默认环境下 `cargo test` 报 385 passed / 1 failed / 3 ignored；断言改为以 `fs::canonicalize(&tmp)` 为同一口径，默认环境下重跑 386 passed / 0 failed / 3 ignored，Linux 与 macOS 一致。只改测试断言，产品代码与命令行为不变；前端 116 支测试文件零失败，`npm run build` 出 0.3.3 包并换装 `/Applications`，明细见 `docs/NoteLume测试报告-2026-12-08.md`。
 
 * **分栏后新窗格的标签名不再带错**：VS Code 式拆分要复制焦点窗格当前那篇，原来的 `splitFocusedPane` 从窗格 ctx 取文档，而 ctx 在切标签 / 装载未落地时可能还停在上一次那篇（典型是一个临时文件），结果新窗格顶着「未命名-…」的名字、正文却是另一篇。现在以标签条上真正亮着的活动标签为准取 root/rel/scratch，没有活动标签才退回 ctx；判定抽到 `src/split-source.js`，测试 `src/tests/split-source.test.mjs` 钉活动标签优先、ctx 回退、空态 / 画布不复制、临时标记保留。
 

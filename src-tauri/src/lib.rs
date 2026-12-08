@@ -4365,7 +4365,7 @@ mod tests {
         assert_eq!(got.md_count, 1);
         assert!(!got.has_subdir);
         assert_eq!(got.rel, "only.md");
-        assert_eq!(got.root, tmp.to_string_lossy().to_string());
+        assert_eq!(got.root, fs::canonicalize(&tmp).unwrap().to_string_lossy().to_string());
 
         let _ = fs::remove_dir_all(&tmp);
     }
