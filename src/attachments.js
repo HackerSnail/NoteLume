@@ -17,7 +17,7 @@
 //     判断失误买单。「出现过」用整串扫描而不是逐条链接解析，是因为后者要求把 wikilink / 行内 HTML /
 //     frontmatter / 画布 JSON 的每一种写法都枚举全，漏一种就是一次误删。
 
-import { sanitizeFileName } from './doc-name.js'
+import { IMG_EXTS, extOfPath } from './image-exts.js'
 
 // —— 路径小工具（与 site-export.js / plain-export.js 同口径；那两处各自持有一份，本模块不引它们，
 //    因为这两个模块都拖着渲染 / 导出依赖，扫描与落盘不该为此多背一份）——
@@ -43,16 +43,15 @@ export function relPathFrom(fromDir, toRel) {
   return (ups ? '../'.repeat(ups) : './') + b.slice(i).join('/')
 }
 
-/** 图片附件扩展名白名单：与 Rust lib.rs 的 IMG_EXTS、tauri-bridge.js 的 IMG_EXT_SET 三处一致 */
-export const IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico', 'avif']
+/**
+ * 图片附件扩展名白名单与判定：口径统一走 image-exts.js（JS 侧唯一真源）。
+ * 原来这份清单在 tauri-bridge / site-export / 本模块各有一份，维护者要求收敛成一处——
+ * 改白名单只改 image-exts.js（Rust 侧 lib.rs 的 IMG_EXTS 跨语言仍需手工同步）。
+ */
+export { IMG_EXTS, isImageRel } from './image-exts.js'
 
-/** 取扩展名（小写，不含点）；没有扩展名回空串 */
-export function extOf(rel) {
-  const n = normRel(rel).toLowerCase()
-  const base = n.slice(n.lastIndexOf('/') + 1)
-  const dot = base.lastIndexOf('.')
-  return dot > 0 ? base.slice(dot + 1) : ''
-}
+/** 取扩展名：沿用 image-exts 的实现，本模块各处按这个名字用 */
+export const extOf = extOfPath
 
 /**
  * 是不是附件。范围就是图片白名单——**这不是偷懒，是上游决定的**：
@@ -65,11 +64,6 @@ export function isAttachmentRel(rel, exts = IMG_EXTS) {
   const e = extOf(rel)
   if (!e) return false // 无扩展名的文件（LICENSE、Makefile）一律不当附件：删了就真没了
   return exts.includes(e)
-}
-
-/** 是不是图片附件（与 Rust IMG_EXTS 同口径；文件的独立查看器只认这个） */
-export function isImageRel(rel) {
-  return IMG_EXTS.includes(extOf(rel))
 }
 
 /**
@@ -232,26 +226,83 @@ export function normalizeAttachDir(raw) {
   return { ok: true, dir: segs.join('/') }
 }
 
-/** 剪贴板图片的通用名（浏览器给粘贴进来的图一律叫这个，没有区分度，别拿它当文件名） */
-const GENERIC_IMAGE_NAME = /^(image|blob|untitled|pasted|clipboard|image\d*)$/i
+/**
+ * 32 位无符号乘法的低 32 位 / 高 32 位（a、b 都是 32 位无符号）。
+ * 32×32 直接乘会到 2^64，超出 Number 的精确整数范围（2^53），所以拆成 16 位分块算。
+ */
+function mulLo32(a, b) {
+  const a0 = a & 0xffff
+  const a1 = a >>> 16
+  const b0 = b & 0xffff
+  const b1 = b >>> 16
+  const t = a0 * b0
+  const mid = (t >>> 16) + a1 * b0 + a0 * b1
+  return (((mid & 0xffff) << 16) | (t & 0xffff)) >>> 0
+}
+function mulHi32(a, b) {
+  const a0 = a & 0xffff
+  const a1 = a >>> 16
+  const b0 = b & 0xffff
+  const b1 = b >>> 16
+  const t = a0 * b0
+  const mid = (t >>> 16) + a1 * b0 + a0 * b1
+  return (a1 * b1 + (mid >>> 16)) >>> 0
+}
+
+// FNV-1a 64 位的两个常量：offset basis 与 prime（与 Rust lib.rs 的 fnv1a 逐位相同）
+const FNV_OFFSET_HI = 0xcbf29ce4
+const FNV_OFFSET_LO = 0x84222325
+const FNV_PRIME_HI = 0x00000100 // 0x100000001b3 的高 32 位
+const FNV_PRIME_LO = 0x000001b3
 
 /**
- * 给要落盘的附件起名（不含目录）。
- * · 有真实名字（从磁盘拖入的文件）→ 洗净后保留，空白换成 '-'（裸链接不能带空格）
- * · 剪贴板粘贴的通用名（image.png 之类）→ 退回 `pasted.<ext>`：**同一个名字 + 同样的字节**
- *   在 import_vault_file 那侧是「不重写、原样返回」，于是同一张图反复粘贴只会留一份；
- *   不同内容撞同一个名字时，Rust 自己追加内容指纹后缀（JS 不重算哈希，见文件头第 2 条）。
- * @param {string} rawName 原始文件名（可含扩展名）
- * @param {string} ext 已经判定的扩展名
+ * FNV-1a 64 位哈希，返回小写十六进制串（**与 Rust `fnv1a()` + `format!("{:x}")` 完全同口径**，
+ * 包括「不补前导零」这一点）。
+ *
+ * 为什么要两个 32 位半区、而不是直接用 BigInt：逐字节 BigInt 运算在 MB 级图片上要几秒，
+ * 而粘贴一张图是要立刻回显的。拆成两个 Number 半区后是每字节常数次整数运算，
+ * 5MB 图约几十毫秒。正确性由 tests/attachments.test.mjs 的标准测试向量钉住
+ * （FNV-1a-64("hello") = a430d84680aabd0b，另有空串 / abc / 全 A / 0..15 四组）。
+ * @param {Uint8Array|number[]} bytes
+ * @returns {string} 小写 hex（无前导零）
  */
-export function attachmentFileName(rawName, ext) {
+export function fnv1a64(bytes) {
+  let hi = FNV_OFFSET_HI
+  let lo = FNV_OFFSET_LO
+  for (let i = 0; i < bytes.length; i++) {
+    lo = (lo ^ (bytes[i] & 0xff)) >>> 0
+    const carry = mulHi32(lo, FNV_PRIME_LO)
+    const nextLo = mulLo32(lo, FNV_PRIME_LO)
+    const nextHi = (carry + mulLo32(hi, FNV_PRIME_LO) + mulLo32(lo, FNV_PRIME_HI)) >>> 0
+    hi = nextHi
+    lo = nextLo
+  }
+  return (hi >>> 0).toString(16) + (lo >>> 0).toString(16).padStart(8, '0')
+}
+
+/** base64（不带 data: 前缀）→ Uint8Array。图片字节要过哈希，得先解回二进制。 */
+export function base64ToBytes(b64) {
+  const clean = String(b64 == null ? '' : b64).replace(/\s+/g, '')
+  const bin = atob(clean)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+/**
+ * 落盘用的附件名：`pasted-<内容指纹>.<ext>`。
+ *
+ * 与 Rust 的 `save_image_bytes`（写文档同级 assets/ 那条路）**同名同形**——维护者要求两条路
+ * 统一（PR #23 评审：「统一 pasted-<内容指纹>」）。这么做还顺带保住去重：同一张图反复粘贴，
+ * 名字与内容都一样，`import_vault_file` 那侧直接「不重写、原样返回」。
+ *
+ * @param {Uint8Array|number[]} bytes 图片字节
+ * @param {string} ext 扩展名（可带点、可大写）
+ */
+export function pastedImageName(bytes, ext) {
   const e = String(ext || '').toLowerCase().replace(/^\./, '')
-  const raw = String(rawName == null ? '' : rawName)
-  const stemRaw = raw.replace(/^.*[\\/]/, '').replace(/\.([A-Za-z0-9]{1,8})$/, '')
-  if (!stemRaw || GENERIC_IMAGE_NAME.test(stemRaw)) return e ? `pasted.${e}` : 'pasted'
-  const stem = sanitizeFileName(stemRaw).replace(/ /g, '-')
-  if (!stem) return e ? `pasted.${e}` : 'pasted'
-  return e ? `${stem}.${e}` : stem
+  const hash = fnv1a64(bytes)
+  return e ? `pasted-${hash}.${e}` : `pasted-${hash}`
 }
 
 // ==================== settings.json 的 attachments 段 ====================

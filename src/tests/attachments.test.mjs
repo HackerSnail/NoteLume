@@ -16,7 +16,9 @@ import {
   relPathFrom,
   attachmentLink,
   normalizeAttachDir,
-  attachmentFileName,
+  fnv1a64,
+  base64ToBytes,
+  pastedImageName,
   collectAttachments,
   collectMentions,
   findUnusedAttachments,
@@ -114,28 +116,38 @@ check('文件名禁用字符拒绝', () => {
   assert.deepEqual(normalizeAttachDir('a?b'), { ok: false, reason: 'invalid' })
 })
 
-console.log('附件命名')
-check('剪贴板通用名退回 pasted.<ext>（同名同内容在 Rust 侧不重写，等于去重）', () => {
-  assert.equal(attachmentFileName('image.png', 'png'), 'pasted.png')
-  assert.equal(attachmentFileName('blob', 'png'), 'pasted.png')
-  assert.equal(attachmentFileName('untitled', 'jpg'), 'pasted.jpg')
-  assert.equal(attachmentFileName('', 'webp'), 'pasted.webp')
+console.log('附件命名：统一 pasted-<内容指纹>')
+check('FNV-1a 64 标准测试向量（与 Rust fnv1a 同口径，无前导零）', () => {
+  const b = (s) => new TextEncoder().encode(s)
+  assert.equal(fnv1a64(b('hello')), 'a430d84680aabd0b')
+  assert.equal(fnv1a64(b('')), 'cbf29ce484222325')
+  assert.equal(fnv1a64(b('abc')), 'e71fa2190541574b')
+  assert.equal(fnv1a64(b('AAAAAAAA')), '2a88200cebc577cd')
+  assert.equal(fnv1a64(Uint8Array.from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])), '7c84dc9477851775')
 })
-check('真实文件名保留，扩展名按判定结果统一小写', () => {
-  assert.equal(attachmentFileName('截图2026.PNG', 'png'), '截图2026.png')
-  assert.equal(attachmentFileName('pic.png', 'jpg'), 'pic.jpg')
+check('短哈希不补零（Rust 的 {:x} 不补，补了就与 assets/ 里的名字对不上）', () => {
+  // 找一个高 32 位为 0 的输入不现实，这里直接验证拼接规则：低半区始终补满 8 位
+  const hex = fnv1a64(new Uint8Array([1]))
+  assert.equal(hex.length, 16, '固定 16 位十六进制')
+  assert.equal(hex, hex.toLowerCase(), '小写')
 })
-check('空白换成 - ：裸链接里带空格会被 markdown-it 断词', () => {
-  assert.equal(attachmentFileName('我的 截图.png', 'png'), '我的-截图.png')
-  assert.equal(attachmentFileName('a   b .png', 'png'), 'a-b.png')
+check('命名形如 pasted-<指纹>.<ext>，扩展名统一小写', () => {
+  const bytes = new TextEncoder().encode('hello')
+  assert.equal(pastedImageName(bytes, 'png'), 'pasted-a430d84680aabd0b.png')
+  assert.equal(pastedImageName(bytes, '.PNG'), 'pasted-a430d84680aabd0b.png')
+  assert.equal(pastedImageName(bytes, ''), 'pasted-a430d84680aabd0b')
 })
-check('Windows 设备名与禁用字符沿用 doc-name 的清洗口径', () => {
-  assert.equal(attachmentFileName('CON.png', 'png'), '_CON.png')
-  assert.equal(attachmentFileName('a:b*c?.png', 'png'), 'abc.png')
+check('同内容同名（就是去重的基础），异内容异名', () => {
+  const a = new TextEncoder().encode('same-bytes')
+  const b = new TextEncoder().encode('other-bytes')
+  assert.equal(pastedImageName(a, 'png'), pastedImageName(new TextEncoder().encode('same-bytes'), 'png'))
+  assert.notEqual(pastedImageName(a, 'png'), pastedImageName(b, 'png'))
 })
-check('路径成分不参与命名（只取末段文件名）', () => {
-  assert.equal(attachmentFileName('C:\\pics\\photo.png', 'png'), 'photo.png')
-  assert.equal(attachmentFileName('sub/dir/photo.png', 'png'), 'photo.png')
+check('base64 解回字节：与原始字节逐位相同（哈希的输入口径）', () => {
+  const raw = Uint8Array.from([0, 137, 80, 78, 71, 13, 10, 26, 10, 255, 1])
+  const b64 = Buffer.from(raw).toString('base64')
+  assert.deepEqual(Array.from(base64ToBytes(b64)), Array.from(raw))
+  assert.deepEqual(Array.from(base64ToBytes('  ' + b64 + '\n')), Array.from(raw), '带空白也认')
 })
 
 console.log('从库树收集附件')

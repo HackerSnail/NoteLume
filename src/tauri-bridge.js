@@ -5,7 +5,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { open, save, confirm as dialogConfirm, message as dialogMessage } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { t } from './i18n.js'
-import { attachmentFileName, attachmentLink } from './attachments.js'
+import { attachmentLink, base64ToBytes, pastedImageName } from './attachments.js'
+import { IMG_EXTS, isImageRel } from './image-exts.js'
 
 /** 打开文件夹选择器，返回选中的知识库根目录（取消返回 null） */
 export async function pickFolder() {
@@ -211,21 +212,15 @@ export function probeExternalDrop(path) {
   return invoke('probe_external_drop', { path })
 }
 
-const IMG_EXT_SET = new Set(['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico', 'avif'])
-
-/** 判断一个库内路径是否图片附件（与 Rust scan_dir 的 IMG_EXTS 白名单一致）：点击时走图片查看器 */
-export function isImagePath(p) {
-  const n = (p || '').toLowerCase()
-  const dot = n.lastIndexOf('.')
-  return dot > 0 && IMG_EXT_SET.has(n.slice(dot + 1))
-}
+// 图片白名单与判定：唯一真源在 image-exts.js（与 Rust lib.rs 的 IMG_EXTS 同口径，
+// 跨语言没法共享，改动要手工同步）。这里保留 isImagePath 这个名字，既有调用点不动。
+export { IMG_EXTS, isImageRel as isImagePath }
 
 /** 判断一个外部拖入的文件是否可导入（与文件树一致的 .md/.canvas + 图片白名单） */
 export function isImportableFileName(name) {
   const n = (name || '').toLowerCase()
   if (n.endsWith('.md') || n.endsWith('.canvas')) return true
-  const dot = n.lastIndexOf('.')
-  return dot > 0 && IMG_EXT_SET.has(n.slice(dot + 1))
+  return isImageRel(n) // 白名单判定同样走 image-exts.js 的唯一真源
 }
 
 /** 把系统拖入的浏览器 File 导入到库内目录（文档进目录、图片也同目录），返回库内相对路径 */
@@ -258,7 +253,9 @@ export async function saveAttachmentFromFile(vaultRoot, dirRel, mdRel, file) {
   const ext = extFromFile(file)
   if (!isImagePath('x.' + ext)) throw new Error('unsupported image type: ' + ext)
   const dataBase64 = await fileToBase64(file)
-  const name = attachmentFileName(file.name, ext)
+  // 命名与 Rust 的 save_image_bytes（文档同级 assets/ 那条路）统一成 `pasted-<内容指纹>`：
+  // 要指纹就得先把 base64 解回字节。同名同内容在 import_vault_file 那侧直接不重写，去重照旧。
+  const name = pastedImageName(base64ToBytes(dataBase64), ext)
   const rel = await invoke('import_vault_file', { vaultRoot, args: { destDirRel: dirRel, name, dataBase64 } })
   return attachmentLink(mdRel, rel)
 }

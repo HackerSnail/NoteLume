@@ -648,8 +648,8 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * `showDeleteLog`：删除后是否弹日志，只有显式 `false` 算关。
 * `ignored`：用户点过「忽略此文件」的清单（库内相对路径），上限 2000 条。
 * 落盘路径：编辑器粘贴 / 拖入的唯一接缝是 `editor-view.js` 的 `insertImageFiles`。`ctx.attachDir` 非空时改走 `tauri-bridge.js` 的 `saveAttachmentFromFile` → Rust `import_vault_file`（建目录、净化文件名、库内越界校验、同名同内容不重写都在 Rust 侧），否则仍走 `save_image_bytes`。两条都返回**相对当前文档**的链接，`ctx.attachDir` 由 `main.js` 的 `createPaneEditor` 每次现读设置给出。
-* **不在 JS 里重算内容指纹**：`import_vault_file` 已经做「同名同内容不重写、同名异内容追加 FNV-1a 后缀」，JS 再实现一份 64 位哈希会漂移；剪贴板通用名（`image.png` 之类）退回 `pasted.<ext>`，靠上面这条语义天然去重。
-* **附件名把空白换成 `-`**：链接是裸路径，带空格会被 markdown-it 在空格处断词；中文名不编码，`read_image_data_uri` 解析失败时会 `percent_decode` 再按文件名全库回退查找。
+* **附件名两条路统一 `pasted-<内容指纹>`**：JS 侧按 Rust `fnv1a()` 同口径实现 64 位 FNV-1a（两个 32 位半区 + 16 位分块乘法，不用 BigInt），测试用标准向量钉住（`hello` → `a430d84680aabd0b`）。同内容同名 ⇒ `import_vault_file` 那侧「不重写、原样返回」，去重照旧。链接仍是裸路径，但文件名是纯十六进制，没有空白与编码问题。
+* **图片白名单唯一真源是 `src/image-exts.js`**：`tauri-bridge.js`（`isImagePath`）/ `site-export.js` / `attachments.js` 都从它取，别再各抄一份；Rust 侧 `lib.rs` 的 `IMG_EXTS` 跨语言没法共享，改动要手工同步。
 
 **② 未引用附件扫描**（命令 `app.cleanAttachments`，菜单条「文件」组 + 命令面板，`MENU_NEEDS_VAULT` 门控）
 
