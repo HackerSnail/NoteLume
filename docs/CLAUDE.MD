@@ -629,6 +629,16 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * 手册里的榜单类（提示词 6）与博客文章（提示词 9）不做在自家落地页上：把广告写成独立评测是不诚实的，对比表照实写自己落后的两行就够。hreflang（提示词 12）需要每种语言一个 URL，单文件客户端切换做不到，留作后续。
 * 本地看效果直接打开 `index.html` 即可；3D 场景与 GIF 转盘依赖 CDN，取不到时退化成平铺网格，不影响文案与结构化数据。
 
+## 序列化性能与大粘贴闸门（2026-12-09）
+
+社区反馈「复制一个网页粘进来，整个侧边栏卡死」。用真 Chromium + 真编辑器逐段量下来，根因在**序列化**而不是粘贴本身。
+
+* **`atBlank()` 是 O(n²) 的源头**：`prosemirror-markdown` 的 `MarkdownSerializerState.atBlank()` 是 `/(^|\n)$/.test(this.out)`（对整条输出串跑正则），而 `write` / `flushClose` / `ensureNewLine` 每落一段字都要问它一次 → O(块数 × 输出长度)。上万块的文档里 1MB markdown 要 9 秒，而自动保存每 2 秒序列化一次 → 主线程长期占满，就是用户看到的卡死。
+* **修法**：`editor-schema.js` 的 `NlSerializerState` 覆写 `atBlank()`，**不碰输出串**——连 `charCodeAt` 读末字符也不行（`+=` 拼出来的 ConsString 读一次扁平化一次：微基准 10 万次读 833ms、只追加 4ms）。改由 `write / text / ensureNewLine / flushClose` 四个追加入口维护 `nlBlank` 状态位；`prosemirror-markdown@1.13.8` 的 `this.out +=` 正好只在这四处，仓库自定义序列化器也只用 `state.write / text / ensureNewLine`。**动这四个方法必须同步更新状态位**，否则块间空行会错（roundtrip / md-parity 会红）。
+* **入口闸门**：`paste-clean.js` 的 `PASTE_ELEMENT_LIMIT = 30000`，超限自动降级（`<img>` → alt 文字、拆 `div/section/span` 包裹层）；`cleanPastedHtmlWithReport()` 把降级结果报给 `editor-view.js`，后者 `setTimeout(0)` 之后回调 `opts.onPasteDegraded`，`main.js` 弹一次说明（`msg.pasteDegraded`，五语言）。`cleanPastedHtml()` 签名不变，内部转调带报告那支。
+* 实测（真 Chromium + 真编辑器）：1MB markdown 序列化 9,078ms → 2,975ms；独立基准 9,600 块 870ms → 12ms；14,645 元素页面整链 66 / 71 / 26ms（在闸门内不受影响）。测试 `src/tests/serialize-scale.test.mjs`、`src/tests/paste-clean.test.mjs`。
+* **残留**：`prosemirror-markdown` 逐节点的固有开销（split + esc + 两次追加 + GC）仍在，1MB 文档约 3 秒；要再压得把它的序列化渲染路径整个接管，风险不划算——这类文档靠入口闸门不让它产生。
+
 ## 当前状态
 
 本地Rust已安装，tauri-cli已安装。 当前目标：搭建最小可运行版本，实现P0基础功能：

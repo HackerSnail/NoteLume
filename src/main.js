@@ -2898,6 +2898,25 @@ function remapCurrentAfterRename(from, to, isFolder) {
   }
 }
 
+/**
+ * 超大粘贴被自动精简后的说明框。降级发生在 transformPastedHTML（同步），对话框是异步的，
+ * 所以 editor-view 那边用 setTimeout 推到粘贴落地之后再调这里；失败不抛给用户（只是说明）。
+ */
+async function pasteDegradedNotice(info) {
+  try {
+    await messageDialog(
+      t('msg.pasteDegraded', {
+        before: info.elementsBefore,
+        after: info.elementsAfter,
+        images: info.droppedImages,
+      }),
+      'warning',
+    )
+  } catch (_) {
+    /* 说明框弹不出来不该影响已经完成的粘贴 */
+  }
+}
+
 async function deleteVaultFile(rel, name) {
   if (!state.vaultRoot) return
   const ok = await confirmDialog(t('msg.trashConfirm', { name }), t('msg.trashTitle'))
@@ -4995,6 +5014,8 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
     },
     onDirty: (d) => markPaneDirty(paneId, d),
     onNotify: (msg) => setStatus(msg),
+    // 粘贴内容超过闸门被自动精简时，弹一次说明（降级了什么、想保图文该走哪条路）
+    onPasteDegraded: (info) => { void pasteDegradedNotice(info) },
     suggestDocs: () => state.docNames,
     suggestTags: () => state.tagNames,
     onFrontmatterChange: () => {

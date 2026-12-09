@@ -99,5 +99,51 @@ check('空输入与纯空白原样返回空串', () => {
   assert.strictEqual(cleanPastedHtml(null), '')
 })
 
+// —— 超大粘贴的降级闸门（2026-12-09）——
+// 背景：粘贴一整张网页会产生上万块的文档，实测 7 万元素时序列化要 1 秒，而自动保存每 2 秒
+// 就跑一次 —— 社区反馈的「整个界面卡死」。入口拦下来：超限就剥成正文骨架（去图 + 拆包裹）。
+const { cleanPastedHtmlWithReport, PASTE_ELEMENT_LIMIT } = await import('../paste-clean.js')
+
+function bigPage(paras) {
+  const parts = ['<div class="rich_media_content">']
+  for (let i = 0; i < paras; i++) {
+    parts.push(
+      `<section style="margin:0"><div class="w1"><div class="w2"><p style="margin:0">` +
+        `<span style="font-size:15px">第 ${i} 段正文，带一个<a href="https://x.test/a">链接</a>与 <strong>加粗</strong>。</span>` +
+        `</p></div></div></section>`,
+    )
+    parts.push(`<p><img src="https://mmbiz.qpic.cn/a${i}.png" alt="配图${i}"></p>`)
+  }
+  parts.push('</div>')
+  return parts.join('')
+}
+
+check('小页面原样通过：report 为 null（闸门不影响日常粘贴）', () => {
+  const r = cleanPastedHtmlWithReport('<p>短内容，带一张图 <img src="a.png" alt="图"></p>')
+  assert.strictEqual(r.report, null)
+  assert.ok(r.html.includes('img'), '没过闸门就不该动图片')
+})
+
+check('超限页面：自动降级并报出「去掉了多少图、剩多少元素」', () => {
+  const html = bigPage(Math.ceil(PASTE_ELEMENT_LIMIT / 6) + 200) // 每段约 6 个元素，稳稳超过闸门
+  const raw = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('*').length
+  assert.ok(raw > PASTE_ELEMENT_LIMIT, `夹具要够大：${raw}`)
+  const r = cleanPastedHtmlWithReport(html)
+  assert.ok(r.report, '应触发降级')
+  assert.strictEqual(r.report.elementsBefore > PASTE_ELEMENT_LIMIT, true)
+  assert.ok(r.report.elementsAfter < r.report.elementsBefore, '降级后元素应变少')
+  assert.ok(r.report.droppedImages > 0, '应报出去掉了多少张图')
+  assert.ok(r.report.elementsAfter < PASTE_ELEMENT_LIMIT, `降级后应低于闸门：${r.report.elementsAfter}`)
+})
+
+check('降级保留正文：段落文字与链接都在，图片换成 alt 文字', () => {
+  const r = cleanPastedHtmlWithReport(bigPage(Math.ceil(PASTE_ELEMENT_LIMIT / 6) + 200))
+  assert.ok(!/<img/i.test(r.html), '图片应被去掉')
+  assert.ok(r.html.includes('第 0 段正文'), '正文不能丢')
+  assert.ok(r.html.includes('链接'), '链接文字不能丢')
+  assert.ok(r.html.includes('配图0'), 'alt 文字应留下（读起来不丢信息）')
+  assert.ok(!/class="w1"/.test(r.html), '包裹层应被拆掉')
+})
+
 console.log(`\n${pass} passed, ${fail} failed`)
 if (fail) process.exit(1)

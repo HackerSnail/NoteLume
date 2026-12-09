@@ -1515,8 +1515,66 @@ function escExtra(str) {
 }
 
 class NlSerializerState extends MarkdownSerializerState {
+  constructor(nodes, marks, options) {
+    super(nodes, marks, options)
+    this.nlBlank = true // 输出为空 = 正处在空行上
+  }
+
   esc(str, startOfLine = false) {
     return escExtra(super.esc(str, startOfLine))
+  }
+
+  // atBlank() 必须是 O(1)，而且**一个字都不能读 this.out**。
+  // prosemirror-markdown 的原实现是 `/(^|\n)$/.test(this.out)`：对整条输出串跑正则；
+  // 而 write() / flushClose() / ensureNewLine() 每落一段字都要问它一次，于是整篇序列化是
+  // O(块数 × 输出长度)。退一步只读末字符（charCodeAt）也不行——那条串是 `+=` 拼出来的
+  // ConsString，读它一次就触发一次扁平化，实测仍是平方级（块数翻倍耗时 ×4）。
+  // 所以改成「由追加内容维护末尾状态位」：只看本方法拿到的短串，不碰累积输出。
+  // 覆盖面：父类与仓库自身的全部追加都走 write / text / ensureNewLine / flushClose 四个入口
+  // （prosemirror-markdown 1.13.8 里 `this.out +=` 只出现在 flushClose / ensureNewLine /
+  // write / text 四处；本仓库的自定义序列化器也只用 state.write / text / ensureNewLine）。
+  atBlank() {
+    return this.nlBlank
+  }
+
+  static endsWithNewline(s) {
+    return !s || s.charCodeAt(s.length - 1) === 10
+  }
+
+  write(content) {
+    const wasBlank = this.nlBlank
+    const hadClosed = !!this.closed
+    super.write(content)
+    if (content) {
+      this.nlBlank = NlSerializerState.endsWithNewline(content)
+      return
+    }
+    // 没有正文：父类这次只可能补 delim（在空行上）或 flushClose 的换行
+    if (this.delim && wasBlank) {
+      this.nlBlank = NlSerializerState.endsWithNewline(this.delim)
+      return
+    }
+    this.nlBlank = hadClosed ? true : wasBlank
+  }
+
+  ensureNewLine() {
+    super.ensureNewLine()
+    this.nlBlank = true // 要么补了换行，要么本来就在空行上
+  }
+
+  flushClose(size) {
+    const hadClosed = !!this.closed
+    super.flushClose(size)
+    if (hadClosed) this.nlBlank = true // 只在 closed 时追加，且必定以 "\n" 收尾
+  }
+
+  text(t, escape = true) {
+    super.text(t, escape)
+    // 父类逐行：write() + 追加该行（转义只在字符前插反斜杠，不改末字符）+ 行间补 "\n"。
+    // 所以最终末字符 = 末行的末字符；末行为空（原文以 \n 收尾）时落下的是那个 "\n"。
+    const s = String(t == null ? '' : t)
+    const lastLine = s.slice(s.lastIndexOf('\n') + 1)
+    this.nlBlank = !lastLine || NlSerializerState.endsWithNewline(lastLine)
   }
 }
 

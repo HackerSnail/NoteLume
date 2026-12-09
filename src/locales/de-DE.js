@@ -1279,4 +1279,7 @@ export default {
   'ai.set.errBaseUrl': 'Die Adresse muss eine vollständige URL mit http:// oder https:// sein',
   'ai.set.errTooLong': '{field} ist auf {max} Zeichen begrenzt – auf eingefügten Zusatzinhalt prüfen',
   'ai.set.saved': 'KI-Einstellungen gespeichert',
+
+  // —— Zu große Einfügungen werden abgestuft (paste-clean.js / editor-view.js) ——
+  'msg.pasteDegraded': 'Diese Seite ist groß (etwa {before} Elemente); ein direktes Einfügen würde den Editor lange blockieren. Sie wurde auf das Textgerüst reduziert: {images} Bilder entfernt und Wrapper-Auszeichnung aufgelöst, übrig bleiben {after} Elemente. Für eine ganze Seite mit Bildern und Layout nutze die Browser-Erweiterung „Web-Clipping“; Ctrl+Z macht dieses Einfügen rückgängig.',
 }

@@ -1281,4 +1281,7 @@ export default {
   'ai.set.errBaseUrl': '接口地址需要是 http:// 或 https:// 开头的完整地址',
   'ai.set.errTooLong': '{field}最多 {max} 个字符，请检查是否粘贴了多余内容',
   'ai.set.saved': '已保存 AI 设置',
+
+  // —— 超大粘贴自动降级（paste-clean.js / editor-view.js） ——
+  'msg.pasteDegraded': '这段网页很大（约 {before} 个元素），直接插入会让界面长时间卡住。已自动精简为正文骨架：去掉 {images} 张图片、拆掉多余排版壳，剩 {after} 个元素。想连图带排版收整页，请用浏览器扩展「网页剪藏」；Ctrl+Z 可整段撤销这次粘贴。',
 }

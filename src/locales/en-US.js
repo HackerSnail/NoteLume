@@ -1281,4 +1281,7 @@ export default {
   'ai.set.errBaseUrl': 'The endpoint must be a full http:// or https:// URL',
   'ai.set.errTooLong': '{field} is limited to {max} characters — check for extra pasted content',
   'ai.set.saved': 'AI settings saved',
+
+  // —— Oversized pastes are downgraded (paste-clean.js / editor-view.js) ——
+  'msg.pasteDegraded': 'This page is large (about {before} elements) and inserting it as-is would freeze the editor for a long time. It was reduced to the article skeleton: {images} images dropped and wrapper markup unwrapped, leaving {after} elements. To keep a whole page with images and layout, use the “Web clipping” browser extension; Ctrl+Z undoes this paste.',
 }

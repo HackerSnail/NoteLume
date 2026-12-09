@@ -108,11 +108,80 @@ function collapseBrRuns(root) {
 
 /** 粘贴的 text/html → 摘掉结构垃圾后的 html 串。输入不是文本或为空时原样返回空串。 */
 export function cleanPastedHtml(source) {
+  return cleanPastedHtmlWithReport(source).html
+}
+
+// ==================== 超大粘贴的降级闸门 ====================
+//
+// 为什么需要：粘贴一整张网页（Ctrl+A → Ctrl+C）会产生上万块的文档。实测（真 Chromium +
+// 真编辑器，2026-12-09）：14,645 元素的页面插入后每次打字 50ms、序列化 68ms，还算能用；
+// 73,205 元素时序列化 967ms，而**自动保存每 2 秒就要序列化一次**——主线程长期占满，
+// 用户看到的就是「整个界面卡死，点侧栏没反应」（社区反馈的那条）。
+//
+// 序列化本身的 O(n²) 已在 editor-schema.js 的 NlSerializerState 里修掉（见那里的注释），
+// 但 prosemirror-markdown 逐节点的固有开销仍在（1MB markdown 约 3 秒），所以**入口必须拦**：
+// 超过闸门就自动精简成正文骨架，并让调用方弹一次说明（降级了什么、想保图文该走哪条路）。
+//
+// 阈值取 30,000 元素（≈1.2MB 剪贴板 HTML、≈200KB markdown）：插入后每次操作几十毫秒、
+// 序列化两百毫秒量级，自动保存（2s 防抖）追得上。
+export const PASTE_ELEMENT_LIMIT = 30000
+
+// 降级时拆掉的纯包裹层：它们不承载内容，只是网页排版的嵌套壳
+const UNWRAP_TAGS = new Set(['div', 'section', 'span', 'article', 'figure', 'figcaption', 'font', 'small'])
+
+/**
+ * 把整页 HTML 剥成正文骨架（原地改 doc.body）：
+ *   · `<img>` 整张去掉，alt 文字留下（读起来不丢信息，但不再有几十上百张远程图要加载）
+ *   · 单层包裹的 div / section / span 反复拆掉（网页的深层嵌套大多来自它们）
+ * 表格、列表、链接、标题、代码块都保留——它们是正文本身。
+ */
+function degradeLargePaste(root) {
+  let droppedImages = 0
+  for (const img of root.querySelectorAll('img')) {
+    const alt = (img.getAttribute('alt') || '').trim()
+    if (alt) img.replaceWith(root.ownerDocument.createTextNode(alt))
+    else img.remove()
+    droppedImages++
+  }
+  // 拆包裹：自内向外，最多 8 轮（父级拆掉后子级可能又变成单层壳）
+  for (let round = 0; round < 8; round++) {
+    let unwrapped = false
+    for (const el of root.querySelectorAll([...UNWRAP_TAGS].join(','))) {
+      if (!el.isConnected) continue
+      // 只拆「纯包装」：没有自己的文字、没有留得住的属性、且不是空的
+      if (el.childNodes.length === 0) continue
+      let hasOwnText = false
+      for (const c of el.childNodes) {
+        if (c.nodeType === 3 && c.nodeValue.trim()) { hasOwnText = true; break }
+      }
+      if (hasOwnText) continue
+      const frag = root.ownerDocument.createDocumentFragment()
+      while (el.firstChild) frag.appendChild(el.firstChild)
+      el.replaceWith(frag)
+      unwrapped = true
+    }
+    if (!unwrapped) break
+  }
+  return droppedImages
+}
+
+/**
+ * 与 cleanPastedHtml 同一套清洗，外加「太大了就降级」这一步，并把降级结果报出来。
+ * @returns {{html: string, report: null | {elementsBefore: number, elementsAfter: number, droppedImages: number}}}
+ *   report 为 null 表示原样通过（没触发闸门）；非 null 时调用方应把这件事告诉用户。
+ */
+export function cleanPastedHtmlWithReport(source) {
   const html = String(source == null ? '' : source)
-  if (!html.trim()) return ''
+  if (!html.trim()) return { html: '', report: null }
   const doc = new DOMParser().parseFromString('<body>' + html + '</body>', 'text/html')
   removeJunk(doc.body)
   pruneEmpty(doc.body)
   collapseBrRuns(doc.body)
-  return doc.body.innerHTML
+  const before = doc.body.querySelectorAll('*').length
+  let report = null
+  if (before > PASTE_ELEMENT_LIMIT) {
+    const droppedImages = degradeLargePaste(doc.body)
+    report = { elementsBefore: before, elementsAfter: doc.body.querySelectorAll('*').length, droppedImages }
+  }
+  return { html: doc.body.innerHTML, report }
 }
