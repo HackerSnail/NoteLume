@@ -269,6 +269,76 @@ check('md / canvas 之外的正文不参与（由调用方筛，函数只认传�
   assert.equal(r.candidates.length, 3)
 })
 
+console.log('弱匹配兜底（评审 2026-12-09 第 1 条：括号 / 空格名字的必然误判）')
+// 评审拿 `Screenshot (1).png` 实测：token 正则把空白与括号排除在外，下面五种写法**全部**漏判，
+// 而面板默认全勾 —— 一次误点就删掉还在用的图。这类名字一点都不罕见（Windows 截图默认命名就是
+// `屏幕截图 (1).png`，下载目录里 `image (2).jpg` 也常见）。
+const PAREN_TREE = [
+  { name: 'assets', path: 'assets', type: 'folder', children: [
+    { name: 'Screenshot (1).png', path: 'assets/Screenshot (1).png', type: 'file', children: null },
+    { name: 'Screenshot (2).png', path: 'assets/Screenshot (2).png', type: 'file', children: null },
+  ] },
+]
+const PAREN_FORMS = [
+  '![](<./assets/Screenshot (1).png>)',
+  '![](./assets/Screenshot%20(1).png)',
+  '![](<./assets/Screenshot%20(1).png>)',
+  '正文里提到 ./assets/Screenshot (1).png 这个路径',
+  '正文只写 Screenshot (1).png 这个名字',
+  '中文散文里贴着一个文件名：见Screenshot (1).png这张图', // 中文两侧不留空格，按 token 切会断在这里
+]
+check('评审列的五种写法全部算被引用（(2) 那张仍该是候选，反证不是「一律不判」）', () => {
+  for (const text of PAREN_FORMS) {
+    const r = findUnusedAttachments({ tree: PAREN_TREE, docs: [{ rel: 'a.md', text }] })
+    assert.deepEqual(r.candidates.map((c) => c.rel), ['assets/Screenshot (2).png'], `漏判：${text}`)
+  }
+})
+check('全角括号 / 无括号写法同样命中（squeeze 后归一）', () => {
+  for (const text of ['![](./assets/Screenshot（1）.png)', '![](./assets/Screenshot(1).png)']) {
+    const r = findUnusedAttachments({ tree: PAREN_TREE, docs: [{ rel: 'a.md', text }] })
+    assert.deepEqual(r.candidates.map((c) => c.rel), ['assets/Screenshot (2).png'], `漏判：${text}`)
+  }
+})
+check('两张都没被引用时两张都是候选（兜底不能把候选一律吃掉）', () => {
+  const r = findUnusedAttachments({ tree: PAREN_TREE, docs: [{ rel: 'a.md', text: '与本附件无关的正文' }] })
+  assert.deepEqual(r.candidates.map((c) => c.rel).sort(), ['assets/Screenshot (1).png', 'assets/Screenshot (2).png'])
+})
+check('跨篇分界不算引用（分隔符切断，不靠相邻篇拼出来的假命中）', () => {
+  const tree = [
+    { name: 'assets', path: 'assets', type: 'folder', children: [
+      { name: 'a.png', path: 'assets/a.png', type: 'file', children: null },
+    ] },
+  ]
+  // 两篇各写半截：squeeze 后直接拼起来正好是 assets/a.png，但任何一篇都没提这个名字
+  const r = findUnusedAttachments({ tree, docs: [{ rel: 'x.md', text: 'assets/a' }, { rel: 'y.md', text: '.png' }] })
+  assert.deepEqual(r.candidates.map((c) => c.rel), ['assets/a.png'])
+})
+
+console.log('附件目录：空白会被换成 -（评审第 2 条）')
+check('目录里的空白换成 -（裸链接带空格会被 markdown-it 整条不解析）', () => {
+  assert.deepEqual(normalizeAttachDir('我的 附件'), { ok: true, dir: '我的-附件' })
+  assert.deepEqual(normalizeAttachDir('我的  附件/sub dir'), { ok: true, dir: '我的-附件/sub-dir' })
+  assert.deepEqual(normalizeAttachDir('  a b  '), { ok: true, dir: 'a-b' })
+  assert.deepEqual(normalizeAttachDir('/我的 附件/'), { ok: true, dir: '我的-附件' })
+})
+check('制表符这类控制字符仍按非法拒（不走「换 -」那条路）', () => {
+  assert.deepEqual(normalizeAttachDir('a\tb'), { ok: false, reason: 'invalid' })
+})
+check('整段都是空白 → 拒（落不成目录名）', () => {
+  assert.deepEqual(normalizeAttachDir('a/   /b'), { ok: false, reason: 'invalid' })
+})
+check('规范化后的目录 + 指纹名拼出的链接里没有空白（存盘后仍是合法 markdown）', () => {
+  const dir = normalizeAttachDir('我的 附件').dir
+  const link = attachmentLink('notes/a.md', dir + '/pasted-abc123.png')
+  assert.equal(link, '../我的-附件/pasted-abc123.png')
+  assert.ok(!/\s/.test(link), link)
+})
+
+check('忽略名单的前导 / 不影响命中（评审第 8 条）', () => {
+  const r = findUnusedAttachments({ tree: TREE, docs: [{ rel: 'a.md', text: '无关正文' }], ignored: ['/assets/orphan.png'] })
+  assert.deepEqual(r.candidates.map((c) => c.rel).sort(), ['assets/ignored.png', 'assets/used-by-link.png', 'assets/used-by-name.png'])
+})
+
 console.log('扫描编排（I/O 注入）')
 // 编排用例要的是「树里既有附件、又有 md / canvas 正文」的库：正文源由函数自己从树里筛
 const TREE_WITH_DOCS = [

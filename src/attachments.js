@@ -134,7 +134,50 @@ export function collectMentions(texts) {
 }
 
 /**
+ * 弱匹配兜底（评审 2026-12-09 第 1 条）：把全库正文与候选名**同时 squeeze**
+ * （去掉空白与各种括号引号、小写），再做子串比对。
+ *
+ * 为什么必须放宽到子串：`屏幕截图 (1).png`（Windows 截图默认命名）、`image (2).jpg`（下载目录
+ * 常见）这类名字里的括号与空白让 token 正则抓不到，评审实测五种写法（尖括号包裹 / 百分号编码 /
+ * 正文提路径 / 正文只写名字）**全部漏判** —— 稳定的误报，而面板默认全勾，一次误点就删掉还在用的
+ * 图。子串比对是唯一能覆盖「名字夹在中文散文中间」的做法（按 token 切会在中文字符处断掉）。
+ * 方向仍然是保守的：只可能把候选判成「被引用」（少删），绝不反过来；跨篇误配同理（更保守）。
+ *
+ * 成本：正文 squeeze 一遍 + 每个候选一次 `includes`，且只在**强匹配没命中的那些候选**上跑；
+ * 扫描本身已经要逐篇读盘，这点内存与耗时是同量级。
+ */
+function filterBySqueeze(candidates, texts) {
+  if (!candidates.length) return candidates
+  const parts = []
+  for (const t of texts) {
+    const s = String(t == null ? '' : t)
+    parts.push(squeeze(s))
+    if (s.includes('%')) {
+      // 百分号编码的写法真的能显示（见 collectMentions 的注释），解出来再 squeeze 一份
+      try {
+        parts.push(squeeze(decodeURIComponent(s)))
+      } catch {
+        /* 不是合法百分号编码：原样那份上面已经收了 */
+      }
+    }
+  }
+  // 分隔符切断跨篇误配；它不在 squeeze 的字符集里，也不会出现在文件名里
+  const hay = parts.join('\u0000')
+  return candidates.filter((a) => {
+    const sq = squeeze(baseName(a.rel))
+    return sq ? !hay.includes(sq) : false
+  })
+}
+
+/** squeeze：去掉空白与各种括号引号（含全角）并小写 —— 弱匹配的归一化口径（两侧必须同源） */
+const SQUEEZE_RE = /[\s()（）[\]【】{}｛｝'"<>《》]/g
+function squeeze(s) {
+  return String(s == null ? '' : s).toLowerCase().replace(SQUEEZE_RE, '')
+}
+
+/**
  * 未引用附件 = 附件清单里「相对路径与文件名都没在正文出现过」且不在忽略名单里的那些。
+ * 强匹配（collectMentions）之后再过一道弱匹配兜底（filterBySqueeze）。
  * @param {object} p
  * @param {any} p.tree        scan_vault 结果
  * @param {Array<{rel:string,text:string}>} p.docs 全库文档正文（md / markdown / canvas）
@@ -144,8 +187,11 @@ export function collectMentions(texts) {
  */
 export function findUnusedAttachments({ tree, docs, exts, ignored } = {}) {
   const { list } = collectAttachments(tree, exts)
-  const mentions = collectMentions((docs || []).map((d) => d && d.text))
-  const skip = new Set((ignored || []).map((p) => normRel(p).toLowerCase()))
+  const texts = (docs || []).map((d) => (d && d.text) || '')
+  const mentions = collectMentions(texts)
+  // 忽略名单的前导 `/` 要剥掉：normalizeAttachments 会剥，但直接调本函数时
+  // `ignored: ['/assets/x.png']` 不该因此失效（评审第 8 条）
+  const skip = new Set((ignored || []).map((p) => normRel(p).replace(/^\/+/, '').toLowerCase()))
   const candidates = []
   for (const a of list) {
     const relLower = a.rel.toLowerCase()
@@ -153,7 +199,8 @@ export function findUnusedAttachments({ tree, docs, exts, ignored } = {}) {
     if (mentions.rels.has(relLower) || mentions.names.has(a.name.toLowerCase())) continue
     candidates.push(a)
   }
-  return { candidates, scanned: (docs || []).length, attachments: list.length }
+  const kept = filterBySqueeze(candidates, texts)
+  return { candidates: kept, scanned: texts.length, attachments: list.length }
 }
 
 /**
@@ -210,6 +257,10 @@ export function attachmentLink(mdRel, attachRel) {
  * 开头的 `/` 按「库根相对」接受（Obsidian 的写法就是 /attachments，用户会照着填）；
  * 盘符、`..`、文件名禁用字符一律拒绝——Rust 的 import_vault_file 只认库内目标，
  * 让它去建 `C:\...` 或 `../x` 只会拿一个难懂的后端报错回来。
+ * 段内空白换成 `-`（评审 2026-12-09 第 2 条）：写进 md 的是裸路径，而 markdown-it 的
+ * 裸 destination 不允许空格——`![](../我的 附件/x.png)` 存盘后会变成一行字面文本
+ * （当下看不出问题，因为内存里的 PM 节点 src 带空格时 WebView 照样把图加载出来）。
+ * 与附件命名的口径一致（文件名做空格→`-`，目录同样做）。设置页会把规范化后的值回填。
  * @returns {{ok:true, dir:string} | {ok:false, reason:'absolute'|'escape'|'invalid'}}
  *   dir 为空串表示「文档同级 assets/」（既有行为）。
  */
@@ -219,11 +270,15 @@ export function normalizeAttachDir(raw) {
   if (/^[A-Za-z]:/.test(s)) return { ok: false, reason: 'absolute' }
   const segs = s.split('/').filter((x) => x !== '' && x !== '.')
   if (!segs.length) return { ok: true, dir: '' }
+  const out = []
   for (const seg of segs) {
     if (seg === '..') return { ok: false, reason: 'escape' }
     if (/[\\:*?"<>|\u0000-\u001f]/.test(seg)) return { ok: false, reason: 'invalid' }
+    const clean = seg.replace(/\s+/g, '-').replace(/^-+|-+$/g, '')
+    if (!clean) return { ok: false, reason: 'invalid' } // 整段都是空白，落不成目录名
+    out.push(clean)
   }
-  return { ok: true, dir: segs.join('/') }
+  return { ok: true, dir: out.join('/') }
 }
 
 /**

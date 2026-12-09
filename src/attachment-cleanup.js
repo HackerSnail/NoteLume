@@ -6,8 +6,13 @@
 //   · **候选默认勾满**（与那套插件的观感一致），但确认框里写明条数，且「全选」可一键反选。
 //   · **进度画在面板里**：仓库的 setStatus 早就不上屏了（只剩 console 与 mac 菜单重建），
 //     扫描动辄上千篇文档，用户必须看得见它还在跑。
-//   · **忽略名单落 settings.json**（attachments.ignored），不是 localStorage：它与库内容绑定，
-//     换台机器 / 重新装应用时该跟着库走。
+//   · **忽略名单落 settings.json**（attachments.ignored），不是 localStorage：它是应用配置
+//     （`<app_config_dir>/settings.json`，全局单文件），**不随知识库移动** —— 多库时按相对路径
+//     命中，A 库忽略过的路径会让 B 库的同名附件一起跳过（评审 2026-12-09 第 7 条）。
+//     设置页有「已忽略的附件 · 全部恢复」入口，文案里点明了这一点。
+//   · **有文档读不出来时不预勾候选**（第 4 条）：那些文档的引用看不见，结果偏激进，
+//     不可逆动作的门槛要高出一档。
+//   · 扫描前先把脏窗格刷盘（第 3 条）：readMd 读磁盘正文，未保存的编辑只在内存里。
 //   · 面板自己不做 I/O：scan 的 io 与删除链路都由 main.js 注入（同 git-panel / snapshot-panel 模式），
 //     这样 jsdom 里能整体打桩跑，不必真起 Tauri。
 //
@@ -27,7 +32,7 @@ import { scanUnusedAttachments, toggleIgnored } from './attachments.js'
  * @param {(msg:string) => void} [deps.setStatus]
  */
 export function createAttachmentCleanup(deps) {
-  const { getAttachments, setAttachments, getVaultRoot, io, onDelete, confirm } = deps
+  const { getAttachments, setAttachments, getVaultRoot, io, onDelete, confirm, beforeScan } = deps
   const setStatus = deps.setStatus || (() => {})
 
   let overlay = null
@@ -37,7 +42,7 @@ export function createAttachmentCleanup(deps) {
   let runToken = 0 // 关掉面板 / 重开一次就让上一轮扫描的回调失效
   let scanning = false
   // 面板状态：phase = scanning | list | log | empty
-  let view = { phase: 'scanning', candidates: [], selected: new Set(), failed: [], docs: 0, attachments: 0, log: [] }
+  let view = { phase: 'scanning', candidates: [], selected: new Set(), failed: [], docs: 0, attachments: 0, log: [], logFailed: [] }
 
   function el(tag, cls, text) {
     const n = document.createElement(tag)
@@ -109,6 +114,11 @@ export function createAttachmentCleanup(deps) {
     if (view.phase === 'log') {
       bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.logDone', { n: view.log.length })))
       for (const rel of view.log) bodyEl.appendChild(fileRow(rel))
+      // 没删成功的单独列出来并逐条标「未删除」：日志是给用户核对结果的，
+      // 把失败项混进「已移入回收站」的名单里等于骗他文件已经不在了（评审第 6 条）
+      for (const rel of view.logFailed || []) {
+        bodyEl.appendChild(fileRow(rel, el('span', 'nl-ap-val', t('att.logFailedMark'))))
+      }
       bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.logHint')))
       return
     }
@@ -154,8 +164,10 @@ export function createAttachmentCleanup(deps) {
     scanning = true
     setStatusText(t('att.deleting', { n: rels.length }))
     try {
-      const failedN = await onDelete(rels)
-      view.log = rels
+      const failedRels = await onDelete(rels)
+      const failedList = Array.isArray(failedRels) ? failedRels : []
+      view.log = rels.filter((r) => !failedList.includes(r))
+      view.logFailed = failedList
       view.phase = 'log'
       if (getAttachments().showDeleteLog === false) {
         close()
@@ -164,7 +176,7 @@ export function createAttachmentCleanup(deps) {
       // 日志态只留一个「关闭」：删除已完成，没有再删一次的入口
       renderLog()
       // 部分失败照常出日志（删成功的那部分是真的删了），把失败条数补在面板底部
-      if (failedN) setStatusText(t('att.deletePartial', { n: failedN }), true)
+      if (failedList.length) setStatusText(t('att.deletePartial', { n: failedList.length }), true)
     } catch (e) {
       setStatusText(t('att.deleteFailed', { err: (e && e.message) || e }), true)
     } finally {
@@ -195,6 +207,14 @@ export function createAttachmentCleanup(deps) {
     render()
     setStatusText(t('att.scanning'))
     try {
+      // 评审第 3 条：先把脏窗格刷盘，再读磁盘对账（未保存的引用只在内存里）
+      if (typeof beforeScan === 'function') {
+        try {
+          await beforeScan()
+        } catch (_) {
+          /* 刷盘失败不阻断扫描：结果里会有 failed 提示，且此时不预勾候选 */
+        }
+      }
       const r = await scanUnusedAttachments({
         vaultRoot,
         io,
@@ -206,15 +226,19 @@ export function createAttachmentCleanup(deps) {
       })
       if (token !== runToken) return // 面板已关闭 / 已重开：这一轮结果作废
       const candidates = r.candidates
+      const failed = r.failed || []
       view = {
         phase: candidates.length ? 'list' : 'empty',
         candidates,
-        // 默认勾满：判定是保守口径，删除还要过确认框，全勾省一轮点击；「全选」按钮即反选
-        selected: new Set(candidates.map((c) => c.rel)),
-        failed: r.failed || [],
+        // 默认勾满：判定是保守口径，删除还要过确认框，全勾省一轮点击；「全选」按钮即反选。
+        // 但有读不出来的文档时**不预勾**（评审第 4 条）：那些文档的引用看不见，候选会偏激进，
+        // 不可逆动作的门槛要高出一档 —— 让用户自己勾。
+        selected: new Set(failed.length ? [] : candidates.map((c) => c.rel)),
+        failed,
         docs: r.scanned,
         attachments: r.attachments,
         log: [],
+        logFailed: [],
       }
       render()
       setStatusText(t('att.scanDone', { attachments: r.attachments, n: candidates.length }))

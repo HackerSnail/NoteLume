@@ -93,8 +93,9 @@ function makePanel(over = {}) {
       scanTree: over.scanTree || (async () => ASSET_TREE),
       readMd: over.readMd || (async () => '![](./assets/used.png)'),
     },
-    onDelete: over.onDelete || (async (rels) => { calls.deleted.push(...rels); return 0 }),
+    onDelete: over.onDelete || (async (rels) => { calls.deleted.push(...rels); return [] }),
     confirm: over.confirm || (async (msg, title) => { calls.confirmed.push({ msg, title }); return true }),
+    beforeScan: over.beforeScan,
     setStatus: () => {},
   })
   return { panel, calls, settings }
@@ -222,14 +223,18 @@ checkAsync('删除日志关掉时：删完直接关面板', async () => {
   assert.equal(overlay(), null, '面板已经关了')
 })
 
-checkAsync('部分失败照常出日志，并把失败条数说在面板底部', async () => {
-  const { panel } = makePanel({ onDelete: async () => 1 })
+checkAsync('部分失败：日志把删成功的与没删掉的分别列，底部只说失败条数', async () => {
+  // 评审 2026-12-09 第 6 条：onDelete 回的是**没删掉的相对路径**，日志不能再把它们算进「已移入」
+  const { panel } = makePanel({ onDelete: async () => ['assets/orphan2.png'] })
   panel.open()
   await flush()
   deleteBtn(2).click()
   await flush()
-  assert.equal(statusText(), t('att.deletePartial', { n: 1 }), '底部提示')
-  assert.ok(bodyText().includes(t('att.logHint')), '日志照出')
+  assert.equal(statusText(), t('att.deletePartial', { n: 1 }), '底部提示只算失败的那些')
+  assert.ok(bodyText().includes(t('att.logDone', { n: 1 })), '「已移入」只算真删掉的：' + bodyText())
+  assert.ok(bodyText().includes('assets/orphan1.png'), '删成功的照列')
+  assert.ok(bodyText().includes('assets/orphan2.png'), '没删掉的也要列出来')
+  assert.ok(bodyText().includes(t('att.logFailedMark')), '并逐条标注未删除：' + bodyText())
   panel.close()
 })
 
@@ -243,7 +248,7 @@ checkAsync('扫描失败：面板不崩，底部给一句失败原因', async ()
   panel.close()
 })
 
-checkAsync('读不出来的文档要在面板里说明（结果偏保守）', async () => {
+checkAsync('读不出来的文档要在面板里说明（结果偏激进）', async () => {
   const { panel } = makePanel({
     // 树里得有两篇 md，否则「读不出来」这条根本没机会发生
     scanTree: async () => [
@@ -255,6 +260,41 @@ checkAsync('读不出来的文档要在面板里说明（结果偏保守）', as
   panel.open()
   await flush()
   assert.ok(bodyText().includes(t('att.failedDocs', { n: 1 })), bodyText())
+  panel.close()
+})
+
+checkAsync('有文档读不出来时不预勾候选（不可逆动作的门槛抬高一档）', async () => {
+  // 评审 2026-12-09 第 4 条：读不出来的文档，引用看不见 → 候选偏激进，不能默认勾满
+  const { panel } = makePanel({
+    scanTree: async () => [
+      { name: 'assets', path: 'assets', type: 'folder', children: [
+        { name: 'orphan.png', path: 'assets/orphan.png', type: 'file', children: null },
+      ] },
+      { name: 'a.md', path: 'a.md', type: 'file', children: null },
+      { name: 'b.md', path: 'b.md', type: 'file', children: null },
+    ],
+    readMd: async (_root, rel) => { if (rel === 'b.md') throw new Error('boom'); return '与本附件无关的正文' },
+  })
+  panel.open()
+  await flush()
+  const rows = bodyRows()
+  assert.equal(rows.length, 1, 'orphan.png 是候选：' + labels().join('|'))
+  assert.equal(rows[0].querySelector('input[type=checkbox]').checked, false, '不预勾')
+  assert.ok(bodyText().includes(t('att.failedDocs', { n: 1 })), '并说明原因：' + bodyText())
+  assert.equal(deleteBtn(1), undefined, '一个都没勾时按钮回到无条数形态')
+  panel.close()
+})
+
+checkAsync('扫描前先刷盘：beforeScan 在 scanTree 之前被调', async () => {
+  // 评审第 3 条：readMd 读磁盘正文，未保存的编辑只在内存里（自动保存默认关）
+  const order = []
+  const { panel } = makePanel({
+    beforeScan: async () => { order.push('flush') },
+    scanTree: async () => { order.push('scanTree'); return ASSET_TREE },
+  })
+  panel.open()
+  await flush()
+  assert.deepEqual(order, ['flush', 'scanTree'], '刷盘必须发生在读盘之前')
   panel.close()
 })
 
@@ -286,11 +326,12 @@ checkAsync('附件相关词条五种语言都齐', async () => {
   const keys = [
     'cmd.app.cleanAttachments',
     'ap.attachments', 'ap.attachFolder', 'ap.attachFolderHint', 'ap.attachFolderBad', 'ap.attachLog',
+    'ap.attachIgnored', 'ap.attachIgnoredRestore', 'ap.attachIgnoredHint',
     'att.title', 'att.scanning', 'att.progress', 'att.scanDone', 'att.scanFailed', 'att.noVault',
     'att.intro', 'att.stats', 'att.scopeHint', 'att.failedDocs', 'att.none',
     'att.selectAll', 'att.unselectAll', 'att.deleteSelected', 'att.deleteSelectedN',
     'att.deleteConfirm', 'att.deleteTitle', 'att.deleting', 'att.deleteFailed', 'att.deletePartial',
-    'att.logDone', 'att.logHint', 'att.ignore', 'att.ignoredOne',
+    'att.logDone', 'att.logFailedMark', 'att.logHint', 'att.ignore', 'att.ignoredOne',
   ]
   for (const loc of LOCALES) {
     const m = MESSAGES[loc.id]

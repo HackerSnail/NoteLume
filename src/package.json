@@ -105,6 +105,7 @@
     "test:inline-html-img": "node tests/inline-html-img.test.mjs",
     "test:attachments": "node tests/attachments.test.mjs",
     "test:attachment-cleanup-dom": "node tests/attachment-cleanup-dom.test.mjs",
+    "test:attachments-settings-dom": "node tests/attachments-settings-dom.test.mjs",
     "audit:osv": "node tools/osv-audit.mjs"
 
   },

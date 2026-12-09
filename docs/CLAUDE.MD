@@ -644,23 +644,23 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 
 **① 附件存档目录**（设置页「设置-外观」最末的「附件」区块，settings.json 的 `attachments` 段）
 
-* `folder`：库内相对目录，空串 = 维持各文档同级 `assets/`。开头的 `/` 按库根相对接受（`/attachments` → `attachments`）；盘符、`..`、文件名禁用字符当场拒绝并在输入框下提示（`attachments.js` 的 `normalizeAttachDir`）。
+* `folder`：库内相对目录，空串 = 维持各文档同级 `assets/`。开头的 `/` 按库根相对接受（`/attachments` → `attachments`）；盘符、`..`、文件名禁用字符当场拒绝并在输入框下提示（`attachments.js` 的 `normalizeAttachDir`）。**段内空白换成 `-`**（评审返工第 2 条）：写进 md 的是裸链接，而 markdown-it 的裸 destination 不允许空格 —— `![](../我的 附件/x.png)` 存盘后会变成一行字面文本（当下看不出问题，因为内存里的 PM 节点 src 带空格时 WebView 照样把图加载出来）。设置页回显规范化后的值，用户看得见自己填的目录变成了什么。
 * `showDeleteLog`：删除后是否弹日志，只有显式 `false` 算关。
-* `ignored`：用户点过「忽略此文件」的清单（库内相对路径），上限 2000 条。
+* `ignored`：用户点过「忽略此文件」的清单（库内相对路径），上限 2000 条。**它存在应用配置里（`<app_config_dir>/settings.json`，全局单文件）、不随库移动**：多库时按相对路径命中，A 库忽略过的路径会让 B 库的同名附件一起跳过。设置页的「已忽略的附件 · 全部恢复」是它的恢复入口（评审第 5 条），点一下就清空整份名单。
 * 落盘路径：编辑器粘贴 / 拖入的唯一接缝是 `editor-view.js` 的 `insertImageFiles`。`ctx.attachDir` 非空时改走 `tauri-bridge.js` 的 `saveAttachmentFromFile` → Rust `import_vault_file`（建目录、净化文件名、库内越界校验、同名同内容不重写都在 Rust 侧），否则仍走 `save_image_bytes`。两条都返回**相对当前文档**的链接，`ctx.attachDir` 由 `main.js` 的 `createPaneEditor` 每次现读设置给出。
 * **附件名两条路统一 `pasted-<内容指纹>`**：JS 侧按 Rust `fnv1a()` 同口径实现 64 位 FNV-1a（两个 32 位半区 + 16 位分块乘法，不用 BigInt），测试用标准向量钉住（`hello` → `a430d84680aabd0b`）。同内容同名 ⇒ `import_vault_file` 那侧「不重写、原样返回」，去重照旧。链接仍是裸路径，但文件名是纯十六进制，没有空白与编码问题。
 * **图片白名单唯一真源是 `src/image-exts.js`**：`tauri-bridge.js`（`isImagePath`）/ `site-export.js` / `attachments.js` 都从它取，别再各抄一份；Rust 侧 `lib.rs` 的 `IMG_EXTS` 跨语言没法共享，改动要手工同步。
 
 **② 未引用附件扫描**（命令 `app.cleanAttachments`，菜单条「文件」组 + 命令面板，`MENU_NEEDS_VAULT` 门控）
 
-* 面板 `attachment-cleanup.js`：扫描 → 列出候选（默认全勾）→ 逐行「忽略此文件」→ 确认后删除 → 删除日志（可关）。进度画在面板底部，因为 `setStatus` 早就不上屏。
+* 面板 `attachment-cleanup.js`：扫描 → 列出候选（默认全勾）→ 逐行「忽略此文件」→ 确认后删除 → 删除日志（可关）。进度画在面板底部，因为 `setStatus` 早就不上屏。**扫描前先把脏窗格刷盘**（`beforeScan` 由 main.js 注入为「对 `dirtyPaneIds()` 逐个 `savePane(pid, false)`」）：`readMd` 读的是磁盘正文，而未保存的编辑只在内存里（自动保存默认关），图片却是**立刻**落盘的 —— 不刷盘就会把还在用的图报成候选（评审第 3 条）。
+* **有文档读不出来时不预勾候选**（评审第 4 条），且 `att.failedDocs` 的方向是「偏**激进**」：读不出来 = 那些文档的引用看不见 = 它们引用的附件**更容易**被列为候选。这是删除前给用户看的安全提示，写反了比不写更危险。
 * 扫描范围**只到图片附件**：`scan_vault → scan_dir` 只把 `.md` / `.canvas` / `IMG_EXTS` 放进树，树里没有 pdf / mp3，所以不做「自定义附件类型」的设置（要扩范围得先放宽 Rust 的 `scan_dir`，属另一项）。
-* **判定保守**：附件的相对路径或文件名在任一正文里出现过就算被引用。`collectMentions` 抓所有 `xxx.ext` token（覆盖 `![]()`、`![[ ]]`、行内 `<img>`、frontmatter、画布 JSON、行内代码与纯文本），并额外记一份 `percent_decode` 后的真名。宁可漏报（留着不该留的）也不误报（删掉还在用的）。
-* 读不回来的文档会让结果偏保守，返回值里的 `failed` 在面板上明说。
-* 删除走既有 `delete_file`（系统回收站），逐个删、单个失败不中断；图片不进索引，删完仍调 `removeIndexDoc` 兜底，并**必须自己重扫文件树**——`fs_watcher` 有意忽略 `assets` 目录内的变动，等不到它推刷新。
+* **判定口径 = 强匹配 + 弱匹配兜底**。强匹配：附件的相对路径或文件名在任一正文里出现过就算被引用，`collectMentions` 抓所有 `xxx.ext` token（覆盖 `![]()`、`![[ ]]`、行内 `<img>`、frontmatter、画布 JSON、行内代码与纯文本），并额外记一份 `percent_decode` 后的真名。**弱匹配兜底**（评审第 1 条）：token 正则把空白与括号排除在外，`屏幕截图 (1).png` / `image (2).jpg` 这类名字**五种写法全漏判**（评审实测），所以强匹配没命中的候选还要再比一遍「去掉空白与括号（含全角）」的正文与文件名子串（`filterBySqueeze`，正文侧额外试一遍百分号解码，跨篇用 `\u0000` 分隔切断误配）。两条都只往「少删」偏：宁可漏报（留着不该留的）也不误报（删掉还在用的）。
+* 删除走既有 `delete_file`（系统回收站），逐个删、单个失败不中断；图片不进索引，删完仍调 `removeIndexDoc` 兜底，并**必须自己重扫文件树**——`fs_watcher` 有意忽略 `assets` 目录内的变动，等不到它推刷新。`onDelete` 回的是**没删掉的相对路径**（不是失败条数）：日志把成功与失败分别列，失败项逐条标 `att.logFailedMark`，`att.logDone` 只数真删掉的（评审第 6 条）。
 * I/O 全注入（`{ scanTree, readMd }`），与 `plain-export` / `site-export` 同一个整库口径：逐篇 `readMd`。大库会慢，面板上有进度。
 
-**测试**：`tests/attachments.test.mjs`（35 条，纯逻辑）、`tests/attachment-cleanup-dom.test.mjs`（13 条，jsdom 跑真面板 + 五语言词条齐全断言）。新增词条 30 条 × 5 语言，`t()` 键族 `att.*` / `ap.attach*` / `cmd.app.cleanAttachments`。
+**测试**：`tests/attachments.test.mjs`（44 条，纯逻辑：评审列的五种漏判写法 + 全角括号 + 跨篇分界 + 目录空白 + 忽略名单前导斜杠）、`tests/attachment-cleanup-dom.test.mjs`（16 条，jsdom 跑真面板 + 五语言词条齐全断言：含「不预勾」/「日志标失败」/「beforeScan 在 scanTree 之前」）、`tests/attachments-settings-dom.test.mjs`（5 条，jsdom 跑真设置页：目录空白回显 / 非法值不落盘 / 忽略名单恢复）。词条 `att.*` / `ap.attach*` / `cmd.app.cleanAttachments` 五语言。
 
 **未实测**：菜单条目与面板在真机应用里的目视（本机没有 Rust 工具链，起不了 `tauri dev`）；`import_vault_file` 归档路径的真机落盘；mac / Linux。
 

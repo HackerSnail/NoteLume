@@ -2936,20 +2936,21 @@ async function pasteDegradedNotice(info) {
     /* 说明框弹不出来不该影响已经完成的粘贴 */
   }
  * 批量删除未引用附件（走系统回收站）。确认框由扫描面板弹过，这里不再问第二遍；
- * 逐个删、单个失败不中断（把失败条数回给面板，别让一条坏文件吃掉整批）。
- * @returns {Promise<number>} 失败条数
+ * 逐个删、单个失败不中断，并把**没能删掉的相对路径**回给面板 —— 日志里要逐条标出来，
+ * 不能让失败项混进「已移入回收站」的名单里（评审 2026-12-09 第 6 条）。
+ * @returns {Promise<string[]>} 没能删除的库内相对路径
  */
 async function deleteAttachments(rels) {
   const root = state.vaultRoot
-  if (!root) return 0
-  let failed = 0
+  if (!root) return []
+  const failed = []
   for (const rel of rels) {
     try {
       await deleteFile(root, rel)
       // 索引同步：图片本来就不进索引（lib.rs 的 is_image 注释），这里是给「万一被索引过」兜底
       try { await removeIndexDoc(rel) } catch (_) {}
     } catch (_) {
-      failed++
+      failed.push(rel)
     }
   }
   // 必须自己重扫一次树：fs_watcher 有意忽略 assets 目录内的变动（图片由应用自己管），
@@ -5983,6 +5984,14 @@ async function boot() {
     onDelete: deleteAttachments,
     confirm: confirmDialog,
     setStatus,
+    // 扫描前先刷盘（评审 2026-12-09 第 3 条）：readMd 读的是磁盘正文，而未保存的编辑只在
+    // 内存里（自动保存默认关，见 state.autosave）。粘贴图片是**立刻**落盘的、引用却可能还
+    // 没写进那篇 md —— 不先刷盘就会把还在用的图报成候选，而面板默认全勾。
+    beforeScan: async () => {
+      for (const pid of dirtyPaneIds()) {
+        try { await savePane(pid, false) } catch (_) { /* 刷不进去顶多漏判，面板另有 failed 提示 */ }
+      }
+    },
   })
   // 「AI」：设置写 settings.json 的 ai 段；侧栏 AI 面板针对当前文档问答，
   // 选区任务（右键 / 命令面板）的结果在浮层里流式预览后写回文档

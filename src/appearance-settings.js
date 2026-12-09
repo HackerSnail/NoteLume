@@ -552,6 +552,35 @@ export function createAppearanceSettings(deps) {
     })
     logRow.appendChild(val)
     bodyEl.appendChild(logRow)
+
+    // 忽略名单的恢复入口（评审 2026-12-09 第 5 条）：扫描面板的「忽略此文件」说「可在设置里
+    // 恢复」，此前设置页只有目录与日志两项，没有对应入口，等于给了张空头支票。
+    const igRow = document.createElement('div')
+    igRow.className = 'nl-ap-row'
+    const igLabel = document.createElement('span')
+    igLabel.className = 'nl-ap-label'
+    igLabel.textContent = t('ap.attachIgnored')
+    igRow.appendChild(igLabel)
+    const igVal = document.createElement('span')
+    igVal.className = 'nl-ap-val'
+    const igBtn = document.createElement('button')
+    igBtn.className = 'nl-ks-btn'
+    igBtn.textContent = t('ap.attachIgnoredRestore')
+    const syncIg = () => {
+      const n = (getAttachments().ignored || []).length
+      igVal.textContent = String(n)
+      igBtn.disabled = n === 0
+    }
+    syncIg()
+    igRow.appendChild(igVal)
+    // 传整份空名单（不是增量）：main.js 那边照常归一化 + JSON 比对后落盘
+    igBtn.addEventListener('click', () => {
+      setAttachments({ ignored: [] })
+      syncIg()
+    })
+    igRow.appendChild(igBtn)
+    bodyEl.appendChild(igRow)
+    hint('ap.attachIgnoredHint')
   }
 
   function render() {
