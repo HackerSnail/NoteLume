@@ -37,6 +37,7 @@ sha2 = "0.10"
 docx-rs = "0.4"
 # 文件系统监听：检测外部对库文件的增删改，自动刷新树
 notify = { version = "6", features = ["crossbeam-channel"] }
+# 图片魔数识别 / 文件内容嗅探：0.22.0 原由 tauri-utils 间接引入，此处显式声明
 infer = "0.22"
 
 # Phase 1（虚拟化方案）：Markdown → ProseMirror JSON 的后台解析。pulldown-cmark 纯 Rust、
