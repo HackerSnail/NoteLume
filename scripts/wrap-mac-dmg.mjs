@@ -45,8 +45,9 @@ const dmg = join(dmgDir, `NoteLume_${version}_${arch}.dmg`)
 execFileSync('codesign', ['--force', '--deep', '-s', '-', app], { stdio: 'inherit' })
 
 // ② 重签 .app 之后再重建 updater 归档：删除旧的 .app.tar.gz / .sig（基于补签名前的旧 app），
-//    用 tauri signer 对最终 .app 重新打包并签名。缺签名密钥（本地未配 updater 密钥）时
-//    跳过这一步，不阻断 dmg 收尾；CI 已在 build 步骤从 secrets 注入私钥。
+//    再让 CLI 重新走一次 bundle 打包，把补签名后的 .app 打成 .app.tar.gz 并用 updater
+//    私钥重新签 .sig。缺签名密钥（本地未配 updater 密钥）时跳过这一步，不阻断 dmg 收尾；
+//    CI 已在 build 步骤从 secrets 注入私钥。
 const macosDir = join(bundle, 'macos')
 for (const stale of readdirSync(macosDir)) {
   if (/\.app\.tar\.gz(\.sig)?$/.test(stale)) rmSync(join(macosDir, stale), { force: true })
@@ -54,14 +55,14 @@ for (const stale of readdirSync(macosDir)) {
 const cli = join(root, 'src', 'node_modules', '@tauri-apps', 'cli', 'tauri.js')
 if (existsSync(cli)) {
   try {
-    // signer sign 直接签最终 .app；归档名由 CLI 按 <productName>.app.tar.gz 生成。
-    // 签名绑定 app 版本，避免被篡改的清单把新版本号配到旧产物上。
-    execFileSync('node', [cli, 'signer', 'sign', '--app-version', version, app], { stdio: 'inherit' })
+    // 重新 bundle 只出 app（bundles: app），CLI 会按补签名后的 .app 重建 tar.gz 归档，
+    // 并在私钥可用时生成对应的 .sig；归档/签名都绑定当前版本号。
+    execFileSync('node', [cli, 'bundle', '--bundles', 'app'], { stdio: 'inherit' })
   } catch (err) {
-    console.warn('updater 归档重签跳过（可能未配置 TAURI_SIGNING_PRIVATE_KEY）：', err.message)
+    console.warn('updater 归档重建跳过（可能未配置 TAURI_SIGNING_PRIVATE_KEY）：', err.message)
   }
 } else {
-  console.warn('找不到 tauri CLI，跳过 updater 归档重签')
+  console.warn('找不到 tauri CLI，跳过 updater 归档重建')
 }
 
 const stage = join(root, 'tmp', 'dmg-stage')
