@@ -10,6 +10,15 @@ export default {
   'common.rename': '重新命名',
   'common.none': '（暫無）',
   'common.input': '輸入',
+  'update.checking': '正在檢查更新…',
+  'update.upToDate': '目前已是最新版本',
+  'update.readyTitle': '發現新版本 {version}',
+  'update.readyBody': '更新說明：{notes}',
+  'update.downloading': '正在下載更新… {progress}%',
+  'update.installing': '正在安裝更新，完成後將自動重啟…',
+  'update.installNow': '立即安裝並重啟',
+  'update.later': '稍後再說',
+  'update.failed': '檢查或安裝更新失敗：{err}',
   'common.on': '開啟',
   'common.off': '關閉',
 
@@ -74,6 +83,7 @@ export default {
   'cmd.app.git.remote': 'Git：設定遠端 origin…',
   'cmd.app.lang': '介面語言：{name}',
   'cmd.app.about': '關於 文溯',
+  'cmd.app.checkUpdate': '檢查更新',
 
   'cmd.editor.undo': '還原',
   'cmd.editor.redo': '重做',

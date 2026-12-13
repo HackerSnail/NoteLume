@@ -6,6 +6,7 @@
 import { t } from './i18n.js'
 import pkg from './package.json'
 import { messageDialog, openExternalUrl } from './tauri-bridge.js'
+import { checkForUpdates } from './update-manager.js'
 
 const REPO = 'https://github.com/HackerSnail/NoteLume'
 
@@ -65,17 +66,21 @@ export function openAboutDialog() {
 
   const row = document.createElement('div')
   row.className = 'nl-prompt-row nl-about-row'
-  const mkBtn = (label, url) => {
+  const mkLinkBtn = (label, url) => {
     const b = document.createElement('button')
     b.className = 'nl-prompt-btn'
     b.textContent = label
     b.addEventListener('click', () => openExternal(url))
     return b
   }
+  const updateBtn = document.createElement('button')
+  updateBtn.className = 'nl-prompt-btn primary'
+  updateBtn.textContent = t('about.checkUpdate')
+  updateBtn.addEventListener('click', () => checkForUpdates({ manual: true }))
   row.append(
-    mkBtn(t('about.checkUpdate'), REPO + '/releases'),
-    mkBtn(t('about.licenses'), REPO + '/blob/master/LICENSE'),
-    mkBtn(t('about.website'), REPO),
+    updateBtn,
+    mkLinkBtn(t('about.licenses'), REPO + '/blob/master/LICENSE'),
+    mkLinkBtn(t('about.website'), REPO),
   )
 
   const copyright = document.createElement('div')

@@ -143,6 +143,7 @@ export function buildMacMenuSpec(ctx = {}) {
   const groups = [
     group('app', ctx.appName || 'NoteLume', [
       role('About'),
+      'app.checkUpdate',
       'sep',
       'app.shortcuts',
       'app.appearance',

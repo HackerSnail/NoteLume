@@ -17,6 +17,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2.14.1"
+tauri-plugin-process = "2.4.0"
 # 不挂 tauri-plugin-single-instance（2026-11-06 起）：支持应用多开，第二次启动起独立
 # 实例。已关联文件的启动参数各实例自己处理（launch_targets 冷启动路径与 mac 的
 # RunEvent::Opened 都是每进程一份），摘掉转发层即可；代价见 lib.rs 文件打开链路的注释。

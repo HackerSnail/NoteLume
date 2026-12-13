@@ -102,6 +102,9 @@
     "test:outline-rail-dom": "node tests/outline-rail-dom.test.mjs",
     "test:doc-name": "node tests/doc-name.test.mjs",
     "test:inline-html-img": "node tests/inline-html-img.test.mjs",
+    "test:attachments": "node tests/attachments.test.mjs",
+    "test:attachment-cleanup-dom": "node tests/attachment-cleanup-dom.test.mjs",
+    "test:attachments-settings-dom": "node tests/attachments-settings-dom.test.mjs",
     "audit:osv": "node tools/osv-audit.mjs"
 
   },
@@ -117,6 +120,8 @@
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-clipboard-manager": "^2",
     "@tauri-apps/plugin-dialog": "^2",
+    "@tauri-apps/plugin-updater": "^2.14.1",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "highlight.js": "^11.9.0",
     "js-yaml": "^5.4.3",
     "katex": "^0.18.2",

@@ -33,6 +33,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "resources": {
       "icons/file-markdown.ico": "icons/file-markdown.ico",
       "icons/file-canvas.ico": "icons/file-canvas.ico",
@@ -66,6 +67,14 @@
         "depends": [
           "hicolor-icon-theme",
           "desktop-file-utils"
+        ]
+      }
+    },
+    "plugins": {
+      "updater": {
+        "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY",
+        "endpoints": [
+          "https://gitee.com/hackerSnail/note-lume/releases/latest/download/latest.json"
         ]
       }
     },
