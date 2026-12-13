@@ -6,6 +6,12 @@
 //
 // 顺序不能反：先 codesign 再组卷——npm run build 的产物是 linker-signed，直接分发报「已损坏」；
 // 说明文件在签名之后放进 stage，不参与签名校验。
+//
+// updater 归档（.app.tar.gz + .sig）必须在本脚本补完 ad-hoc 签名之后再生成：
+// Tauri build 出的 .app.tar.gz 是补签名前的旧 app，.sig 也是按旧 app 算的，
+// 正好是这里要治的「已损坏」。所以本脚本先 codesign --deep 重签 .app，
+// 再由 CLI 重新打归档并重新签 .sig（sign_file 与 bundler 用的是同一套），
+// 最后才组 dmg。
 
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, rmSync, existsSync, statSync, readFileSync, readdirSync } from 'node:fs'
@@ -35,7 +41,28 @@ const arch = arches.length > 1 ? 'universal' : (arches[0] === 'x86_64' ? 'x64' :
 const dmgDir = join(bundle, 'dmg')
 const dmg = join(dmgDir, `NoteLume_${version}_${arch}.dmg`)
 
+// ① 先补 ad-hoc 签名（Tauri 出的是 linker-signed，直接分发报「已损坏」）。
 execFileSync('codesign', ['--force', '--deep', '-s', '-', app], { stdio: 'inherit' })
+
+// ② 重签 .app 之后再重建 updater 归档：删除旧的 .app.tar.gz / .sig（基于补签名前的旧 app），
+//    用 tauri signer 对最终 .app 重新打包并签名。缺签名密钥（本地未配 updater 密钥）时
+//    跳过这一步，不阻断 dmg 收尾；CI 已在 build 步骤从 secrets 注入私钥。
+const macosDir = join(bundle, 'macos')
+for (const stale of readdirSync(macosDir)) {
+  if (/\.app\.tar\.gz(\.sig)?$/.test(stale)) rmSync(join(macosDir, stale), { force: true })
+}
+const cli = join(root, 'src', 'node_modules', '@tauri-apps', 'cli', 'tauri.js')
+if (existsSync(cli)) {
+  try {
+    // signer sign 直接签最终 .app；归档名由 CLI 按 <productName>.app.tar.gz 生成。
+    // 签名绑定 app 版本，避免被篡改的清单把新版本号配到旧产物上。
+    execFileSync('node', [cli, 'signer', 'sign', '--app-version', version, app], { stdio: 'inherit' })
+  } catch (err) {
+    console.warn('updater 归档重签跳过（可能未配置 TAURI_SIGNING_PRIVATE_KEY）：', err.message)
+  }
+} else {
+  console.warn('找不到 tauri CLI，跳过 updater 归档重签')
+}
 
 const stage = join(root, 'tmp', 'dmg-stage')
 rmSync(stage, { recursive: true, force: true })

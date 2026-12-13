@@ -305,6 +305,16 @@ jobs:
           path: src-tauri/target/release/bundle/rpm/*.rpm
           if-no-files-found: error
 
+      # updater 签名产物：AppImage 本身被更新器复用，.sig 是它的签名。
+      # 已配置签名密钥时才产出；未配置则跳过，不阻塞普通安装包。
+      - name: Upload updater signature (AppImage)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoteLume-Linux-updater
+          path: |
+            src-tauri/target/release/bundle/appimage/*.AppImage.sig
+          if-no-files-found: warn
+
       # glibc 基线自检（防回归闸口）：目录测试报的错大多来自随包携带的 .so
       #（libgdk-3 / libcairo / libglib-2.0 / libwebkit2gtk-4.1），所以不只查主二进制，
       # 把 AppImage 内所有 ELF 的最高 GLIBC_ 符号版本都扫一遍，> 2.35 直接失败。
@@ -357,6 +367,9 @@ jobs:
             artifact_name: NoteLume-Windows
             artifact_path: |
               src-tauri/target/release/bundle/nsis/*.exe
+            updater_path: |
+              src-tauri/target/release/bundle/nsis/*.exe.sig
+            updater_target: windows-x86_64
           # mac 两个型号各起一台对应架构的 runner 原生打：Apple Silicon 出 aarch64 卷，Intel 出 x64 卷。
           # 不做通用二进制（universal）：那要把 webkit2gtk 那类依赖在两种架构都齐，本机也没有 x86_64 目标库。
           # 无开发者证书，两种架构都走 ad-hoc 签名（Wrap mac dmg 那一步）。
@@ -371,12 +384,20 @@ jobs:
 
             artifact_name: NoteLume-macOS-ARM64
             artifact_path: src-tauri/target/release/bundle/dmg/*.dmg
+            updater_path: |
+              src-tauri/target/release/bundle/macos/*.app.tar.gz
+              src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+            updater_target: darwin-aarch64
           - platform: macos-intel
             runs_on: macos-26-intel    # Intel x64 runner（与 macos-26-large 同一镜像，macOS 的 x64 图只剩这一族）
             bundles: app dmg
 
             artifact_name: NoteLume-macOS-Intel
             artifact_path: src-tauri/target/release/bundle/dmg/*.dmg
+            updater_path: |
+              src-tauri/target/release/bundle/macos/*.app.tar.gz
+              src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+            updater_target: darwin-x86_64
     runs-on: ${{ matrix.runs_on }}
     permissions:
       contents: write  # 建/改 Release 需要
@@ -421,6 +442,15 @@ jobs:
           path: ${{ matrix.artifact_path }}
           if-no-files-found: error
 
+      # updater 产物（安装包本体 + .sig；mac 额外收 .app.tar.gz）。
+      # 已配置签名密钥时才产出，缺密钥只警告，不影响普通安装包上传。
+      - name: Upload updater artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-updater
+          path: ${{ matrix.updater_path }}
+          if-no-files-found: warn
+
   # ── 发版：各平台打包全部结束后，汇总 artifact 发一个草稿 Release（仅 v* tag）──
   # 单独收口是为了避免 matrix 各作业并发改同一 Release 产生命令/草稿竞态。
   # needs 必须同时列 package-linux：它已拆成独立作业，漏写会导致 AppImage/deb/rpm 不进 Release。
@@ -463,10 +493,77 @@ jobs:
         with:
           path: artifacts
 
+      # 拼 updater 清单 latest.json：Tauri 不是 tauri-action，需要自己生成。
+      # 结构：version + platforms[target]{ url, signature }；signature 取 .sig 文件原文，
+      # 不能填路径或 URL。url 用 Release 附件直链（latest 别名 + 文件名），与
+      # tauri.conf.json 里的 endpoint 对应。
+      # 每个平台在自己的 -updater 目录里：
+      #   windows:  *.exe.sig（安装包本体复用普通产物）
+      #   darwin:   *.app.tar.gz + *.app.tar.gz.sig
+      #   linux:    *.AppImage.sig（AppImage 本体复用普通产物）
+      # 缺签名密钥时对应平台目录为空，跳过该平台，不阻断普通 Release。
+      - name: Build updater manifest (latest.json)
+        id: manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.notes.outputs.version }}"
+          base="https://github.com/${{ github.repository }}/releases/latest/download"
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const root = "artifacts";
+            const version = process.argv[1];
+            const base = process.argv[2];
+
+            // 目录名 -> updater platform target
+            const targets = {
+              "NoteLume-Linux-updater": "linux-x86_64",
+              "NoteLume-Windows-updater": "windows-x86_64",
+              "NoteLume-macOS-ARM64-updater": "darwin-aarch64",
+              "NoteLume-macOS-Intel-updater": "darwin-x86_64",
+            };
+
+            function walk(dir) {
+              const out = [];
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                const p = path.join(dir, e.name);
+                if (e.isDirectory()) out.push(...walk(p));
+                else out.push(p);
+              }
+              return out;
+            }
+
+            const platforms = {};
+            for (const [dir, target] of Object.entries(targets)) {
+              const dirPath = path.join(root, dir);
+              if (!fs.existsSync(dirPath)) continue;
+              const files = walk(dirPath);
+              const sig = files.find((f) => f.endsWith(".sig"));
+              const pkg = files.find((f) => /\.(AppImage|exe|tar\.gz)$/.test(f));
+              if (!sig || !pkg) continue;
+              platforms[target] = {
+                signature: fs.readFileSync(sig, "utf8").trim(),
+                url: `${base}/${path.basename(pkg)}`,
+              };
+            }
+
+            const manifest = { version, platforms };
+            fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2));
+            console.log("latest.json 平台: " + Object.keys(platforms).join(", "));
+          ' "$version" "$base"
+
+          if [ ! -s latest.json ]; then
+            echo "::warning::未收集到带签名的 updater 产物，latest.json 未生成（检查是否配置了签名密钥）"
+          fi
+
       - name: Publish GitHub Release (draft)
         uses: softprops/action-gh-release@v2
         with:
           name: NoteLume ${{ steps.notes.outputs.version }}
           body_path: release-notes.md
-          files: artifacts/**/*
+          files: |
+            artifacts/**/*
+            latest.json
           draft: true
