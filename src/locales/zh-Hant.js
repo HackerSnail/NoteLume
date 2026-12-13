@@ -585,6 +585,7 @@ export default {
   'about.desc': '離線、無帳號，資料夾即知識庫',
   'about.copyright': '{year} 文溯 團隊',
   'about.checkUpdate': '檢查更新',
+  'about.release': '下載安裝包',
   'about.licenses': '開源授權',
   'about.website': '造訪官網',
 

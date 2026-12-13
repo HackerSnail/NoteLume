@@ -585,6 +585,7 @@ export default {
   'about.desc': 'Hors ligne, sans compte. Un dossier est votre coffre.',
   'about.copyright': '{year} NoteLume Team',
   'about.checkUpdate': 'Rechercher les mises à jour',
+  'about.release': 'Télécharger l’installateur',
   'about.licenses': 'Licences open source',
   'about.website': 'Visiter le site',
 

@@ -585,6 +585,7 @@ export default {
   'about.desc': 'Offline, ohne Konto. Ein Ordner ist dein Vault.',
   'about.copyright': '{year} NoteLume Team',
   'about.checkUpdate': 'Nach Updates suchen',
+  'about.release': 'Installationspaket laden',
   'about.licenses': 'Open-Source-Lizenzen',
   'about.website': 'Website besuchen',
 

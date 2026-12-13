@@ -79,6 +79,7 @@ export function openAboutDialog() {
   updateBtn.addEventListener('click', () => checkForUpdates({ manual: true }))
   row.append(
     updateBtn,
+    mkLinkBtn(t('about.release'), REPO + '/releases'),
     mkLinkBtn(t('about.licenses'), REPO + '/blob/master/LICENSE'),
     mkLinkBtn(t('about.website'), REPO),
   )

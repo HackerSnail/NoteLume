@@ -585,6 +585,7 @@ export default {
   'about.desc': '离线、无账号，文件夹即知识库',
   'about.copyright': '{year} 文溯 团队',
   'about.checkUpdate': '检查更新',
+  'about.release': '下载安装包',
   'about.licenses': '开源许可',
   'about.website': '访问官网',
 
