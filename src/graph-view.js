@@ -155,7 +155,7 @@ export async function openGraph({ vaultRoot, currentPath, onNodeClick, onClose }
       const per = (performance.now() - t0) / steps
       msPerStep = msPerStep ? msPerStep * 0.7 + per * 0.3 : per
     }
-    if (warmup > 0) warmup -= steps
+    if (warmup > 0) warmup = Math.max(0, warmup - steps)
     draw()
     raf = requestAnimationFrame(loop)
   }
