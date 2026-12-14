@@ -497,10 +497,11 @@ jobs:
       # 结构：version + platforms[target]{ url, signature }；signature 取 .sig 文件原文，
       # 不能填路径或 URL。url 用 Release 附件直链（latest 别名 + 文件名），与
       # tauri.conf.json 里的 endpoint 对应。
-      # 每个平台在自己的 -updater 目录里：
-      #   windows:  *.exe.sig（安装包本体复用普通产物）
-      #   darwin:   *.app.tar.gz + *.app.tar.gz.sig
-      #   linux:    *.AppImage.sig（AppImage 本体复用普通产物）
+      # 注意产物分两类目录：
+      #   - 普通 artifact：安装包本体（AppImage / exe / dmg）
+      #   - -updater artifact：.sig（Windows/Linux 只有签名，本体在普通目录；
+      #     mac 的 tar.gz + .sig 都在 -updater 目录）
+      # 所以 pkg 要跨目录按文件名配对，不能只在 -updater 目录里找，否则 Linux/Win 被静默跳过。
       # 缺签名密钥时对应平台目录为空，跳过该平台，不阻断普通 Release。
       - name: Build updater manifest (latest.json)
         id: manifest
@@ -517,15 +518,34 @@ jobs:
             const version = process.argv[1];
             const base = process.argv[2];
 
-            // 目录名 -> updater platform target
-            const targets = {
-              "NoteLume-Linux-updater": "linux-x86_64",
-              "NoteLume-Windows-updater": "windows-x86_64",
-              "NoteLume-macOS-ARM64-updater": "darwin-aarch64",
-              "NoteLume-macOS-Intel-updater": "darwin-x86_64",
+            // updater target -> 目录分组：
+            //   pkgDir 普通 artifact（安装包本体），sigDir 签名目录；
+            //   mac 两边都在 -updater 目录，pkgDir 与 sigDir 相同。
+            const groups = {
+              "linux-x86_64": {
+                pkgDir: "NoteLume-Linux-AppImage",
+                sigDir: "NoteLume-Linux-updater",
+                pkgExt: /\.AppImage$/,
+              },
+              "windows-x86_64": {
+                pkgDir: "NoteLume-Windows",
+                sigDir: "NoteLume-Windows-updater",
+                pkgExt: /\.exe$/,
+              },
+              "darwin-aarch64": {
+                pkgDir: "NoteLume-macOS-ARM64-updater",
+                sigDir: "NoteLume-macOS-ARM64-updater",
+                pkgExt: /^NoteLume_aarch64\.app\.tar\.gz$/,
+              },
+              "darwin-x86_64": {
+                pkgDir: "NoteLume-macOS-Intel-updater",
+                sigDir: "NoteLume-macOS-Intel-updater",
+                pkgExt: /^NoteLume_x64\.app\.tar\.gz$/,
+              },
             };
 
             function walk(dir) {
+              if (!fs.existsSync(dir)) return [];
               const out = [];
               for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
                 const p = path.join(dir, e.name);
@@ -535,14 +555,22 @@ jobs:
               return out;
             }
 
+            function sigNameOf(pkgName) {
+              // 安装包名 + .sig：AppImage.sig / exe.sig / .app.tar.gz.sig
+              return `${pkgName}.sig`;
+            }
+
             const platforms = {};
-            for (const [dir, target] of Object.entries(targets)) {
-              const dirPath = path.join(root, dir);
-              if (!fs.existsSync(dirPath)) continue;
-              const files = walk(dirPath);
-              const sig = files.find((f) => f.endsWith(".sig"));
-              const pkg = files.find((f) => /\.(AppImage|exe|tar\.gz)$/.test(f));
-              if (!sig || !pkg) continue;
+            for (const [target, g] of Object.entries(groups)) {
+              const pkgs = walk(path.join(root, g.pkgDir)).filter((f) => g.pkgExt.test(path.basename(f)));
+              const sigs = walk(path.join(root, g.sigDir)).filter((f) => f.endsWith(".sig"));
+              if (!pkgs.length || !sigs.length) continue;
+
+              // 按文件名配对：sig 名 = pkg 名 + .sig；配对不上就跳过，不静默拿错包。
+              const pkg = pkgs[0];
+              const sig = sigs.find((s) => path.basename(s) === sigNameOf(path.basename(pkg)));
+              if (!sig) continue;
+
               platforms[target] = {
                 signature: fs.readFileSync(sig, "utf8").trim(),
                 url: `${base}/${path.basename(pkg)}`,
