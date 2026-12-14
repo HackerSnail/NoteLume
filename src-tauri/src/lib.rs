@@ -4936,6 +4936,8 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         // 应用多开（2026-11-06 起）：不挂 single-instance，第二次启动起独立实例、各开各的库。
         // 已关联文件的路径各实例自己消化（上面的 launch_targets 冷启动路径 + mac 的
         // RunEvent::Opened），不需要进程间转发。已知取舍：settings.json 各实例整份覆写、

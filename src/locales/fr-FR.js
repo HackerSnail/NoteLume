@@ -10,6 +10,15 @@ export default {
   'common.rename': 'Renommer',
   'common.none': '(aucun)',
   'common.input': 'Saisie',
+  'update.checking': 'Recherche des mises à jour…',
+  'update.upToDate': 'Vous utilisez déjà la dernière version',
+  'update.readyTitle': 'Version {version} disponible',
+  'update.readyBody': 'Notes de version : {notes}',
+  'update.downloading': 'Téléchargement de la mise à jour… {progress}%',
+  'update.installing': 'Installation de la mise à jour et redémarrage…',
+  'update.installNow': 'Installer et redémarrer maintenant',
+  'update.later': 'Plus tard',
+  'update.failed': 'Échec de la vérification ou de l’installation : {err}',
   'common.on': 'Activé',
   'common.off': 'Désactivé',
 
@@ -74,6 +83,7 @@ export default {
   'cmd.app.git.remote': 'Git : configurer le distant origin…',
   'cmd.app.lang': 'Langue : {name}',
   'cmd.app.about': 'À propos de NoteLume',
+  'cmd.app.checkUpdate': 'Rechercher des mises à jour',
 
   'cmd.editor.undo': 'Annuler',
   'cmd.editor.redo': 'Rétablir',
@@ -575,6 +585,7 @@ export default {
   'about.desc': 'Hors ligne, sans compte. Un dossier est votre coffre.',
   'about.copyright': '{year} NoteLume Team',
   'about.checkUpdate': 'Rechercher les mises à jour',
+  'about.release': 'Télécharger l’installateur',
   'about.licenses': 'Licences open source',
   'about.website': 'Visiter le site',
 

@@ -6,6 +6,12 @@
 //
 // 顺序不能反：先 codesign 再组卷——npm run build 的产物是 linker-signed，直接分发报「已损坏」；
 // 说明文件在签名之后放进 stage，不参与签名校验。
+//
+// updater 归档（.app.tar.gz + .sig）必须在本脚本补完 ad-hoc 签名之后再生成：
+// Tauri build 出的 .app.tar.gz 是补签名前的旧 app，.sig 也是按旧 app 算的，
+// 正好是这里要治的「已损坏」。所以本脚本先 codesign --deep 重签 .app，
+// 再由 CLI 重新打归档并重新签 .sig（sign_file 与 bundler 用的是同一套），
+// 最后才组 dmg。
 
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, rmSync, existsSync, statSync, readFileSync, readdirSync } from 'node:fs'
@@ -35,7 +41,49 @@ const arch = arches.length > 1 ? 'universal' : (arches[0] === 'x86_64' ? 'x64' :
 const dmgDir = join(bundle, 'dmg')
 const dmg = join(dmgDir, `NoteLume_${version}_${arch}.dmg`)
 
+// ① 先补 ad-hoc 签名（Tauri 出的是 linker-signed，直接分发报「已损坏」）。
 execFileSync('codesign', ['--force', '--deep', '-s', '-', app], { stdio: 'inherit' })
+
+// ② 重签 .app 之后再重建 updater 归档：删除旧的 .app.tar.gz / .sig（基于补签名前的旧 app），
+//    再让 CLI 重新走一次 bundle 打包，把补签名后的 .app 打成 .app.tar.gz 并用 updater
+//    私钥重新签 .sig。缺签名密钥（本地未配 updater 密钥）时跳过这一步，不阻断 dmg 收尾；
+//    CI 已在 build 步骤从 secrets 注入私钥。
+//    归档名必须带架构：Tauri 生成的 tar.gz 名固定为 NoteLume.app.tar.gz，不带架构，
+//    两个 darwin 架构传 Release 会撞名互相覆盖，导致一个架构下到另一个架构的包。
+//    重建后按架构改名为 NoteLume_<arch>.app.tar.gz（.sig 同步改名配对）。
+const macosDir = join(bundle, 'macos')
+for (const stale of readdirSync(macosDir)) {
+  if (/\.app\.tar\.gz(\.sig)?$/.test(stale)) rmSync(join(macosDir, stale), { force: true })
+}
+const cli = join(root, 'src', 'node_modules', '@tauri-apps', 'cli', 'tauri.js')
+if (existsSync(cli)) {
+  try {
+    // 重新 bundle 只出 app（bundles: app），CLI 会按补签名后的 .app 重建 tar.gz 归档，
+    // 并在私钥可用时生成对应的 .sig；归档/签名都绑定当前版本号。
+    execFileSync('node', [cli, 'bundle', '--bundles', 'app'], { stdio: 'inherit' })
+
+    // 归档/签名按架构改名，避免两个 darwin 架构在 Release 上撞名覆盖。
+    const archTag = arch === 'universal' ? 'universal' : arch
+    const archived = readdirSync(macosDir)
+      .find((f) => /^NoteLume\.app\.tar\.gz$/.test(f))
+    if (archived) {
+      const srcArchive = join(macosDir, archived)
+      const dstArchive = join(macosDir, `NoteLume_${archTag}.app.tar.gz`)
+      const srcSig = `${srcArchive}.sig`
+      const dstSig = `${dstArchive}.sig`
+      cpSync(srcArchive, dstArchive)
+      rmSync(srcArchive, { force: true })
+      if (existsSync(srcSig)) {
+        cpSync(srcSig, dstSig)
+        rmSync(srcSig, { force: true })
+      }
+    }
+  } catch (err) {
+    console.warn('updater 归档重建跳过（可能未配置 TAURI_SIGNING_PRIVATE_KEY）：', err.message)
+  }
+} else {
+  console.warn('找不到 tauri CLI，跳过 updater 归档重建')
+}
 
 const stage = join(root, 'tmp', 'dmg-stage')
 rmSync(stage, { recursive: true, force: true })

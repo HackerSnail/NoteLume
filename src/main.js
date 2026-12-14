@@ -117,6 +117,7 @@ import { openImage } from './img-viewer.js'
 import { builtinVars, applyTemplate } from './template.js'
 import { toggleDailyCapture, configureDailyCapture } from './daily-capture.js'
 import { openAboutDialog } from './about-dialog.js'
+import { checkForUpdates } from './update-manager.js'
 import { countWords, statsLabel } from './writing-stats.js'
 import { setIcon } from './icons.js'
 import {
@@ -4505,6 +4506,7 @@ function registerAppCommands() {
   // 「关于」：Windows/Linux 从「帮助」菜单与命令面板进；mac 用原生 About role（app-menu.js），
   // 两边不同时挂，免得 mac 出现两个入口。无默认键。
   app('app.about', null, () => openAboutDialog())
+  app('app.checkUpdate', null, () => checkForUpdates({ manual: true }))
   // 界面语言：一种语言一条命令，标题按当前语言生成（各语言自称取自 LOCALES）；选中态由 MENU_CHECKED 给出
   for (const l of LOCALES) {
     commandRegistry.register({
@@ -5662,6 +5664,9 @@ async function boot() {
 
       }
     }).catch(() => {})
+  }
+  if (IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) {
+    checkForUpdates().catch(() => {})
   }
   // 应用设置（settings.json）：先读回再装配界面。外观状态（主题 / 颜色 / 字体 /
   // 字号 / 行高 / 自动换行 / 侧栏比例）恢复到上次保存的样子；文件不存在或损坏

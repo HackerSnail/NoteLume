@@ -10,6 +10,15 @@ export default {
   'common.rename': 'Umbenennen',
   'common.none': '(keine)',
   'common.input': 'Eingabe',
+  'update.checking': 'Prüfe auf Updates…',
+  'update.upToDate': 'Du bist bereits auf der neuesten Version',
+  'update.readyTitle': 'Version {version} verfügbar',
+  'update.readyBody': 'Versionshinweise: {notes}',
+  'update.downloading': 'Update wird heruntergeladen… {progress}%',
+  'update.installing': 'Update wird installiert und neu gestartet…',
+  'update.installNow': 'Jetzt installieren und neu starten',
+  'update.later': 'Später',
+  'update.failed': 'Update-Prüfung oder Installation fehlgeschlagen: {err}',
   'common.on': 'Ein',
   'common.off': 'Aus',
 
@@ -74,6 +83,7 @@ export default {
   'cmd.app.git.remote': 'Git: Remote origin einrichten…',
   'cmd.app.lang': 'Sprache: {name}',
   'cmd.app.about': 'Über NoteLume',
+  'cmd.app.checkUpdate': 'Nach Updates suchen',
 
   'cmd.editor.undo': 'Rückgängig',
   'cmd.editor.redo': 'Wiederherstellen',
@@ -575,6 +585,7 @@ export default {
   'about.desc': 'Offline, ohne Konto. Ein Ordner ist dein Vault.',
   'about.copyright': '{year} NoteLume Team',
   'about.checkUpdate': 'Nach Updates suchen',
+  'about.release': 'Installationspaket laden',
   'about.licenses': 'Open-Source-Lizenzen',
   'about.website': 'Website besuchen',
 

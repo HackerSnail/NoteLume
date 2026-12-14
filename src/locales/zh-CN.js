@@ -10,6 +10,15 @@ export default {
   'common.rename': '重命名',
   'common.none': '（暂无）',
   'common.input': '输入',
+  'update.checking': '正在检查更新…',
+  'update.upToDate': '当前已是最新版本',
+  'update.readyTitle': '发现新版本 {version}',
+  'update.readyBody': '更新说明：{notes}',
+  'update.downloading': '正在下载更新… {progress}%',
+  'update.installing': '正在安装更新，完成后将自动重启…',
+  'update.installNow': '立即安装并重启',
+  'update.later': '稍后再说',
+  'update.failed': '检查或安装更新失败：{err}',
   'common.on': '开启',
   'common.off': '关闭',
 
@@ -74,6 +83,7 @@ export default {
   'cmd.app.git.remote': 'Git：设置远端 origin…',
   'cmd.app.lang': '界面语言：{name}',
   'cmd.app.about': '关于 文溯',
+  'cmd.app.checkUpdate': '检查更新',
 
   'cmd.editor.undo': '撤销',
   'cmd.editor.redo': '重做',
@@ -575,6 +585,7 @@ export default {
   'about.desc': '离线、无账号，文件夹即知识库',
   'about.copyright': '{year} 文溯 团队',
   'about.checkUpdate': '检查更新',
+  'about.release': '下载安装包',
   'about.licenses': '开源许可',
   'about.website': '访问官网',
 

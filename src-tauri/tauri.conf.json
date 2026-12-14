@@ -33,6 +33,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "resources": {
       "icons/file-markdown.ico": "icons/file-markdown.ico",
       "icons/file-canvas.ico": "icons/file-canvas.ico",
@@ -75,5 +76,13 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY",
+      "endpoints": [
+        "https://github.com/HackerSnail/NoteLume/releases/latest/download/latest.json"
+      ]
+    }
   }
 }
