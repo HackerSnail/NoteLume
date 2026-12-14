@@ -2480,6 +2480,7 @@ dependencies = [
  "cpal",
  "docx-rs",
  "git2",
+ "infer",
  "notify",
  "pulldown-cmark",
  "reqwest",
