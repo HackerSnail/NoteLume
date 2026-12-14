@@ -3,6 +3,7 @@
 // 目标：轻量优先，节点数 ≤ 800 流畅；超过时降级为静态预布局并停止每帧迭代。
 import { getGraphData } from './tauri-bridge.js'
 import { t } from './i18n.js'
+import { createLayout, stepsForFrame } from './graph-physics.js'
 
 const CFG = {
   MAX_DYNAMIC_NODES: 800,       // 超过则收敛后停动画
@@ -53,6 +54,11 @@ export async function openGraph({ vaultRoot, currentPath, onNodeClick, onClose }
   }
 
   const ctx = canvas.getContext('2d')
+  // 物理交给 graph-physics.js（纯计算、可单测）：力场算式、顺序、300px 截断与这里原先那份
+  // **逐字相同**（拿原实现逐步对拍是逐位一致），拆出去是为了能单测 —— 此前图谱物理一条测试
+  // 都没有 —— 以及接入下面的帧预算。试过的两条优化（四叉树、TypedArray）实测都更慢，
+  // 理由写在该模块头部注释里。
+  const layout = createLayout(nodes, edges, CFG)
   const view = { x: 0, y: 0, scale: 1 }  // 平移 + 缩放
   let hoverNode = null
   let dragNode = null
@@ -75,46 +81,7 @@ export async function openGraph({ vaultRoot, currentPath, onNodeClick, onClose }
   ro.observe(canvas)
 
   function tick() {
-    // 斥力：n² 但节点少时完全可承受
-    for (let i = 0; i < nodes.length; i++) {
-      const a = nodes[i]
-      for (let j = i + 1; j < nodes.length; j++) {
-        const b = nodes[j]
-        let dx = b.x - a.x, dy = b.y - a.y
-        let d2 = dx * dx + dy * dy
-        if (d2 < 1) { dx = (Math.random() - 0.5); dy = (Math.random() - 0.5); d2 = 1 }
-        if (d2 > 90000) continue      // 300px 外忽略
-        const f = CFG.REPULSION / d2
-        const d = Math.sqrt(d2)
-        const fx = (dx / d) * f, fy = (dy / d) * f
-        if (!a.fixed) { a.vx -= fx; a.vy -= fy }
-        if (!b.fixed) { b.vx += fx; b.vy += fy }
-      }
-    }
-    // 弹簧
-    for (const e of edges) {
-      const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y
-      const d = Math.sqrt(dx * dx + dy * dy) || 1
-      const target = CFG.SPRING_LENGTH - Math.min(20, (e.w - 1) * 6) // 权重高略拉近
-      const f = (d - target) * CFG.SPRING_K
-      const fx = (dx / d) * f, fy = (dy / d) * f
-      if (!e.a.fixed) { e.a.vx += fx; e.a.vy += fy }
-      if (!e.b.fixed) { e.b.vx -= fx; e.b.vy -= fy }
-    }
-    // 向心 + 阻尼 + 位置更新，同时算总动能
-    let ke = 0
-    for (const n of nodes) {
-      if (n.fixed) { n.vx = 0; n.vy = 0; continue }
-      n.vx -= n.x * CFG.CENTER_K
-      n.vy -= n.y * CFG.CENTER_K
-      n.vx *= CFG.DAMPING; n.vy *= CFG.DAMPING
-      // 速度上限
-      n.vx = Math.max(-CFG.MAX_V, Math.min(CFG.MAX_V, n.vx))
-      n.vy = Math.max(-CFG.MAX_V, Math.min(CFG.MAX_V, n.vy))
-      n.x += n.vx; n.y += n.vy
-      ke += n.vx * n.vx + n.vy * n.vy
-    }
-    alpha = Math.min(1, ke / Math.max(1, nodes.length))
+    alpha = layout.step().alpha
   }
 
   function draw() {
@@ -169,11 +136,25 @@ export async function openGraph({ vaultRoot, currentPath, onNodeClick, onClose }
     infoEl.textContent = t('graph.stats', { n: nodes.length, m: edges.length })
   }
 
+  // 每帧留给物理的预算：一帧 16.7ms，绘制 800 节点 + 1100 边大约 4ms，其余留给合成与事件。
+  // 实测单步 2.5–5.4ms（随布局密度变化）⇒ 800 节点每帧 2 步（约 11ms，60fps）；
+  // 200 节点单步约 1.1ms ⇒ 仍按上限 5 步，与改动前完全一致。
+  const PHYSICS_BUDGET_MS = 11
+  let msPerStep = 0 // 单步耗时滑动平均，用来决定每帧跑几步
+
   function loop() {
     if (!running) return
-    // 预热阶段：每帧 5 次 tick 加速收敛
-    const steps = warmup > 0 ? 5 : (alpha > CFG.COOLDOWN_ALPHA ? 1 : 0)
-    for (let i = 0; i < steps; i++) tick()
+    // 预热阶段每帧多跑几步加速收敛；**步数按实测耗时压进预算**而不是写死 5 —— 800 节点时
+    // 改前是每帧 13–27ms（超 16.7ms 预算），开图头一秒多掉到 ~40fps。
+    // 总迭代次数不变（收敛到的布局一样），只是摊到更多帧上，预热期间图可见可交互。
+    const want = warmup > 0 ? 5 : (alpha > CFG.COOLDOWN_ALPHA ? 1 : 0)
+    const steps = warmup > 0 ? stepsForFrame(msPerStep, PHYSICS_BUDGET_MS, want) : want
+    if (steps > 0) {
+      const t0 = performance.now()
+      for (let i = 0; i < steps; i++) tick()
+      const per = (performance.now() - t0) / steps
+      msPerStep = msPerStep ? msPerStep * 0.7 + per * 0.3 : per
+    }
     if (warmup > 0) warmup -= steps
     draw()
     raf = requestAnimationFrame(loop)
