@@ -25,6 +25,7 @@
     "test:html-block-click": "node tests/html-block-click.test.mjs",
     "test:html-sanitize": "node tests/html-sanitize.test.mjs",
     "test:paste-clean": "node tests/paste-clean.test.mjs",
+    "test:serialize-scale": "node tests/serialize-scale.test.mjs",
     "test:qd-snippets": "node tests/qd-snippets.test.mjs",
     "test:md-parity": "node tests/md-parity.test.mjs",
     "test:virtual-editor": "node tests/virtual-editor.test.mjs",

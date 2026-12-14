@@ -1280,4 +1280,7 @@ export default {
   'ai.set.errBaseUrl': '介面位址需要是 http:// 或 https:// 開頭的完整位址',
   'ai.set.errTooLong': '{field}最多 {max} 個字元，請檢查是否貼上了多餘內容',
   'ai.set.saved': '已儲存 AI 設定',
+
+  // —— 超大貼上自動降級（paste-clean.js / editor-view.js） ——
+  'msg.pasteDegraded': '這段網頁很大（約 {before} 個元素），直接插入會讓介面長時間卡住。已自動精簡為正文骨架：去掉 {images} 張圖片、拆掉多餘排版殼，剩 {after} 個元素。想連圖帶排版收整頁，請用瀏覽器擴充功能「網頁剪藏」；Ctrl+Z 可整段復原這次貼上。',
 }

@@ -1279,4 +1279,7 @@ export default {
   'ai.set.errBaseUrl': 'L’adresse doit être une URL complète en http:// ou https://',
   'ai.set.errTooLong': '{field} est limité à {max} caractères — vérifiez le contenu collé',
   'ai.set.saved': 'Réglages IA enregistrés',
+
+  // —— Les collages volumineux sont dégradés (paste-clean.js / editor-view.js) ——
+  'msg.pasteDegraded': 'Cette page est volumineuse (environ {before} éléments) : la coller telle quelle figerait l’éditeur longtemps. Elle a été réduite au squelette de l’article — {images} images supprimées et balises d’enrobage aplaties, il reste {after} éléments. Pour conserver une page entière avec images et mise en page, utilisez l’extension « Web clipping » ; Ctrl+Z annule ce collage.',
 }
