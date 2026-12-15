@@ -13,11 +13,14 @@ assert.deepStrictEqual(Object.keys(DEFAULT_FEATURES).sort(), [
   'emoji',
   'headingNumbering',
   'lineNumbers',
+  'listNumbering',
   'quarkdown',
   'tocBlock',
   'virtualLargeMd',
 ])
 assert.strictEqual(DEFAULT_FEATURES.virtualLargeMd, false, '虚拟化默认关')
+assert.strictEqual(DEFAULT_FEATURES.listNumbering, false, '列表分级编号默认关（会改动嵌套列表既有呈现）')
+assert.strictEqual(DEFAULT_FEATURES.headingNumbering, false, '标题编号默认关（会改动导出件）')
 console.log('ok 键集与默认值')
 
 // 2. 坏数据逐键回落：错类型 / 缺键 / 非对象都回默认

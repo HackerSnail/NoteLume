@@ -7,6 +7,7 @@
 import { anchorSlug } from './heading-anchor.js'
 import { getLocale, t } from './i18n.js'
 import { numberingCss } from './heading-numbering.js'
+import { listNumberingCss } from './list-numbering.js'
 
 // ============ 选项存取（localStorage，UI 偏好不进 settings.json） ============
 
@@ -88,7 +89,7 @@ function escapeCss(s) {
 
 /**
  * 按勾选拼打印 CSS（Paged.js Previewer 只处理传给它的 styles，页面样式表不参与分页）。
- * @param {{ toc: boolean, pageNumbers: boolean, h1Break: boolean, cover: boolean, headingNumbering?: boolean }} options
+ * @param {{ toc: boolean, pageNumbers: boolean, h1Break: boolean, cover: boolean, headingNumbering?: boolean, listNumbering?: boolean }} options
  * @param {string} title 页眉标题（转义后进 @top-center）
  */
 export function printStyles(options, title) {
@@ -141,6 +142,10 @@ export function printStyles(options, title) {
   if (o.headingNumbering) {
     // 开关在设置页（features.headingNumbering），main.js 并进 options 传入
     chunks.push(numberingCss('.nl-pbody'))
+  }
+  if (o.listNumbering) {
+    // 开关在设置页（features.listNumbering），口径与编辑器注入的那段同源
+    chunks.push(listNumberingCss('.nl-pbody'))
   }
   return chunks.join('\n')
 }
@@ -287,7 +292,7 @@ function teardown(printRoot) {
 
 /**
  * 打印排版主链路（Ctrl+P 确认选项后调用）。
- * @param {{ toc: boolean, pageNumbers: boolean, h1Break: boolean, cover: boolean, headingNumbering?: boolean }} options
+ * @param {{ toc: boolean, pageNumbers: boolean, h1Break: boolean, cover: boolean, headingNumbering?: boolean, listNumbering?: boolean }} options
  * @param {string} title 页眉 / 封面标题（main.js 传当前文件名主干）
  *  焦点窗格取不到内容时直接 window.print()（空态兜底）；预分页抛错或超时向上抛，
  *  调用方（main.js printViaDialog）按「排版失败」退回普通打印。

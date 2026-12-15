@@ -673,6 +673,16 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * 实测（800 节点 / 1120 边）：单步 5.4ms（收敛后 2.5–3.3ms）；改前每帧固定 5 步 = 20–27ms/帧（约 45fps，持续约 1.3 秒）→ 改后 11ms/帧（60fps），代价是预热帧数翻倍（~2.7 秒走完，期间可交互）。
 * **两条试过又否掉的方案**（别再重复踩）：① 四叉树 + 截断剪枝（精确，非 Barnes–Hut 近似）：收敛后半径 ~680px、300px 截断下只剩 22% 点对，但建树 + 遍历 > 暴力跳过那 78%（0.72–0.94×）；② 节点状态搬 TypedArray：0.94×。**不要为了这个迁 Rust**：Tauri 同步命令在调用线程上跑，同步 invoke 不解决主线程占用；800 节点、单步几毫秒的规模下渐进复杂度不是主要矛盾。
 * 测试 `src/tests/graph-physics.test.mjs` 16 条：力场与改动前实现**逐位一致**（对拍，含紧密布局）、300px 边界（恰好 300px 不跳、超一点就跳）、`pairs` 统计口径与暴力计数一致、fixed 拖拽语义、帧预算四种取值、退化输入（0/1 点、无边、两点重合）、确定性（同 rand 序列两次一致）、性能对照。
+## 有序列表分级编号（2026-12-15）
+
+需求来自一条社区反馈：`1. / a. / b. / i. / ii. / c.` 这种 LaTeX enumerate 式分级编号，在 markdown 里**写不出来** —— CommonMark 的 ol marker 只认「数字 + `.` 或 `)`」，`a.` 会被当普通段落文字。NoteLume 按「显示层增强」的老路子做（同标题编号 / emoji / csv / 目录块）：编号只在渲染时出现，**md 源文件永远是标准 GFM**，复制正文不带编号，不碰解析与锚点。
+
+* **口径在 `src/list-numbering.js`**：`listNumberingCss(scope)` 生成逐层嵌套规则（`ol` → decimal、`ol ol` → lower-alpha、`ol ol ol` → lower-roman、再深 upper-alpha / upper-roman，第六层起沿用最后一档，与 LaTeX 默认循环一致），`markerStyleAt(depth)` 是纯查询。编辑器与四个输出点（单篇 HTML / 整站 `site.css` / 打印 `.nl-pbody` / 幻灯片 `.reveal .slides`）**共用同一份口径**，测试断言去掉 scope 前缀后逐字相同。
+* **「删掉一项后面几十项自动重排」没有一行代码**：编号由 `<ol>` + CSS 现算，不是写死的文本 —— 浏览器、打印、导出件都按当前可见项重排。这也正是不把编号写回源文件的理由。任务列表 `li.nl-task` 自带 `list-style: none`，不受影响。
+* **开关 `features.listNumbering` 默认关**：与 `headingNumbering` 同口径（会改动嵌套列表既有的呈现，属显式选择而非默认增强）。关掉 = 标准模式（各层都是 decimal，与引入前逐字一致）。
+* **生效路径两条，都要走**：编辑器那段 CSS 由 `main.js` 的 `syncListNumberingStyle()` 注入 / 移除 `<style id="nl-list-numbering">`（scope = `.ProseMirror`）—— **boot（`settingsStore.load()` 之后）与切换开关（`refreshFeatureFlags`）**。只在切换路径上调过一次，真机实测发现「启动后不生效」，所以 boot 里显式调了一次。
+* 只作用于编辑器与四个导出件；画布卡片（`.cv-node-body`）与 AI 面板里的列表仍是 `decimal`。
+* 测试 `src/tests/list-numbering.test.mjs` 14 条（分级序列与越界入参、逐层选择器、scope 前缀、编辑器与导出同源、只碰 ol、与标题编号可叠加、开关默认值 / 设置页行 / 五语言词条 / 四个导出点 / boot 调用）；`feature-flags.test.mjs` 的键集表同步加了 `listNumbering`。真机实测见 PR：各层 `listStyleType` = decimal / lower-alpha / lower-roman，真键盘删掉第一层第 2 项后原来的「3.」自动变「2.」。
 
 ## 当前状态
 
