@@ -9,9 +9,10 @@
 // 「删掉中间一项、后面几十项自动重排」不需要额外代码：编号由 <ol> + CSS 现算，不写死成文本，
 // 所以浏览器、打印、四个导出件都按当前可见项重排 —— 这也正是不把编号写回源文件的理由。
 //
-// 分级方案与 LaTeX enumerate 默认一致：1 → a → i → A → I，第六层起回到 decimal（沿用最后一档，
-// 不会出现没有 marker 的层级）。只作用于有序列表；任务列表 li.nl-task 自带 list-style: none，
-// 不受影响。开关见 feature-flags.js 的 features.listNumbering。
+// 分级方案与 LaTeX enumerate 默认一致：1 → a → i → A → I，比第五层更深时沿用最后一档
+// （upper-roman：i / ii / … / viii / xii 一路排下去），不会出现没有 marker 的层级。只作用于
+// 有序列表；任务列表 li.nl-task 自带 list-style: none，不受影响。开关见 feature-flags.js 的
+// features.listNumbering。
 
 /** 各深度的 marker 方案（下标 0 = 第一层）。超出长度的层级沿用最后一项 */
 export const LEVEL_STYLES = ['decimal', 'lower-alpha', 'lower-roman', 'upper-alpha', 'upper-roman']

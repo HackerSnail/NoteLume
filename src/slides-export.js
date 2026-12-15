@@ -144,7 +144,7 @@ ${initScript}
 /**
  * 拼装自包含 reveal.js 产物（单个 HTML 字符串，reveal 本体零外部依赖）。
  * @param {string} md 已剥 frontmatter 的正文
- * @param {object} opts { title?: string, headingNumbering?: boolean, assets: { revealJs, revealCss, themeCss, notesJs } }
+ * @param {object} opts { title?: string, headingNumbering?: boolean, listNumbering?: boolean, assets: { revealJs, revealCss, themeCss, notesJs } }
  *  assets 四项均为字符串：真实值由构建期 vite ?raw 注入（src/slides-assets.js），测试传占位串。
  *  title 回退顺序：入参 → md 首个 H1 → 'Slides'。
  */
