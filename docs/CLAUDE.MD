@@ -674,6 +674,14 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * **两条试过又否掉的方案**（别再重复踩）：① 四叉树 + 截断剪枝（精确，非 Barnes–Hut 近似）：收敛后半径 ~680px、300px 截断下只剩 22% 点对，但建树 + 遍历 > 暴力跳过那 78%（0.72–0.94×）；② 节点状态搬 TypedArray：0.94×。**不要为了这个迁 Rust**：Tauri 同步命令在调用线程上跑，同步 invoke 不解决主线程占用；800 节点、单步几毫秒的规模下渐进复杂度不是主要矛盾。
 * 测试 `src/tests/graph-physics.test.mjs` 16 条：力场与改动前实现**逐位一致**（对拍，含紧密布局）、300px 边界（恰好 300px 不跳、超一点就跳）、`pairs` 统计口径与暴力计数一致、fixed 拖拽语义、帧预算四种取值、退化输入（0/1 点、无边、两点重合）、确定性（同 rand 序列两次一致）、性能对照。
 
+## 文档内查找的滚动定位（2026-12-15）
+
+`src/find-in-doc.js` 的 `scrollMatchIntoView` 负责「点上一个 / 下一个时把命中滚进视野」，规则：命中已完整可见就**不滚**（连续搜索不跳动）、小于可视区时按 72px 余量滚、命中比可视区还高（超长块内命中）对齐顶部、全零矩形（被折叠 / 未渲染）直接跳过。
+
+2026-12-15 收紧了一处硬假设：**滚动容器不再写死 paneEl**，改由 `nearestScroller(view.dom, paneEl)` 从编辑器根往上找第一个 `overflow-y: auto/scroll/overlay` 且内容高于可视区的祖先（找不到回落 paneEl）。起因是一条反馈「命中数会变、但视图不滚」——`scrollTop` 写到不滚的元素上正是这个症状（本机八种场景都复现不出来，属防御性收紧）。写完还会再验一次命中矩形，仍不在可视区才走浏览器原生 `scrollIntoView({ block: 'center' })` 兜底。
+
+`nearestScroller` 是纯查询（取计算样式的函数可注入），所以能在 Node 里离线测：`tests/find-in-doc.test.mjs` 里有 4 条新用例覆盖它（跳过不滚的祖先 / 没超出就继续往上 / 都不可滚回落 fallback / overlay 与取不到样式）。其余查找测试：`find-bar-narrow-pane`（窄窗格下查找栏的位置）、`find-fold-reveal`（命中落在折叠节先展开）、`find-source-mode`（源码态路由到 CodeMirror）。另外记两条容易误会的装载口径：**>2MB 的文档默认走源码模式**（`main.js` 的 `LARGE_MD_LIMIT`），只有打开实验开关 `virtualLargeMd` 才走窗口化 WYSIWYG；窗口化模式下**窗外命中不铺高亮**（`find-in-doc.js` 的 decorations 注释），所以那种文档里「高亮节点数 < 命中数」是预期。
+
 ## 当前状态
 
 本地Rust已安装，tauri-cli已安装。 当前目标：搭建最小可运行版本，实现P0基础功能：

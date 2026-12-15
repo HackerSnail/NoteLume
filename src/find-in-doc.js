@@ -174,6 +174,36 @@ export function findPlugin(hooksRef) {
 }
 
 /**
+ * 从 from 往上找第一个「真的能滚」的祖先：overflow-y 是 auto/scroll/overlay，且内容高于可视区。
+ * 找不到就用 fallback。
+ *
+ * 为什么要找而不是直接用传进来的 paneEl：滚动容器在不同布局 / 窗格形态下未必是同一个元素。
+ * 2026-12-15 有一条反馈是「命中数会变、但视图不滚」——写 scrollTop 写到了不滚的元素上就是这个症状。
+ * 纯查询：getStyle 可注入，测试不用起浏览器（jsdom 没有布局，读不出 scrollHeight）。
+ * @param {HTMLElement|null} from 起点（通常是编辑器根 view.dom）
+ * @param {HTMLElement} fallback 兜底容器（调用方传的 paneEl）
+ * @param {(el:HTMLElement)=>any} [getStyle] 取计算样式，默认用元素自己的 window
+ */
+export function nearestScroller(from, fallback, getStyle) {
+  const styleOf =
+    getStyle ||
+    ((el) => {
+      const win = el && el.ownerDocument && el.ownerDocument.defaultView
+      return win && win.getComputedStyle ? win.getComputedStyle(el) : null
+    })
+  let el = from
+  while (el && el.nodeType === 1) {
+    const cs = styleOf(el)
+    const oy = cs && cs.overflowY
+    if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1) {
+      return el
+    }
+    el = el.parentElement
+  }
+  return fallback
+}
+
+/**
  * 创建查找栏控制器。
  * @param {{view:import('prosemirror-view').EditorView, paneEl:HTMLElement,
  *          hooks?:() => object|null}} opts
@@ -414,17 +444,34 @@ export function createFindBar({ view, paneEl, hooks }) {
     // 往 0 拉，表现成「搜到了但窗口跳回开头、命中位置根本没露出来」。
     if (!left && !right && !top && !bottom) return
 
-    const rect = paneEl.getBoundingClientRect()
+    // 滚动容器按实际能滚的祖先找（传进来的 paneEl 只作兜底）；找不到能滚的就退回 paneEl 的旧行为
+    const scroller = nearestScroller(view.dom, paneEl) || paneEl
+    const rect = scroller.getBoundingClientRect()
+    const readHit = () => {
+      const a = view.coordsAtPos(Math.max(0, Math.min(m.from, view.state.doc.content.size)))
+      const b = view.coordsAtPos(Math.max(0, Math.min(m.to, view.state.doc.content.size)))
+      return { top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom) }
+    }
     const MARGIN = 72
     if (bottom - top >= rect.height - MARGIN * 2) {
       // 命中比可视区还高（超长块内命中）：对齐顶部
-      paneEl.scrollTop += top - MARGIN - rect.top
-      return
-    }
-    if (top < rect.top + MARGIN) {
-      paneEl.scrollTop -= rect.top + MARGIN - top
+      scroller.scrollTop += top - MARGIN - rect.top
+    } else if (top < rect.top + MARGIN) {
+      scroller.scrollTop -= rect.top + MARGIN - top
     } else if (bottom > rect.bottom - MARGIN) {
-      paneEl.scrollTop += bottom - (rect.bottom - MARGIN)
+      scroller.scrollTop += bottom - (rect.bottom - MARGIN)
+    }
+    // 写完再验一次：仍不在可视区（写到了不滚的元素上 / 被样式挡住）就走浏览器原生兜底。
+    // 兜底只在主路径没生效时执行，正常路径下一次都不触发，不会有额外开销或视图跳动。
+    try {
+      const after = readHit()
+      if (after.top < rect.top + 8 || after.bottom > rect.bottom - 8) {
+        const d = view.domAtPos(Math.max(0, Math.min(m.from, view.state.doc.content.size)))
+        const el = d.node && d.node.nodeType === 1 ? d.node : d.node && d.node.parentElement
+        if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'nearest' })
+      }
+    } catch {
+      /* 兜底失败不影响高亮与计数，只是这次没滚到位 */
     }
   }
 
