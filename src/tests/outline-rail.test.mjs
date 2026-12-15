@@ -205,5 +205,14 @@ t('21 面板朝外判定：留白塞得下面板就朝外（远离正文）', ()
   assert.equal(railPlacement({ ...wide, side: 'left' }).x, railPlacement({ ...wide, side: 'left', panelW: 0 }).x)
 })
 
+t('22 没给面板宽度：不声称能朝外（保守回落朝内）', () => {
+  // 老调用 / 单测忘了传 panelW 时，不能因为「0 宽度谁都塞得下」就报成朝外
+  const wide = { ...GEO, contentLeft: 620, contentRight: 980, panelW: 0 }
+  assert.equal(railPlacement({ ...wide, side: 'left' }).panelOut, false)
+  assert.equal(railPlacement({ ...wide, side: 'right' }).panelOut, false)
+  // 给了真实宽度、留白也够，才朝外
+  assert.equal(railPlacement({ ...wide, panelW: 252, side: 'left' }).panelOut, true)
+})
+
 console.log('\n' + (fail ? 'FAILED' : 'OK') + '  ' + pass + ' passed, ' + fail + ' failed')
 process.exit(fail ? 1 : 0)

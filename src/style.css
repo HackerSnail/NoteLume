@@ -18,6 +18,8 @@
   --border: var(--border-color);
   --accent: var(--accent-color);
   --code-bg: #eef0f3;
+  /* 正文侧边大纲悬浮条的顶部偏移（原来写死 76px，提出来便于微调） */
+  --nl-rail-top: 76px;
   --pre-bg: #f6f8fa;
   --quote-bar: #d7dade;
   --hover: #eceef1;

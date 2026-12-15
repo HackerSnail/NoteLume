@@ -810,13 +810,18 @@ function renderOutline() {
 // 不进 settings.json：写坏了大不了回默认，不牵连文档与其它设置。
 const RAIL_KEY = 'nl-outline-rail'
 let outlineRail = null
+// localStorage 不可用（隐私模式 / 被策略禁）时的会话内兜底：读也读这里。
+// 少了它 setRailSide 写的值读不回来，切档看着像没反应（旧毛病）。
+let railSideMem = null
 
 function railSide() {
+  let raw = null
   try {
-    return normalizeRailSide(localStorage.getItem(RAIL_KEY))
+    raw = localStorage.getItem(RAIL_KEY)
   } catch (e) {
-    return 'left' // 隐私模式读不到：本次按默认走
+    /* 隐私模式读不到：落下面的会话内兜底 */
   }
+  return normalizeRailSide(raw != null ? raw : railSideMem)
 }
 
 /** 当前焦点窗格的滚动容器：悬浮条贴着它的正文框定位（分栏后各格都能用） */
@@ -827,10 +832,11 @@ function focusedPaneEl() {
 
 function setRailSide(side) {
   const next = normalizeRailSide(side)
+  railSideMem = next
   try {
     localStorage.setItem(RAIL_KEY, next)
   } catch (e) {
-    /* 隐私模式：本次会话生效即可 */
+    /* 隐私模式：会话内兜底已记下，切档照样生效、也读得回来 */
   }
   if (outlineRail) outlineRail.setSide()
   // 报实际位置：选了左侧但左边被行号占着、自动换到右边时，别让提示跟用户撒个谎

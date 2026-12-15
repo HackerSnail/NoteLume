@@ -91,7 +91,8 @@ export function railPlacement(g) {
   const pick = (side, x) => ({
     side,
     x,
-    panelOut: side === 'left' ? x - minX >= panelW : maxX - x >= panelW,
+    // 没给面板宽度（老调用 / 单测）时不声称能朝外：朝内是既有行为，保守一点
+    panelOut: panelW > 0 && (side === 'left' ? x - minX >= panelW : maxX - x >= panelW),
   })
   if (want === 'left' && fitLeft) return pick('left', xLeft)
   if (want === 'right' && fitRight) return pick('right', xRight)
