@@ -4514,7 +4514,8 @@ function registerAppCommands() {
   // 正文侧边大纲悬浮条：左 → 右 → 关 三档循环（与设置-外观里的选择同一份状态）
   app('app.outlineRail', null, () => {
     const cur = railSide()
-    setRailSide(cur === 'left' ? 'right' : cur === 'right' ? 'off' : 'left')
+    // 默认是右（见 normalizeRailSide），所以先左后关，按一下就能看见变化
+    setRailSide(cur === 'right' ? 'left' : cur === 'left' ? 'off' : 'right')
   })
   // 检查器改到 Ctrl+Shift+B：Ctrl+Shift+I 让给「插入图片」
   app('app.toggleInspector', 'Mod-Shift-b', () => toggleInspector())

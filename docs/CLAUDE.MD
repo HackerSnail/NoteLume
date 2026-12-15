@@ -674,6 +674,16 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * **两条试过又否掉的方案**（别再重复踩）：① 四叉树 + 截断剪枝（精确，非 Barnes–Hut 近似）：收敛后半径 ~680px、300px 截断下只剩 22% 点对，但建树 + 遍历 > 暴力跳过那 78%（0.72–0.94×）；② 节点状态搬 TypedArray：0.94×。**不要为了这个迁 Rust**：Tauri 同步命令在调用线程上跑，同步 invoke 不解决主线程占用；800 节点、单步几毫秒的规模下渐进复杂度不是主要矛盾。
 * 测试 `src/tests/graph-physics.test.mjs` 16 条：力场与改动前实现**逐位一致**（对拍，含紧密布局）、300px 边界（恰好 300px 不跳、超一点就跳）、`pairs` 统计口径与暴力计数一致、fixed 拖拽语义、帧预算四种取值、退化输入（0/1 点、无边、两点重合）、确定性（同 rand 序列两次一致）、性能对照。
 
+## 正文侧边的大纲悬浮条（2026-12-15 定位口径更新）
+
+0.3.3 加的「短横索引 / 悬停展开 / 📌 固定」大纲条，实现在 `src/outline-rail.js`（纯计算的定位在 `railPlacement`，DOM 与交互在 `createOutlineRail`），DOM 与样式是 `.nl-rail*`（`style.css` 末尾）。位置三档 `left / right / off` 存 localStorage（`nl-outline-rail`，不进 settings.json），固定态存 `nl-outline-rail-pin`；设置页与命令行 `app.outlineRail` 都能改。2026-12-15 按用户反馈把定位口径改成：
+
+* **默认右侧**：`normalizeRailSide` 的兜底值是 `right`（原来 `left`）——阅读从左往右，右侧那条对视线打扰更小。命令行循环相应改成「右 → 左 → 关」，否则默认右之后按一下就把自己关了。
+* **钉住不压正文**：`railPlacement` 返回 `{side, x, panelOut}`，`panelOut` = 那一侧的留白塞得下面板（252px）就**朝外开**（远离正文），塞不下才退回朝内（原来的行为）。「朝外 / 朝内」由 `rail.dataset.panel` 传给 CSS（`.nl-rail[data-panel='out']` 那两条规则）。
+* **竖向贴正文顶部**：`.nl-rail` 从 `top: 50%` + `translateY(-50%)` 改成 `top: var(--nl-rail-top, 76px)`，面板同步改成与条同顶（原来面板自己垂直居中）。若将来要挪，只改 CSS 变量即可。
+* 真机实测口径：窗口 1720×960、关掉侧栏与检查器（编辑区 1710px）→ `side=right` / `panelOut=out` / 条距窗格顶 76px，**钉住的面板与正文框横向重叠 0px**（改前 247px）；窄窗格（编辑区 1150px）按设计退回朝内。
+* 测试：`src/tests/outline-rail.test.mjs` 21 条（含新增的面板朝外判定）、`src/tests/outline-rail-dom.test.mjs` 8 条。
+
 ## 当前状态
 
 本地Rust已安装，tauri-cli已安装。 当前目标：搭建最小可运行版本，实现P0基础功能：

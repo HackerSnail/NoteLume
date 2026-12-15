@@ -11,12 +11,13 @@
 import { t } from './i18n.js'
 import { setIcon } from './icons.js'
 
-/** 合法位置：'left' | 'right' | 'off'。默认左侧（与设计稿和左栏习惯一致） */
+/** 合法位置：'left' | 'right' | 'off'。默认右侧 —— 阅读是从左往右，右侧那条对视线打扰更小
+ *  （2026-12-15 反馈：默认在左、且钉住时压正文，建议默认右） */
 export const RAIL_SIDES = ['left', 'right', 'off']
 
-/** 任何来源（localStorage 脏值 / 旧版本）归一成三选一，非法值落 left */
+/** 任何来源（localStorage 脏值 / 旧版本）归一成三选一，非法值落 right */
 export function normalizeRailSide(raw) {
-  return raw === 'right' || raw === 'off' ? raw : 'left'
+  return raw === 'left' || raw === 'off' ? raw : 'right'
 }
 
 /**
@@ -71,7 +72,8 @@ function lastAtOrBefore(list, p0, posOf) {
  * @param {number} g.padLeft / g.padRight 正文框内边距（纯空白，可占用）
  * @param {boolean} g.hasGutter 左侧是否有行号装订线（占着那边距，不能占）
  * @param {number} g.railW / g.gap 条宽与离文字的最小间距
- * @returns {{side:'left'|'right', x:number}|null}
+ * @param {number} g.panelW 展开面板宽度（决定面板能不能朝外放）
+ * @returns {{side:'left'|'right', x:number, panelOut:boolean}|null} panelOut=面板朝外开（远离正文）
  */
 export function railPlacement(g) {
   const minX = g.paneLeft - g.hostLeft + 2
@@ -83,11 +85,19 @@ export function railPlacement(g) {
   const fitLeft = xLeft >= minX
   const fitRight = xRight <= maxX
   const want = g.side === 'right' ? 'right' : 'left'
-  if (want === 'left' && fitLeft) return { side: 'left', x: xLeft }
-  if (want === 'right' && fitRight) return { side: 'right', x: xRight }
+  // 面板朝哪边开：朝内（朝正文）会压住正文，而钉住时面板是常驻的 —— 2026-12-15 反馈的
+  // 「钉住会遮挡正文内容」就是这条。所以那侧留白塞得下面板就朝外（远离正文），塞不下才退回朝内。
+  const panelW = Number(g.panelW) || 0
+  const pick = (side, x) => ({
+    side,
+    x,
+    panelOut: side === 'left' ? x - minX >= panelW : maxX - x >= panelW,
+  })
+  if (want === 'left' && fitLeft) return pick('left', xLeft)
+  if (want === 'right' && fitRight) return pick('right', xRight)
   // 首选那侧没空间：换到有空间的一侧，比直接消失有用
-  if (fitLeft) return { side: 'left', x: xLeft }
-  if (fitRight) return { side: 'right', x: xRight }
+  if (fitLeft) return pick('left', xLeft)
+  if (fitRight) return pick('right', xRight)
   return null
 }
 
@@ -137,6 +147,7 @@ export function compactRows(items, maxRows, act = -1) {
 
 const RAIL_W = 34 // 紧凑条自身宽度（含 hover 热区）
 const GAP = 6 // 与正文文字的间距
+const PANEL_W = 252 // 展开面板宽度（与 style.css 的 .nl-rail-panel width 同一口径）
 const ROW_H = 9 // 紧凑态一行占高（条 2px + 间距）
 const PIN_KEY = 'nl-outline-rail-pin'
 
@@ -364,9 +375,12 @@ export function createOutlineRail(deps) {
       hasGutter: contentEl.classList.contains('nl-has-gutter'),
       railW: RAIL_W,
       gap: GAP,
+      panelW: PANEL_W,
     })
     if (!place) return false
     rail.dataset.side = place.side
+    // 面板朝外 / 朝内：朝外是远离正文（钉住时常驻也不压字），见 railPlacement 的注释
+    rail.dataset.panel = place.panelOut ? 'out' : 'in'
     rail.style.left = Math.round(place.x) + 'px'
     return true
   }
