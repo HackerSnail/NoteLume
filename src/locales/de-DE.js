@@ -321,6 +321,7 @@ export default {
   'feature.csvTable': 'CSV-Tabellendarstellung',
   'feature.emoji': 'Emoji-Kürzel',
   'feature.headingNumbering': 'Automatische Überschriftennummerierung (Export / Druck)',
+  'feature.listNumbering': 'Nummerierung geordneter Listen (1 / a / i, Editor + Export)',
   'feature.quarkdown': 'Quarkdown-Auswertung',
   'feature.lineNumbers': 'Zeilennummern',
   'feature.virtualLargeMd': 'Fensterweise Bearbeitung sehr großer Dateien (experimentell; gilt ab dem nächsten Öffnen)',

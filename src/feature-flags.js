@@ -13,6 +13,7 @@ export const DEFAULT_FEATURES = {
   csvTable: true, // ```csv 代码块渲染成表格（编辑器显示）
   emoji: true, // emoji 短代码显示层换脸
   headingNumbering: false, // 导出 / 打印时标题自动编号
+  listNumbering: false, // 有序列表分级编号（1 / a / i，编辑器与全部导出件）
   quarkdown: true, // Quarkdown 指令求值（编辑器快照 + 导出展开）
   lineNumbers: true, // WYSIWYG 左侧行号装订线（编辑器显示）
   virtualLargeMd: false, // 超大文档窗口化 WYSIWYG（虚拟化编辑器，Rust 后台解析）

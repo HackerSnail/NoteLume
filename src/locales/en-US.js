@@ -322,6 +322,7 @@ export default {
   'feature.csvTable': 'CSV table rendering',
   'feature.emoji': 'Emoji shortcodes',
   'feature.headingNumbering': 'Heading auto-numbering (export / print)',
+  'feature.listNumbering': 'Ordered-list level numbering (1 / a / i, editor + export)',
   'feature.quarkdown': 'Quarkdown evaluation',
   'feature.lineNumbers': 'Line numbers',
   'feature.virtualLargeMd': 'Windowed editing for very large files (experimental; applies on next open)',

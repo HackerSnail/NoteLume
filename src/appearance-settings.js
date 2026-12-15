@@ -464,6 +464,7 @@ export function createAppearanceSettings(deps) {
     { key: 'csvTable', labelKey: 'feature.csvTable' },
     { key: 'emoji', labelKey: 'feature.emoji' },
     { key: 'headingNumbering', labelKey: 'feature.headingNumbering' },
+    { key: 'listNumbering', labelKey: 'feature.listNumbering' },
     { key: 'quarkdown', labelKey: 'feature.quarkdown' },
     { key: 'lineNumbers', labelKey: 'feature.lineNumbers' },
     { key: 'virtualLargeMd', labelKey: 'feature.virtualLargeMd' },

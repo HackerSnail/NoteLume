@@ -79,6 +79,7 @@ import { pdfPrintBaseName, printPaged } from './print-paged.js'
 import { printOptionsDialog } from './print-options-dialog.js'
 import { mountEmojiRenderer } from './emoji-text.js'
 import { numberingCss } from './heading-numbering.js'
+import { listNumberingCss } from './list-numbering.js'
 import { evalQd, qdDocDir, qdLibsDir, qdPackageInstall, mdToPmJson } from './tauri-bridge.js'
 import { docToIR } from './docx-export.js'
 import { runImport, IMG_INDEX_KEY, DEFAULT_MAX_IMAGE_BYTES } from './docx-import.js'
@@ -4077,7 +4078,7 @@ async function exportHTML() {
     }
     const title = (md.match(/^#\s+(.+)$/m) || [, state.currentFile])[1]
     const body = injectToc(exportMd.render(md), title)
-    const html = buildExportHtml(title, body, getFeatures(settingsStore).headingNumbering)
+    const html = buildExportHtml(title, body, getFeatures(settingsStore).headingNumbering, getFeatures(settingsStore).listNumbering)
     const defaultName = state.currentFile.replace(/\.md$/i, '.html')
     const abs = await pickSaveAs(defaultName)
     if (!abs) return
@@ -4111,7 +4112,7 @@ async function printViaDialog() {
   setStatus(t('status.printPaging'))
   try {
     // 编号开关在设置页（不在打印选项窗），随 settings 并进排版选项
-    await withPrintDocTitle(() => printPaged({ ...options, headingNumbering: getFeatures(settingsStore).headingNumbering }, (state.currentFile || '').replace(/\.md$/i, '')))
+    await withPrintDocTitle(() => printPaged({ ...options, headingNumbering: getFeatures(settingsStore).headingNumbering, listNumbering: getFeatures(settingsStore).listNumbering }, (state.currentFile || '').replace(/\.md$/i, '')))
     setStatus('')
   } catch (e) {
     setStatus(t('status.printPagedFallback'))
@@ -4136,7 +4137,7 @@ async function exportSlides() {
       const docDir = qdDocDir(state.vaultRoot, state.currentFile)
       md = (await evalQd(md, docDir, qdLibsDir(state.vaultRoot, docDir))).expanded
     }
-    const html = buildSlidesHtml(md, { title: state.currentFile, headingNumbering: getFeatures(settingsStore).headingNumbering, assets: slidesAssets })
+    const html = buildSlidesHtml(md, { title: state.currentFile, headingNumbering: getFeatures(settingsStore).headingNumbering, listNumbering: getFeatures(settingsStore).listNumbering, assets: slidesAssets })
     const defaultName = state.currentFile.replace(/\.md$/i, '.slides.html')
     const abs = await pickSaveAs(defaultName)
     if (!abs) return
@@ -4238,6 +4239,7 @@ async function exportVaultSlides() {
     const html = buildVaultSlidesHtml(prepared, {
       title: vaultName,
       headingNumbering: getFeatures(settingsStore).headingNumbering,
+      listNumbering: getFeatures(settingsStore).listNumbering,
       assets: slidesAssets,
     })
     await exportFile(abs, html)
@@ -4286,6 +4288,7 @@ async function exportSiteFull() {
       io,
       setStatus,
       headingNumbering: getFeatures(settingsStore).headingNumbering,
+      listNumbering: getFeatures(settingsStore).listNumbering,
       // evalMd 第二参 = 每篇文档自己的目录（.read 等文件类函数相对它解析）
       evalMd: getFeatures(settingsStore).quarkdown
         ? (body, docDir) => evalQd(body, docDir, qdLibsDir(state.vaultRoot, docDir))
@@ -4327,7 +4330,7 @@ async function exportPlainMdFull() {
   }
 }
 
-function buildExportHtml(title, body, headingNumbering = false) {
+function buildExportHtml(title, body, headingNumbering = false, listNumbering = false) {
   // 独立 HTML：内嵌 GitHub 风格样式 + KaTeX css 引用；离线可读，可分享
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head>
@@ -4337,6 +4340,7 @@ function buildExportHtml(title, body, headingNumbering = false) {
 <style>
   body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; max-width: 820px; margin: 40px auto; padding: 0 24px; line-height: 1.75; color: #24292e; }
   ${headingNumbering ? numberingCss('') : ''}
+  ${listNumbering ? listNumberingCss('') : ''}
   h1, h2, h3, h4, h5, h6 { line-height: 1.3; margin: 1.4em 0 0.6em; font-weight: 650; }
   h1 { font-size: 1.9em; border-bottom: 1px solid #eaecef; padding-bottom: .3em; }
   h2 { font-size: 1.5em; border-bottom: 1px solid #eaecef; padding-bottom: .3em; }
@@ -5035,7 +5039,25 @@ function bindShortcuts() {
 // —— 分栏窗格管理（P5 §6.1）——
 // 每个窗格 = 一个编辑器实例 + 查找栏 + 高亮工具栏 + 自己的根 / 文档上下文。
 // 功能开关改动后让各窗格编辑器重扫装饰（emoji / 目录块按 meta 强制重建，不等下次文档变更）
+// 有序列表分级编号（features.listNumbering）：编辑器这段 CSS 由 JS 按开关注入，导出件用同一个
+// listNumberingCss()，口径只有一份（同 heading-numbering.js 的做法）。开关默认关，与标题编号
+// 同口径——它会改变嵌套列表既有的呈现，属显式选择。
+const LIST_NUM_STYLE_ID = 'nl-list-numbering'
+function syncListNumberingStyle() {
+  const on = !!getFeatures(settingsStore).listNumbering
+  const cur = document.getElementById(LIST_NUM_STYLE_ID)
+  if (on && !cur) {
+    const el = document.createElement('style')
+    el.id = LIST_NUM_STYLE_ID
+    el.textContent = listNumberingCss('.ProseMirror')
+    document.head.appendChild(el)
+  } else if (!on && cur) {
+    cur.remove()
+  }
+}
+
 function refreshFeatureFlags() {
+  syncListNumberingStyle()
   for (const inst of panes.editors.values()) {
     const v = inst.view
     if (v) v.dispatch(v.state.tr.setMeta('nl-features', {}))
@@ -5722,6 +5744,9 @@ async function boot() {
   // 时（load 内部静默处理）normalizeAppearance 给代码里的默认值。
   settingsStore = createSettingsStore()
   await settingsStore.load()
+  // 靠 CSS 生效的显示层开关（有序列表分级编号）必须在 boot 就装上：refreshFeatureFlags 只在
+  // 用户点开关时跑，光靠它启动后是不生效的（真机实测逮到过这个坑）。
+  syncListNumberingStyle()
   let ap = currentAppearance()
   if (!settingsStore.get().appearance) {
     // 老版本把主题记在 localStorage['nl-theme']：没有 settings.json 时认这个旧值，

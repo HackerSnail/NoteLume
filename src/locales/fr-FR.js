@@ -321,6 +321,7 @@ export default {
   'feature.csvTable': 'Rendu des tableaux CSV',
   'feature.emoji': 'Raccourcis emoji',
   'feature.headingNumbering': 'Numérotation des titres (export / impression)',
+  'feature.listNumbering': 'Numérotation des listes ordonnées (1 / a / i, éditeur + export)',
   'feature.quarkdown': 'Évaluation Quarkdown',
   'feature.lineNumbers': 'Numéros de ligne',
   'feature.virtualLargeMd': 'Édition fenêtrée des très gros fichiers (expérimental ; effectif à la prochaine ouverture)',

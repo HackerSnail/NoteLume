@@ -321,6 +321,7 @@ export default {
   'feature.csvTable': 'CSV 表格渲染',
   'feature.emoji': 'Emoji 短代码',
   'feature.headingNumbering': '标题自动编号（导出 / 打印）',
+  'feature.listNumbering': '有序列表分级编号（1 / a / i，编辑器与导出）',
   'feature.quarkdown': 'Quarkdown 指令求值',
   'feature.lineNumbers': '左侧行号',
   'feature.virtualLargeMd': '超大文件窗口化编辑（实验，下次打开生效）',
