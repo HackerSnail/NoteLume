@@ -42,12 +42,12 @@ function t(name, fn) {
 const H = (...levels) => levels.map((lv, i) => ({ level: lv, text: 'h' + (i + 1), pos: i * 10 }))
 const idx = (rows) => rows.map((r) => r.index)
 
-t('1 位置归一：三档原样、脏值落 left', () => {
+t('1 位置归一：三档原样、脏值落 right（默认右）', () => {
   assert.equal(normalizeRailSide('left'), 'left')
   assert.equal(normalizeRailSide('right'), 'right')
   assert.equal(normalizeRailSide('off'), 'off')
-  for (const bad of [null, undefined, '', 'LEFT', 'top', 0, {}, []]) {
-    assert.equal(normalizeRailSide(bad), 'left', 'bad=' + JSON.stringify(bad))
+  for (const bad of [null, undefined, '', 'RIGHT', 'top', 0, {}, []]) {
+    assert.equal(normalizeRailSide(bad), 'right', 'bad=' + JSON.stringify(bad))
   }
 })
 
@@ -165,22 +165,23 @@ const GEO = {
   hasGutter: false,
   railW: 34,
   gap: 6,
+  panelW: 252,
 }
 
 t('17 首选侧放得下：左 / 右各自成立', () => {
-  // 左：200 + 40 - 6 - 34
-  assert.deepEqual(railPlacement(GEO), { side: 'left', x: 200 })
+  // 左：200 + 40 - 6 - 34；两侧留白都不足 252 → 面板朝内
+  assert.deepEqual(railPlacement(GEO), { side: 'left', x: 200, panelOut: false })
   // 右：1400 - 30 + 6
-  assert.deepEqual(railPlacement({ ...GEO, side: 'right' }), { side: 'right', x: 1376 })
+  assert.deepEqual(railPlacement({ ...GEO, side: 'right' }), { side: 'right', x: 1376, panelOut: false })
 })
 
 t('18 首选那侧没空间：自动换边', () => {
   // 窗格左边压到 195，左侧 200 - 6 - 34 = 160 < 197 → 换右
   const g = { ...GEO, side: 'left', paneLeft: 195, padLeft: 0 }
-  assert.deepEqual(railPlacement(g), { side: 'right', x: 1376 })
+  assert.deepEqual(railPlacement(g), { side: 'right', x: 1376, panelOut: false })
   // 右侧压到 1405，右侧 1376 > 1369 → 换左
   const g2 = { ...GEO, side: 'right', paneRight: 1405 }
-  assert.deepEqual(railPlacement(g2), { side: 'left', x: 200 })
+  assert.deepEqual(railPlacement(g2), { side: 'left', x: 200, panelOut: false })
 })
 
 t('19 两侧都挤不下：null（调用方隐藏）', () => {
@@ -190,7 +191,27 @@ t('19 两侧都挤不下：null（调用方隐藏）', () => {
 
 t('20 开了行号装订线：不吃左侧那 40px 内边距', () => {
   // 有行号时 padLeft 记 0，条整体左移 40 —— 那 40px 是装订线，占了会压到行号
-  assert.deepEqual(railPlacement({ ...GEO, hasGutter: true }), { side: 'left', x: 160 })
+  assert.deepEqual(railPlacement({ ...GEO, hasGutter: true }), { side: 'left', x: 160, panelOut: false })
+})
+
+t('21 面板朝外判定：留白塞得下面板就朝外（远离正文）', () => {
+  // 正文框窄（620..980）时两侧留白都够 252 的面板 → 朝外，钉住也不会压正文
+  const wide = { ...GEO, contentLeft: 620, contentRight: 980 }
+  assert.equal(railPlacement({ ...wide, side: 'left' }).panelOut, true)
+  assert.equal(railPlacement({ ...wide, side: 'right' }).panelOut, true)
+  // 夹具默认正文框（200..1400）两侧只剩几十像素 → 退回朝内
+  assert.equal(railPlacement(GEO).panelOut, false)
+  // 朝外与否不影响条的落点
+  assert.equal(railPlacement({ ...wide, side: 'left' }).x, railPlacement({ ...wide, side: 'left', panelW: 0 }).x)
+})
+
+t('22 没给面板宽度：不声称能朝外（保守回落朝内）', () => {
+  // 老调用 / 单测忘了传 panelW 时，不能因为「0 宽度谁都塞得下」就报成朝外
+  const wide = { ...GEO, contentLeft: 620, contentRight: 980, panelW: 0 }
+  assert.equal(railPlacement({ ...wide, side: 'left' }).panelOut, false)
+  assert.equal(railPlacement({ ...wide, side: 'right' }).panelOut, false)
+  // 给了真实宽度、留白也够，才朝外
+  assert.equal(railPlacement({ ...wide, panelW: 252, side: 'left' }).panelOut, true)
 })
 
 console.log('\n' + (fail ? 'FAILED' : 'OK') + '  ' + pass + ' passed, ' + fail + ' failed')

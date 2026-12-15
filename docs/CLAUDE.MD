@@ -684,6 +684,16 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * 只作用于编辑器与四个导出件；画布卡片（`.cv-node-body`）与 AI 面板里的列表仍是 `decimal`。
 * 测试 `src/tests/list-numbering.test.mjs` 14 条（分级序列与越界入参、逐层选择器、scope 前缀、编辑器与导出同源、只碰 ol、与标题编号可叠加、开关默认值 / 设置页行 / 五语言词条 / 四个导出点 / boot 调用）；`feature-flags.test.mjs` 的键集表同步加了 `listNumbering`。真机实测见 PR：各层 `listStyleType` = decimal / lower-alpha / lower-roman，真键盘删掉第一层第 2 项后原来的「3.」自动变「2.」。
 
+## 正文侧边的大纲悬浮条（2026-12-15 定位口径更新）
+
+0.3.3 加的「短横索引 / 悬停展开 / 📌 固定」大纲条，实现在 `src/outline-rail.js`（纯计算的定位在 `railPlacement`，DOM 与交互在 `createOutlineRail`），DOM 与样式是 `.nl-rail*`（`style.css` 末尾）。位置三档 `left / right / off` 存 localStorage（`nl-outline-rail`，不进 settings.json），固定态存 `nl-outline-rail-pin`；设置页与命令行 `app.outlineRail` 都能改。2026-12-15 按用户反馈把定位口径改成：
+
+* **默认右侧**：`normalizeRailSide` 的兜底值是 `right`（原来 `left`）——阅读从左往右，右侧那条对视线打扰更小。命令行循环相应改成「右 → 左 → 关」，否则默认右之后按一下就把自己关了。
+* **钉住不压正文**：`railPlacement` 返回 `{side, x, panelOut}`，`panelOut` = 那一侧的留白塞得下面板（252px）就**朝外开**（远离正文），塞不下才退回朝内（原来的行为）。「朝外 / 朝内」由 `rail.dataset.panel` 传给 CSS（`.nl-rail[data-panel='out']` 那两条规则）。
+* **竖向贴正文顶部**：`.nl-rail` 从 `top: 50%` + `translateY(-50%)` 改成 `top: var(--nl-rail-top, 76px)`，面板同步改成与条同顶（原来面板自己垂直居中）。若将来要挪，只改 CSS 变量即可。
+* 真机实测口径：窗口 1720×960、关掉侧栏与检查器（编辑区 1710px）→ `side=right` / `panelOut=out` / 条距窗格顶 76px，**钉住的面板与正文框横向重叠 0px**（改前 247px）；窄窗格（编辑区 1150px）按设计退回朝内。
+* 测试：`src/tests/outline-rail.test.mjs` 21 条（含新增的面板朝外判定）、`src/tests/outline-rail-dom.test.mjs` 8 条。
+
 ## 当前状态
 
 本地Rust已安装，tauri-cli已安装。 当前目标：搭建最小可运行版本，实现P0基础功能：
