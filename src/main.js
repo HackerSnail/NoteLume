@@ -129,6 +129,8 @@ import {
   THEME_ICON,
 } from './appearance-settings.js'
 import { createClipSettings, normalizeClip } from './clip-settings.js'
+import { createAttachmentCleanup } from './attachment-cleanup.js'
+import { normalizeAttachments } from './attachments.js'
 import { buildTaskMessages, buildDocContext, normalizeAiConfig, aiConfigured, AI_TASK_IDS, resolveAnchorPos, aiQueryTerms, buildVaultContext, ollamaFlowFor } from './ai-tasks.js'
 import { createOllamaPull } from './ollama-pull.js'
 import { createAiSettings } from './ai-settings.js'
@@ -254,6 +256,7 @@ let keySettings = null
 let hlBar = null // 选区高亮浮动工具栏（p5plan §6.4）
 let apSettings = null // 「设置-外观」面板（appearance-settings.js）
 let clipSettings = null // 「网页剪藏」设置面板（clip-settings.js）
+let attCleanup = null // 「未引用附件」扫描面板（attachment-cleanup.js）
 let aiSettings = null // 「AI 设置」面板（ai-settings.js）
 let aiPanel = null // 侧栏「AI」对话面板（ai-panel.js）
 let settingsStore = null // settings.json 读写（boot 最开始装配）
@@ -1010,6 +1013,22 @@ function persistClip(next) {
   const prev = settingsStore.get().clip
   if (JSON.stringify(prev) === JSON.stringify(clip)) return
   settingsStore.update({ clip })
+}
+
+// 附件：settings.json 的 attachments 段（存档目录 / 删除日志 / 忽略名单）。
+// 段内每一项都同时被两处消费：编辑器粘贴落盘现读 folder（见 createPaneEditor 的 getVault），
+// 扫描面板读 ignored 与 showDeleteLog。归一化一律走 attachments.js 的 normalizeAttachments。
+function currentAttachments() {
+  return normalizeAttachments(settingsStore ? settingsStore.get().attachments : null)
+}
+
+/** 合并改动进 settings.json 的 attachments 段（防抖写盘）；内容没变则不写 */
+function persistAttachments(patch) {
+  if (!settingsStore) return
+  const prev = currentAttachments()
+  const next = normalizeAttachments({ ...prev, ...patch })
+  if (JSON.stringify(next) === JSON.stringify(prev)) return
+  settingsStore.update({ attachments: next })
 }
 
 // AI 设置：settings.json 的 ai 段（接口地址 / API Key / 模型名）。Rust 侧不存配置，
@@ -2918,6 +2937,31 @@ async function pasteDegradedNotice(info) {
   }
 }
 
+/**
+ * 批量删除未引用附件（走系统回收站）。确认框由扫描面板弹过，这里不再问第二遍；
+ * 逐个删、单个失败不中断，并把**没能删掉的相对路径**回给面板 —— 日志里要逐条标出来，
+ * 不能让失败项混进「已移入回收站」的名单里（评审 2026-12-09 第 6 条）。
+ * @returns {Promise<string[]>} 没能删除的库内相对路径
+ */
+async function deleteAttachments(rels) {
+  const root = state.vaultRoot
+  if (!root) return []
+  const failed = []
+  for (const rel of rels) {
+    try {
+      await deleteFile(root, rel)
+      // 索引同步：图片本来就不进索引（lib.rs 的 is_image 注释），这里是给「万一被索引过」兜底
+      try { await removeIndexDoc(rel) } catch (_) {}
+    } catch (_) {
+      failed.push(rel)
+    }
+  }
+  // 必须自己重扫一次树：fs_watcher 有意忽略 assets 目录内的变动（图片由应用自己管），
+  // 等它推刷新是等不到的（见 src-tauri/src/fs_watcher.rs 的 in_assets 分支）
+  renderTree(await scanVault(root))
+  return failed
+}
+
 async function deleteVaultFile(rel, name) {
   if (!state.vaultRoot) return
   const ok = await confirmDialog(t('msg.trashConfirm', { name }), t('msg.trashTitle'))
@@ -4495,6 +4539,9 @@ function registerAppCommands() {
     setStatus(t(next ? 'status.qdEvalOn' : 'status.qdEvalOff'))
   })
   app('app.exportSite', null, () => exportSiteFull())
+  // 附件维护：扫描全库未被引用的图片附件，人工复核后删除（进系统回收站）。
+  // 统一存档目录在设置页「附件」区块里改，不在命令面板（那是个持续性设置，不是动作）
+  app('app.cleanAttachments', null, () => { if (attCleanup) attCleanup.open() })
   app('app.exportPlain', null, () => exportPlainMdFull())
   app('app.importWord', null, () => importWordViaDialog())
   app('app.exportWord', null, () => exportWordViaDialog())
@@ -4653,7 +4700,7 @@ let macTitle = ''
 const lastRunAt = new Map()
 
 const MENU_NEEDS_DOC = new Set(['app.save', 'app.export', 'app.exportSlides', 'app.print', 'app.closeFile', 'app.renameFile', 'app.revealFile'])
-const MENU_NEEDS_VAULT = new Set(['app.exportSite', 'app.exportPlain', 'app.exportVaultSlides', 'app.newCanvas', 'app.newTemplate', 'app.graph'])
+const MENU_NEEDS_VAULT = new Set(['app.exportSite', 'app.exportPlain', 'app.exportVaultSlides', 'app.newCanvas', 'app.newTemplate', 'app.graph', 'app.cleanAttachments'])
 // 导出 Word 取的是当前 md 文档的 PM 节点树：画布与未打开文档时置灰，同 editor.* 的口径
 const MENU_NEEDS_MD = new Set(['app.exportWord', 'app.insertImage'])
 const MENU_CHECKED = {
@@ -5006,7 +5053,9 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
     mountEl,
     getVault: () => {
       const c = paneCtx(paneId)
-      return { vaultRoot: c.vaultRoot, mdRel: c.rel }
+      // attachDir：设置里指定的「附件存档目录」（空串 = 维持各文档同级 assets/ 的既有行为）。
+      // 每次粘贴现读，设置改完立刻生效，不用重开文档。
+      return { vaultRoot: c.vaultRoot, mdRel: c.rel, attachDir: currentAttachments().folder }
     },
     onOpenWiki,
     onMetaChange: (meta) => {
@@ -5913,6 +5962,8 @@ async function boot() {
     },
     getRailSide: railSide,
     setRailSide,
+    getAttachments: currentAttachments,
+    setAttachments: persistAttachments,
   })
   // 「网页剪藏」：设置写 settings.json 的 clip 段，「保存」时经 clip_server_apply
   // 让 Rust 侧停旧起新本地 HTTP 服务；面板关着时服务照常运行
@@ -5922,6 +5973,28 @@ async function boot() {
     flush: () => settingsStore.flush(),
     setStatus,
     listTemplates: () => (state.vaultRoot ? listMdInDir(TEMPLATE_DIR()) : []),
+  })
+  // 「未引用附件」扫描面板：范围是库内图片附件，I/O 注入与整站 / GFM 导出同模式
+  // （scanTree + 逐篇 readMd）。删除链路走 deleteAttachments（回收站 + 刷树）。
+  attCleanup = createAttachmentCleanup({
+    getAttachments: currentAttachments,
+    setAttachments: persistAttachments,
+    getVaultRoot: () => state.vaultRoot,
+    io: {
+      scanTree: (vr) => scanVault(vr),
+      readMd: (vr, rel) => readMdFile(vr, rel),
+    },
+    onDelete: deleteAttachments,
+    confirm: confirmDialog,
+    setStatus,
+    // 扫描前先刷盘（评审 2026-12-09 第 3 条）：readMd 读的是磁盘正文，而未保存的编辑只在
+    // 内存里（自动保存默认关，见 state.autosave）。粘贴图片是**立刻**落盘的、引用却可能还
+    // 没写进那篇 md —— 不先刷盘就会把还在用的图报成候选，而面板默认全勾。
+    beforeScan: async () => {
+      for (const pid of dirtyPaneIds()) {
+        try { await savePane(pid, false) } catch (_) { /* 刷不进去顶多漏判，面板另有 failed 提示 */ }
+      }
+    },
   })
   // 「AI」：设置写 settings.json 的 ai 段；侧栏 AI 面板针对当前文档问答，
   // 选区任务（右键 / 命令面板）的结果在浮层里流式预览后写回文档

@@ -16,6 +16,8 @@ import { numberingCss } from './heading-numbering.js'
 import { sanitizeHtml } from './html-sanitize.js'
 import { anchorSlug } from './heading-anchor.js'
 import { t, getLocale } from './i18n.js'
+// 图片白名单与判定：唯一真源在 image-exts.js（原先这里自成一份，与 tauri-bridge / attachments 漂移过）
+import { isImageRel } from './image-exts.js'
 
 // —— 路径小工具（一律用 / 分隔；库内 rel 由 Rust collect_md_paths 以 / 产出）——
 function normRel(p) {
@@ -58,12 +60,7 @@ function isExternal(href) {
   return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(href) // scheme: 或 //host 或 #anchor
 }
 
-const IMG_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico', 'avif'])
-function isImageRel(p) {
-  const n = normRel(p).toLowerCase()
-  const dot = n.lastIndexOf('.')
-  return dot > 0 && IMG_EXT.has(n.slice(dot + 1))
-}
+// 图片白名单与判定见顶部 import（唯一真源 image-exts.js）
 
 // —— HTML 转义 ——
 function esc(s) {

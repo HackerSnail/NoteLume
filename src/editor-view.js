@@ -16,7 +16,7 @@ import { splitFrontmatter, joinFrontmatter } from './frontmatter.js'
 import { resolveSourceText } from './source-sync.js'
 import { createPosMapper } from './pos-map.js'
 import * as yaml from 'js-yaml'
-import { saveImageFromFile, readImageDataUri } from './tauri-bridge.js'
+import { saveImageFromFile, saveAttachmentFromFile, readImageDataUri } from './tauri-bridge.js'
 import { highlightPlugin } from './hl-decorations.js'
 import { emojiPlugin } from './emoji-decorations.js'
 import { tocPlugin, setTocTitle } from './toc-block.js'
@@ -1441,7 +1441,11 @@ async function insertImageFiles(view, pos, files, opts) {
   let failed = 0
   for (const f of files) {
     try {
-      const rel = await saveImageFromFile(ctx.vaultRoot, ctx.mdRel, f)
+      // 设置里指定了「附件存档目录」就统一归档到那儿（ctx.attachDir 由 main.js 现读设置给出），
+      // 没指定则维持既有行为：写本文档同级的 assets/（两条都返回相对本文档的链接）
+      const rel = ctx.attachDir
+        ? await saveAttachmentFromFile(ctx.vaultRoot, ctx.attachDir, ctx.mdRel, f)
+        : await saveImageFromFile(ctx.vaultRoot, ctx.mdRel, f)
       nodes.push(schema.nodes.image.create({ src: rel, alt: '', title: null }))
     } catch (err) {
       failed++

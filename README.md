@@ -131,6 +131,7 @@ Typora 编辑舒服，但一篇就是一篇，文件多了没组织；Obsidian �
 * 🔄 **Git 内置**：状态 / 历史 / 单文件 diff / 提交 / 推送 / 合并冲突解决全部内建（系统 git 与内嵌 libgit2 双引擎，没装 git 也能 fetch/pull）
 * 🌐 **网页剪藏**：浏览器扩展（`extension/`，MV3）把网页正文 POST 给本机服务，Rust 按模板落盘、图片可选本地化进 `assets/`，并自动在文末关联库内相关笔记；只绑 127.0.0.1，只收扩展来源的请求
 * 🧩 **功能开关与五语言**：`[[toc]]` 目录块、CSV 表格渲染、emoji 短代码、标题自动编号都是设置里的开关项，全关即标准模式；界面内置简体中文 / 繁體中文 / English / Français / Deutsch
+* 🧹 **附件归档与清理**：设置里可把新粘贴 / 拖入的图片统一归档到库内一个目录（如 `/attachments`；留空则维持各文档同级的 `assets/`），文件名按内容指纹去重；「文件 → 扫描未引用附件…」列出全库**没有任何文档引用**的图片，逐条复核（可「忽略此文件」）后一键移入系统回收站，删完给日志
 * 📦 **轻**：macOS DMG 与 Windows 安装包都在 8–9 MB；插件系统（`.notelume-plugins/`）内建
 
 
@@ -340,6 +341,7 @@ Typora edits beautifully, but one file is one file — past a handful of notes t
 * 🔄 **Git built in**: status / history / per-file diff / commit / push / merge-conflict resolution, using system Git when present and embedded libgit2 otherwise — works even without a system Git installed
 * 🌐 **Web clipping**: a browser extension (`extension/`, MV3) POSTs page content to a local server; Rust writes it per template into your vault, can localize images under `assets/` (off by default), and appends links to related notes — loopback-only, extension-origin gated
 * 🧩 **Feature flags & five languages**: `[[toc]]` blocks, CSV table rendering, emoji shortcodes, and heading numbering are all toggles — everything off means standard mode; the UI ships in 简体中文 / 繁體中文 / English / Français / Deutsch
+* 🧹 **Attachment archiving & cleanup**: new pasted or dropped images can be filed into one vault folder of your choice (e.g. `/attachments`; leave it empty to keep the per-document `assets/`), named by content fingerprint so duplicates collapse. "File → Scan for unused attachments…" lists images no document references any more, lets you review each one (or ignore it), then moves the picked ones to the system recycle bin and shows a deletion log
 * 📦 **Featherweight**: the macOS DMG and the Windows installer are both in the 8–9 MB range; a plugin system (`.notelume-plugins/`) comes standard
 
 
