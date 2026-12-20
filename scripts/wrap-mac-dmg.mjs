@@ -8,10 +8,9 @@
 // 说明文件在签名之后放进 stage，不参与签名校验。
 //
 // updater 归档（.app.tar.gz + .sig）必须在本脚本补完 ad-hoc 签名之后再生成：
-// Tauri build 出的 .app.tar.gz 是补签名前的旧 app，.sig 也是按旧 app 算的，
-// 正好是这里要治的「已损坏」。所以本脚本先 codesign --deep 重签 .app，
-// 再由 CLI 重新打归档并重新签 .sig（sign_file 与 bundler 用的是同一套），
-// 最后才组 dmg。
+// Tauri build 出的 .app.tar.gz 是补签名前的旧 app，.sig 也是按旧 app 算的。
+// 所以本脚本先 codesign --deep 重签 .app，再直接 tar 打包并用 `tauri signer sign`
+// 重新签名，最后才组 dmg。具体原因与步骤见下方第 ② 步。
 
 import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, rmSync, existsSync, statSync, readFileSync, readdirSync } from 'node:fs'
@@ -44,45 +43,56 @@ const dmg = join(dmgDir, `NoteLume_${version}_${arch}.dmg`)
 // ① 先补 ad-hoc 签名（Tauri 出的是 linker-signed，直接分发报「已损坏」）。
 execFileSync('codesign', ['--force', '--deep', '-s', '-', app], { stdio: 'inherit' })
 
-// ② 重签 .app 之后再重建 updater 归档：删除旧的 .app.tar.gz / .sig（基于补签名前的旧 app），
-//    再让 CLI 重新走一次 bundle 打包，把补签名后的 .app 打成 .app.tar.gz 并用 updater
-//    私钥重新签 .sig。缺签名密钥（本地未配 updater 密钥）时跳过这一步，不阻断 dmg 收尾；
-//    CI 已在 build 步骤从 secrets 注入私钥。
-//    归档名必须带架构：Tauri 生成的 tar.gz 名固定为 NoteLume.app.tar.gz，不带架构，
-//    两个 darwin 架构传 Release 会撞名互相覆盖，导致一个架构下到另一个架构的包。
-//    重建后按架构改名为 NoteLume_<arch>.app.tar.gz（.sig 同步改名配对）。
+// ② 重签 .app 之后再打 updater 归档。
+//    不再用 `tauri bundle` 二次打包：它会按 target 里的产物重新组装一遍 .app，把这里刚补的
+//    ad-hoc 签名覆盖回 linker-signed；而且签名私钥只注入在 Build 步骤，Wrap 步骤拿不到，
+//    二次打包出的 tar.gz 没有 .sig。旧实现还把这一步吞进 try/catch，CI 全绿但 mac 归档/签名
+//    实际缺失，latest.json 里 darwin 被静默跳过。
+//    现在直接用 tar 把重签后的 .app 压成归档，再用 `tauri signer sign` 显式签名；
+//    归档名带架构（NoteLume_<arch>.app.tar.gz），避免两个 darwin 架构传 Release 撞名覆盖。
 const macosDir = join(bundle, 'macos')
-for (const stale of readdirSync(macosDir)) {
-  if (/\.app\.tar\.gz(\.sig)?$/.test(stale)) rmSync(join(macosDir, stale), { force: true })
-}
+const archTag = arch === 'universal' ? 'universal' : arch
 const cli = join(root, 'src', 'node_modules', '@tauri-apps', 'cli', 'tauri.js')
-if (existsSync(cli)) {
-  try {
-    // 重新 bundle 只出 app（bundles: app），CLI 会按补签名后的 .app 重建 tar.gz 归档，
-    // 并在私钥可用时生成对应的 .sig；归档/签名都绑定当前版本号。
-    execFileSync('node', [cli, 'bundle', '--bundles', 'app'], { stdio: 'inherit' })
 
-    // 归档/签名按架构改名，避免两个 darwin 架构在 Release 上撞名覆盖。
-    const archTag = arch === 'universal' ? 'universal' : arch
-    const archived = readdirSync(macosDir)
-      .find((f) => /^NoteLume\.app\.tar\.gz$/.test(f))
-    if (archived) {
-      const srcArchive = join(macosDir, archived)
-      const dstArchive = join(macosDir, `NoteLume_${archTag}.app.tar.gz`)
-      const srcSig = `${srcArchive}.sig`
-      const dstSig = `${dstArchive}.sig`
-      cpSync(srcArchive, dstArchive)
-      rmSync(srcArchive, { force: true })
-      if (existsSync(srcSig)) {
-        cpSync(srcSig, dstSig)
-        rmSync(srcSig, { force: true })
-      }
-    }
-  } catch (err) {
-    console.warn('updater 归档重建跳过（可能未配置 TAURI_SIGNING_PRIVATE_KEY）：', err.message)
+if (process.env.TAURI_SIGNING_PRIVATE_KEY) {
+  if (!existsSync(cli)) {
+    console.error(`找不到 tauri CLI：${cli}`)
+    process.exit(1)
   }
+
+  // 清掉第一次 build 留下的旧归档/签名（基于补签名前的 .app，且文件名不带架构）。
+  for (const stale of readdirSync(macosDir)) {
+    if (/\.app\.tar\.gz(\.sig)?$/.test(stale)) rmSync(join(macosDir, stale), { force: true })
+  }
+
+  const archiveName = `NoteLume_${archTag}.app.tar.gz`
+  const archivePath = join(macosDir, archiveName)
+
+  // 归档内顶层必须是 NoteLume.app：把 cwd 指到 macos 目录再打包，成员名才不带路径前缀。
+  // COPYFILE_DISABLE=1 关掉 macOS tar 自动写入的 ._ 扩展属性文件。
+  execFileSync('tar', ['-czf', archiveName, 'NoteLume.app'], {
+    cwd: macosDir,
+    stdio: 'inherit',
+    env: { ...process.env, COPYFILE_DISABLE: '1' },
+  })
+
+  // 私钥/密码从环境变量继承（CI 在 Wrap 步骤注入 TAURI_SIGNING_PRIVATE_KEY[_PASSWORD]）。
+  // --app-version 把版本绑进签名的 trusted comment，与 `tauri build` 自动签名行为一致。
+  execFileSync(
+    'node',
+    [cli, 'signer', 'sign', '--app-version', version, archivePath],
+    { stdio: 'inherit' },
+  )
+
+  // CI 上缺归档或缺 .sig 直接失败，不能再静默跳过（否则 latest.json 缺平台却显示成功）。
+  if (!existsSync(archivePath) || !existsSync(`${archivePath}.sig`)) {
+    console.error(`updater 归档或签名缺失：${archiveName}(.sig)`)
+    process.exit(1)
+  }
+  console.log(`updater 归档已签名：${archiveName} + .sig`)
 } else {
-  console.warn('找不到 tauri CLI，跳过 updater 归档重建')
+  // 本地未配 updater 密钥：保留 tauri build 的原始产物，不删不重建，仅提示；不阻断 dmg 收尾。
+  console.warn('未设置 TAURI_SIGNING_PRIVATE_KEY，跳过 updater 归档重打包与签名（本地构建可忽略）。')
 }
 
 const stage = join(root, 'tmp', 'dmg-stage')

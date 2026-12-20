@@ -433,6 +433,11 @@ jobs:
       # 前提是本平台 bundles 里带 app，bundle/macos 那份 .app 才还在。
       - name: Wrap mac dmg
         if: startsWith(matrix.platform, 'macos')
+        env:
+          # wrap 脚本在 codesign 后要重新打 updater 归档并签名，私钥必须注入本步骤；
+          # 只注入上面的 Build 步骤时，脚本内的 signer sign 拿不到密钥会缺 .sig。
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/wrap-mac-dmg.mjs
 
       - name: Upload artifacts
