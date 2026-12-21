@@ -694,6 +694,14 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 * 真机实测口径：窗口 1720×960、关掉侧栏与检查器（编辑区 1710px）→ `side=right` / `panelOut=out` / 条距窗格顶 76px，**钉住的面板与正文框横向重叠 0px**（改前 247px）；窄窗格（编辑区 1150px）按设计退回朝内。
 * 测试：`src/tests/outline-rail.test.mjs` 21 条（含新增的面板朝外判定）、`src/tests/outline-rail-dom.test.mjs` 8 条。
 
+## 文档内查找的滚动定位（2026-12-15）
+
+`src/find-in-doc.js` 的 `scrollMatchIntoView` 负责「点上一个 / 下一个时把命中滚进视野」，规则：命中已完整可见就**不滚**（连续搜索不跳动）、小于可视区时按 72px 余量滚、命中比可视区还高（超长块内命中）对齐顶部、全零矩形（被折叠 / 未渲染）直接跳过。
+
+2026-12-15 收紧了一处硬假设：**滚动容器不再写死 paneEl**，改由 `nearestScroller(view.dom, paneEl)` 从编辑器根往上找第一个 `overflow-y: auto/scroll/overlay` 且内容高于可视区的祖先（找不到回落 paneEl）。起因是一条反馈「命中数会变、但视图不滚」——`scrollTop` 写到不滚的元素上正是这个症状（本机八种场景都复现不出来，属防御性收紧）。写完还会再验一次命中矩形，仍不在可视区才走浏览器原生 `scrollIntoView({ block: 'center' })` 兜底。
+
+`nearestScroller` 是纯查询（取计算样式的函数可注入），所以能在 Node 里离线测：`tests/find-in-doc.test.mjs` 里有 4 条新用例覆盖它（跳过不滚的祖先 / 没超出就继续往上 / 都不可滚回落 fallback / overlay 与取不到样式）。其余查找测试：`find-bar-narrow-pane`（窄窗格下查找栏的位置）、`find-fold-reveal`（命中落在折叠节先展开）、`find-source-mode`（源码态路由到 CodeMirror）。另外记两条容易误会的装载口径：**>2MB 的文档默认走源码模式**（`main.js` 的 `LARGE_MD_LIMIT`），只有打开实验开关 `virtualLargeMd` 才走窗口化 WYSIWYG；窗口化模式下**窗外命中不铺高亮**（`find-in-doc.js` 的 decorations 注释），所以那种文档里「高亮节点数 < 命中数」是预期。
+
 ## 当前状态
 
 本地Rust已安装，tauri-cli已安装。 当前目标：搭建最小可运行版本，实现P0基础功能：

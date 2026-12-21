@@ -6,7 +6,7 @@
 import assert from 'node:assert'
 import { EditorState } from 'prosemirror-state'
 import { parseMarkdown, serializeMarkdown, schema } from '../editor-schema.js'
-import { findMatches, buildReplaceTr } from '../find-in-doc.js'
+import { findMatches, buildReplaceTr, nearestScroller } from '../find-in-doc.js'
 
 // 由 md 构造一个 EditorState（供 buildReplaceTr 用）
 function stateOf(md) {
@@ -120,6 +120,46 @@ check('命中落在标记节点中部（非节点开头）仍保留粗体', () =
 check('无可替换目标：buildReplaceTr 返回 null', () => {
   const s = stateOf('nothing here')
   assert.strictEqual(buildReplaceTr(s, [], 'x'), null)
+})
+
+// —— 滚动容器选择：nearestScroller（2026-12-15 加）——
+// 反馈「命中数会变、但视图不滚」= 写到了不滚的元素上。这里把「往上找真正能滚的祖先」这条
+// 用假元素 + 注入的计算样式离线钉住（jsdom 没有布局，读不出 scrollHeight，所以样式注入）。
+function fakeEl(name, { overflowY = 'visible', scrollHeight = 0, clientHeight = 0, parent = null } = {}) {
+  return { nodeType: 1, name, overflowY, scrollHeight, clientHeight, parentElement: parent }
+}
+
+check('nearestScroller：跳过不滚的祖先，找到真正滚的那个', () => {
+  const scroller = fakeEl('scroller', { overflowY: 'auto', scrollHeight: 5000, clientHeight: 800 })
+  const mid = fakeEl('mid', { parent: scroller })
+  const from = fakeEl('editor', { parent: mid })
+  const styles = new Map([[scroller, { overflowY: 'auto' }], [mid, { overflowY: 'visible' }], [from, { overflowY: 'visible' }]])
+  const got = nearestScroller(from, 'FALLBACK', (el) => styles.get(el))
+  assert.strictEqual(got, scroller)
+})
+
+check('nearestScroller：overflow 是 auto 但内容没超出（没得滚）→ 继续往上', () => {
+  const outer = fakeEl('outer', { overflowY: 'scroll', scrollHeight: 3000, clientHeight: 800 })
+  const inner = fakeEl('inner', { overflowY: 'auto', scrollHeight: 700, clientHeight: 800, parent: outer })
+  const from = fakeEl('editor', { parent: inner })
+  const styles = new Map([[inner, { overflowY: 'auto' }], [outer, { overflowY: 'scroll' }], [from, { overflowY: 'visible' }]])
+  assert.strictEqual(nearestScroller(from, 'FALLBACK', (el) => styles.get(el)), outer)
+})
+
+check('nearestScroller：一个能滚的都没有 → 回落 fallback', () => {
+  const a = fakeEl('a', { overflowY: 'visible' })
+  const from = fakeEl('editor', { overflowY: 'hidden', parent: a })
+  const styles = new Map([[from, { overflowY: 'hidden' }], [a, { overflowY: 'visible' }]])
+  assert.strictEqual(nearestScroller(from, 'FALLBACK', (el) => styles.get(el)), 'FALLBACK')
+})
+
+check('nearestScroller：overlay 也算能滚；取不到样式时不炸', () => {
+  const s = fakeEl('scroller', { overflowY: 'overlay', scrollHeight: 2000, clientHeight: 500 })
+  const from = fakeEl('editor', { parent: s })
+  assert.strictEqual(nearestScroller(from, 'FALLBACK', () => ({ overflowY: 'overlay' })), s)
+  // 取不到计算样式（老 WebView / 元素已脱离文档）→ 不抛，回 fallback
+  assert.strictEqual(nearestScroller(from, 'FALLBACK', () => null), 'FALLBACK')
+  assert.strictEqual(nearestScroller(null, 'FALLBACK', () => ({ overflowY: 'auto' })), 'FALLBACK')
 })
 
 console.log(`\nfind-in-doc: ${pass} passed, ${fail} failed`)
