@@ -702,6 +702,10 @@ OpenAI 兼容 `/chat/completions` 协议（DeepSeek / 智谱 GLM / Kimi / OpenAI
 
 `nearestScroller` 是纯查询（取计算样式的函数可注入），所以能在 Node 里离线测：`tests/find-in-doc.test.mjs` 里有 4 条新用例覆盖它（跳过不滚的祖先 / 没超出就继续往上 / 都不可滚回落 fallback / overlay 与取不到样式）。其余查找测试：`find-bar-narrow-pane`（窄窗格下查找栏的位置）、`find-fold-reveal`（命中落在折叠节先展开）、`find-source-mode`（源码态路由到 CodeMirror）。另外记两条容易误会的装载口径：**>2MB 的文档默认走源码模式**（`main.js` 的 `LARGE_MD_LIMIT`），只有打开实验开关 `virtualLargeMd` 才走窗口化 WYSIWYG；窗口化模式下**窗外命中不铺高亮**（`find-in-doc.js` 的 decorations 注释），所以那种文档里「高亮节点数 < 命中数」是预期。
 
+## 微信群二维码（2026-12-21）
+
+`img/community/wechat.jpg` 换成 `img/community/wechat.png`（群已换，新码 12 月 28 日前有效），README 中英两半的社区配图引用同步改到新文件。路径写裸形式、不带 `=Wx` 缩放后缀：仓库 markdown 里的真实配图一旦带该后缀，Gitee 与 GitHub 会把整行退化成纯文本显示。新图对着用户给的原图核对，内容与旧码不同。未实测：手机扫码进群。
+
 ## 当前状态
 
 本地Rust已安装，tauri-cli已安装。 当前目标：搭建最小可运行版本，实现P0基础功能：
