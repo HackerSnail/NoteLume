@@ -79,7 +79,7 @@ try {
       "applicationCategory": ["DeveloperApplication", "ProductivityApplication"],
       "applicationSubCategory": "Markdown 编辑器",
       "operatingSystem": "Windows 10+, macOS, Linux",
-      "softwareVersion": "0.3.3",
+      "softwareVersion": "0.3.4",
       "url": "https://hackersnail.github.io/NoteLume/",
       "downloadUrl": "https://github.com/HackerSnail/NoteLume/releases/latest",
       "codeRepository": "https://github.com/HackerSnail/NoteLume",
@@ -1130,23 +1130,23 @@ try {
         <div class="dd" data-api="https://api.github.com/repos/HackerSnail/NoteLume/releases/latest">
           <a class="btn btn-primary dd-btn" href="javascript:void(0)" aria-haspopup="true" aria-expanded="false"><span class="dd-label">GitHub 下载</span><span class="dd-arrow">▾</span></a>
           <div class="dd-menu" role="menu">
-            <div class="dd-ver">v0.3.3 · 最新版</div>
-            <a class="dd-item" data-dl="win" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume_0.3.3_x64-setup.exe" target="_blank" rel="noopener">
+            <div class="dd-ver">v0.3.4 · 最新版</div>
+            <a class="dd-item" data-dl="win" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.4/NoteLume_0.3.4_x64-setup.exe" target="_blank" rel="noopener">
               <strong>Windows</strong><span class="dd-ext">.exe 安装包 · Win10+</span>
             </a>
-            <a class="dd-item" data-dl="mac-arm" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume_0.3.3_aarch64.dmg" target="_blank" rel="noopener">
+            <a class="dd-item" data-dl="mac-arm" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.4/NoteLume_0.3.4_aarch64.dmg" target="_blank" rel="noopener">
               <strong>macOS（Apple Silicon）</strong><span class="dd-ext">.dmg</span>
             </a>
-            <a class="dd-item" data-dl="mac-intel" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume_0.3.3_x64.dmg" target="_blank" rel="noopener">
+            <a class="dd-item" data-dl="mac-intel" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.4/NoteLume_0.3.4_x64.dmg" target="_blank" rel="noopener">
               <strong>macOS（Intel）</strong><span class="dd-ext">.dmg</span>
             </a>
-            <a class="dd-item" data-dl="linux-app" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume_0.3.3_amd64.AppImage" target="_blank" rel="noopener">
+            <a class="dd-item" data-dl="linux-app" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.4/NoteLume_0.3.4_amd64.AppImage" target="_blank" rel="noopener">
               <strong>Linux</strong><span class="dd-ext">.AppImage</span>
             </a>
-            <a class="dd-item" data-dl="linux-deb" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume_0.3.3_amd64.deb" target="_blank" rel="noopener">
+            <a class="dd-item" data-dl="linux-deb" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.4/NoteLume_0.3.4_amd64.deb" target="_blank" rel="noopener">
               <strong>Linux</strong><span class="dd-ext">.deb（Debian/Ubuntu）</span>
             </a>
-            <a class="dd-item" data-dl="linux-rpm" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume-0.3.3-1.x86_64.rpm" target="_blank" rel="noopener">
+            <a class="dd-item" data-dl="linux-rpm" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.4/NoteLume-0.3.4-1.x86_64.rpm" target="_blank" rel="noopener">
               <strong>Linux</strong><span class="dd-ext">.rpm（Fedora/openSUSE）</span>
             </a>
             <a class="dd-item" data-dl="ext" href="https://github.com/HackerSnail/NoteLume/releases/download/v0.3.3/NoteLume-extension.zip" target="_blank" rel="noopener">
@@ -1633,7 +1633,7 @@ try {
 <script>
 /* 五语言 i18n（与桌面版一致：简体中文 / 繁體中文 / English / Français / Deutsch）。
    纯 DOM 文本替换，不依赖任何库；浏览器语言自动匹配，选择存 localStorage（失败则仅本次生效）。 */
-window.__ddTag = 'v0.3.3';
+window.__ddTag = 'v0.3.4';
 var I18N = (function () {
   var zhCN = {
     title: 'NoteLume（文溯）— 本地 Markdown 编辑器 · 双链与知识图谱',
@@ -2246,7 +2246,13 @@ var I18N = (function () {
       var more = dd.querySelector('.dd-more');
       if (more) more.textContent = t.ddMore;
       var ver = dd.querySelector('.dd-ver');
-      if (ver) ver.textContent = window.__ddTag + ' ' + t.latest;
+      if (ver) {
+        if (!ver.dataset.tag) {
+          var tagMatch = (ver.textContent || '').match(/v?\d+\.\d+\.\d+/);
+          ver.dataset.tag = tagMatch ? tagMatch[0] : window.__ddTag;
+        }
+        ver.textContent = ver.dataset.tag + ' ' + t.latest;
+      }
     });
     put('#features .section-head .eyebrow', t.featEyebrow);
     put('#features .section-head h2', t.featH2, true);
@@ -2828,7 +2834,10 @@ function boot() {
             window.__ddTag = rel.tag_name;
             var ver = dd.querySelector('.dd-ver');
             var langT = window.I18N ? I18N[document.documentElement.lang] : null;
-            if (ver) ver.textContent = rel.tag_name + ' ' + (langT ? langT.latest : '· 最新版');
+            if (ver) {
+              ver.dataset.tag = rel.tag_name;
+              ver.textContent = rel.tag_name + ' ' + (langT ? langT.latest : '· 最新版');
+            }
             var map = dlMap;
             (rel.assets || []).forEach(function (a) {
               Object.keys(map).forEach(function (key) {
