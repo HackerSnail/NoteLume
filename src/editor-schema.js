@@ -554,16 +554,29 @@ tokenizer.renderer.rules.image = (tokens, idx, options, env, self) => {
 // can_close 直接丢失，斜体退化成字面（存盘同样被转义成 `\_重点\_✅`），故 `_` 仍只掩
 // \p{P}，保持旧行为。
 // 实现：包一层 StateInline.prototype.scanDelims，按本次定界符字符选掩码，调用期间把
-// state.src 里这些字符掩码成 ASCII 字母后走原逻辑，返回前还原。ASCII 标点的判定不动
-// （`**foo:**bar` 仍不渲染，与 GitHub / VS Code 一致），`_` 的词内限制也不动
+// state.src 里这些字符掩码成 ASCII 字母后走原逻辑，返回前还原。`_` 的词内限制不动
 // （`文件_备份` 不会变斜体）。掩码按 state 缓存：同一次 inline 解析里强调 / 删除线规则会
 // 多次调 scanDelims，而 state.src 在解析期间不变；无目标字符时掩码与原串相等，直接走原
 // 逻辑。\p{S} 含 emoji 等增补平面字符，替换时按原码点长度补足 x
 // （`'x'.repeat(ch.length)`），保持字符串长度与 posMax 不变，否则掩码串整体左移、start
 // 指到错位字符，强调判定和 token 长度都会错；宽窄两种掩码同一套补位逻辑。
-const NON_ASCII_RE = /[^\x00-\x7F]/gu
+//
+// ASCII 标点也进宽档掩码（`*` / `~`）：中文输入里半角冒号、半角括号紧贴收尾是最常见的
+// 写法，`**注意:**后面`、`**详见(附录)**第 3 节` 按 CommonMark 会留着字面星号，用户看到
+// 的是「打了重点却没加粗」。用户口径是「凡是成对打上的重点都要加粗」，故这一档不再对齐
+// GitHub 的 ASCII flanking，一律按文字处理。`*`（定界符）、`_`（词内规则）、`~`（删除线
+// 定界符）、`\`（转义符）本身必须留原样，否则 `\*\*` 这种转义会被当成强调。
+const NON_ASCII_OR_ASCII_PUNCT_RE = /[^\x00-\x7F]|[\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E]/gu
 const UNICODE_PUNCT_RE = /\p{P}/u
 const UNICODE_PUNCT_SYMBOL_RE = /[\p{P}\p{S}]/u
+// 不能掩的 ASCII：* _ ~ 是定界符本身、\ 是转义符
+const KEEP_ASCII = new Set([0x2a, 0x5f, 0x5c, 0x7e])
+function isMaskableAsciiPunct(ch) {
+  const c = ch.charCodeAt(0)
+  if (KEEP_ASCII.has(c)) return false
+  return (c >= 0x21 && c <= 0x2f) || (c >= 0x3a && c <= 0x40) ||
+    (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e)
+}
 const StateInline = tokenizer.inline.State
 const scanDelimsBase = StateInline.prototype.scanDelims
 StateInline.prototype.scanDelims = function (start, canSplitWord) {
@@ -571,12 +584,13 @@ StateInline.prototype.scanDelims = function (start, canSplitWord) {
   if (this.__nlPunctMaskedFor !== src) {
     this.__nlPunctMaskedFor = src
     // 窄（`_`）/ 宽（`*`、`~`）两份掩码一起算，同一 state 只算一次。
-    this.__nlPunctMaskedNarrow = src.replace(NON_ASCII_RE, (ch) =>
-      UNICODE_PUNCT_RE.test(ch) ? 'x'.repeat(ch.length) : ch,
+    this.__nlPunctMaskedNarrow = src.replace(NON_ASCII_OR_ASCII_PUNCT_RE, (ch) =>
+      ch.charCodeAt(0) < 0x80 ? ch : UNICODE_PUNCT_RE.test(ch) ? 'x'.repeat(ch.length) : ch,
     )
-    this.__nlPunctMaskedWide = src.replace(NON_ASCII_RE, (ch) =>
-      UNICODE_PUNCT_SYMBOL_RE.test(ch) ? 'x'.repeat(ch.length) : ch,
-    )
+    this.__nlPunctMaskedWide = src.replace(NON_ASCII_OR_ASCII_PUNCT_RE, (ch) => {
+      if (ch.charCodeAt(0) < 0x80) return isMaskableAsciiPunct(ch) ? 'x' : ch
+      return UNICODE_PUNCT_SYMBOL_RE.test(ch) ? 'x'.repeat(ch.length) : ch
+    })
   }
   const masked =
     src.charCodeAt(start) === 0x5f /* _ */ ? this.__nlPunctMaskedNarrow : this.__nlPunctMaskedWide

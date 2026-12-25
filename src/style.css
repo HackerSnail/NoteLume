@@ -166,39 +166,62 @@ body {
   height: 100vh;
 }
 
-/* ==================== 单栏标题（Windows / Linux）====================
-   工具条即标题栏：左端 .appbar-lead 应用名与中部 .spacer 为拖拽区，右端 .win-btns 窗口控制；
-   mac 走原生 Overlay（工具条沉底为状态条），.appbar-lead / .win-btns 默认隐藏，仅 win/linux 显示 */
-.appbar-lead {
-  display: none;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--fg);
-  white-space: nowrap;
-  flex: none;
-  /* 左右留白算齐：.toolbar 左 padding 12px，右侧是这里 10px + 工具条 gap 8px = 18px，
-     差 6px（约等于两个半角空格的宽度），补在左边后两侧都是 18px。 */
-  padding-left: 6px;
-  padding-right: 10px;
-  /* 这一块是窗口拖拽区，不是可编辑文本：浏览器默认会在文字上显示 I 型光标，
-     拖窗口时还会选中应用名。这里固定成箭头并禁选。 */
+/* ==================== 窗口拖动（window-drag.js）====================
+   顶栏留白、四角垫块、mac 顶部标题条都带 data-nl-drag：按下即拖，光标保持箭头、禁选，
+   拖的时候不许触屏手势抢走。四个角各一块 26px 的纯色垫块，没内容、专门用来抓窗口。
+   win/linux 的窗口按钮右移 26px 把右上角让给垫块；mac 的左上角让给系统红绿灯（不铺）。 */
+[data-nl-drag] {
   cursor: default;
   user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
 }
-[data-tauri-platform="windows"] .appbar-lead,
-[data-tauri-platform="linux"] .appbar-lead {
-  display: inline-flex;
-  align-items: center;
-  align-self: stretch;
+.nl-drag-corner {
+  position: fixed;
+  width: 26px;
+  height: 26px;
+  z-index: 30;
+  background: var(--bg-panel);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
 }
-/* 拖拽区（应用名 / 中部空白）撑满工具条高度，才有可点的拖动热区 */
+.nl-drag-corner.tl { top: 0; left: 0; }
+.nl-drag-corner.tr { top: 0; right: 0; }
+.nl-drag-corner.bl { bottom: 0; left: 0; }
+.nl-drag-corner.br { bottom: 0; right: 0; }
+[data-mac] .nl-drag-corner.tl { display: none; }         /* 红绿灯占着，别挡 */
+[data-mac] .nl-drag-corner.tr { background: var(--bg); } /* 顶部条是 body 底色 */
+[data-mac] .nl-drag-corner.bl,
+[data-mac] .nl-drag-corner.br { background: var(--bg-panel); } /* 底部是工具条（--bg-panel） */
+/* win/linux 的底部垫块直接压在内容区上：底色跟着它此刻压住的栏走 */
+html:not([data-mac]) .nl-drag-corner.br { background: var(--bg); }
+html:not([data-mac]) .body:has(.inspector:not(.hidden)) ~ .nl-drag-corner.br { background: var(--bg-panel); }
+html:not([data-mac]) .body:has(#sidebar.hidden) ~ .nl-drag-corner.bl { background: var(--bg); }
+/* mac 顶部标题条：28px 纯色带，红绿灯由系统画在上面，其余整条都能拖 */
+.nl-title-strip { display: none; }
+[data-mac] .nl-title-strip {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  z-index: 1;
+  background: var(--bg);
+  cursor: default;
+}
+/* 拖拽区（中部留白）撑满工具条高度，才有可点的拖动热区 */
 [data-tauri-platform="windows"] .toolbar .spacer,
 [data-tauri-platform="linux"] .toolbar .spacer {
   align-self: stretch;
 }
 .win-btns {
   display: none;
+  /* 右移 26px：右上角留给 .nl-drag-corner.tr 垫块 */
   margin-left: 8px;
+  margin-right: 26px;
   align-items: center;
   flex: none;
 }
@@ -233,7 +256,8 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  /* 左 26px 让出左上角垫块；右 12px + .win-btns 的 26px 让出右上角垫块 */
+  padding: 8px 12px 8px 26px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
   font-size: 13px;
@@ -263,6 +287,53 @@ body {
   color: #fff;
   border-color: var(--accent);
 }
+/* 顶栏「⋯」：查找 / 替换 / 自动保存 / 主题收进它的浮层，按钮本身只留三个点 */
+.toolbar .tools-btn {
+  font-size: 16px;
+  line-height: 1;
+  padding: 3px 7px;
+}
+.toolbar .tools-btn[aria-expanded="true"] {
+  background: var(--hover);
+}
+/* 「⋯」浮层：工具条按钮的幽灵样式不罩它（浮层挂在 header 外），自己排成一行一项 */
+.tools-pop {
+  position: fixed;
+  z-index: 45;
+  min-width: 150px;
+  padding: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tools-pop[hidden] { display: none; }
+.tools-pop button,
+.tools-pop .autosave-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: left;
+}
+.tools-pop button:hover,
+.tools-pop .autosave-toggle:hover { background: var(--hover); }
+/* 浮层里的自动保存：勾选框显示出来（不再用 icon-only 那套隐藏 + 变色的表达） */
+.tools-pop .autosave-toggle { color: var(--fg); font-size: 13px; }
+.tools-pop .autosave-toggle input { margin: 0; }
+.tools-pop .autosave-toggle:has(input:checked) { color: var(--fg); }
 /* ==================== 图标 ==================== */
 /* 图形数据只在 index.html 的 <symbol> 表里存一份，全站用 <use href="#i-*"> 引用。 */
 .nl-sprite {
@@ -402,7 +473,7 @@ body {
 }
 .toolbar .spacer {
   flex: 1;
-  cursor: default; /* 与 .appbar-lead 同为拖拽区，别在空白热区显示输入光标 */
+  cursor: default; /* 拖拽区（data-nl-drag），别在空白热区显示输入光标 */
 }
 /* 菜单条（Windows / Linux）：一级是分类名，下一级复用 .cv-menu 自绘；mac 走系统菜单栏，整条隐藏。
    窄窗口里横向滚动，不折行（与顶栏其它条子同一口径） */
@@ -450,6 +521,14 @@ body {
 }
 .nl-pane-strip.hidden {
   display: none;
+}
+/* 手动收起标签条（nl-tabbar）：与左栏收起互不相干——标签仍在窗格里，只是不画这条子 */
+.nl-pane-strip.tabbar-hidden {
+  display: none;
+}
+/* 条子不画了，格式条回到窗格顶沿（常态钉在标签条下沿 30px） */
+.nl-pane-strip.tabbar-hidden + .nl-fmt-bar {
+  top: 0;
 }
 /* 左边滚动区放标签，右边固定区放拆分 / 关窗格按钮 */
 .nl-pane-strip-scroll {
@@ -607,26 +686,20 @@ body {
   order: 2;
   border-bottom: 0;
   border-top: 1px solid var(--border);
-  padding: 5px 12px;
+  /* 左右各 32px：底部两个角是 .nl-drag-corner 垫块，别让控件钻到垫块底下 */
+  padding: 5px 32px;
 }
 [data-mac] .toolbar .nl-menubar,
 [data-mac] .toolbar .spacer,
-[data-mac] .toolbar #btn-theme,
 [data-mac] #filename {
   display: none;
 }
-/* mac：窗口用 Overlay 标题栏（原生标题仍居中绘制），顶部留出标题条高度，
-   栏切换图标与词数统计定位在这一条里，与红绿灯同一行。
-   第二条选择器压过 .body.inspector-on .side-corner：标题条贴的是窗口右边，不随检查器让位 */
+/* mac：窗口用 Overlay 标题栏，顶部 28px 让给 .nl-title-strip（整条可拖）；
+   栏切换图标与词数统计随 bottom 工具条走（main.js 把 .side-corner 并进去），不再占标题条 */
 [data-mac] #app {
   padding-top: 28px;
 }
-[data-mac] .side-corner,
-[data-mac] .body.inspector-on .side-corner {
-  position: fixed;
-  top: 3px;
-  right: 10px;
-  z-index: 20;
+[data-mac] .side-corner {
   align-items: center;
 }
 
@@ -656,11 +729,12 @@ body {
   display: flex;
   gap: 3px;
 }
-/* win/linux：main.js 把这一排并进工具条后退出浮层定位，回到正常流（工具条即那条标题栏）。
-   mac 不搬，走上面 [data-mac] .side-corner 的 fixed；搬走之后 .body.inspector-on .side-corner 自然不再命中 */
+/* 三端都并进工具条（main.js 在 initMenuBar / setupMacMenu 里搬），退出浮层定位回到正常流。
+   搬走之后 .body.inspector-on .side-corner 自然不再命中 */
 .toolbar .side-corner {
   position: static;
   z-index: auto;
+  align-items: center;
 }
 .side-corner-btn {
   width: 26px;
@@ -2263,22 +2337,107 @@ html.nl-dragging * {
   margin: 2px 2px;
   background: var(--border);
 }
+/* 原生取色器藏起来：只有调色板里的「自制颜色…」会去点它 */
 .nl-hl-custom {
-  flex: none;
-  width: 26px;
-  height: 20px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
   padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  margin: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+/* 自选色按钮：和预设色点同尺寸，圆点默认是彩虹渐变（当前自定义色覆盖成实色） */
+.nl-hl-custom-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: none;
+  border: none;
+  border-radius: 50%;
   cursor: pointer;
 }
-.nl-hl-custom::-webkit-color-swatch-wrapper {
-  padding: 2px;
+.nl-hl-custom-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  background: conic-gradient(#ff5252, #ffb300, #ffd400, #4caf50, #2196f3, #7c4dff, #e040fb, #ff5252);
+  transition: transform 0.1s ease-out;
 }
-.nl-hl-custom::-webkit-color-swatch {
+.nl-hl-custom-btn:hover .nl-hl-custom-dot {
+  transform: scale(1.18);
+}
+.nl-hl-custom-btn[aria-expanded='true'] {
+  box-shadow: 0 0 0 2.5px var(--bg-panel), 0 0 0 4px var(--accent);
+}
+/* 自选色调色板：挂 body、fixed 定位；优先展在按钮上方 */
+.nl-hl-pop {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow:
+    0 10px 28px rgba(0, 0, 0, 0.2),
+    0 2px 8px rgba(0, 0, 0, 0.12);
+}
+.nl-hl-pop[hidden] {
+  display: none;
+}
+.nl-hl-pop-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 18px);
+  gap: 5px;
+}
+.nl-hl-pop-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 50%;
+  cursor: pointer;
+  transition: transform 0.1s ease-out;
+}
+.nl-hl-pop-swatch:hover {
+  transform: scale(1.16);
+}
+.nl-hl-pop-swatch.active {
+  box-shadow: 0 0 0 2px var(--bg-panel), 0 0 0 3.5px var(--accent);
+}
+/* 自制颜色：混在色块下方的一行，点了才唤起原生取色框 */
+.nl-hl-pop-custom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
   border: none;
-  border-radius: 3px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.nl-hl-pop-custom:hover {
+  background: var(--hover);
+}
+.nl-hl-pop-ring {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  background: conic-gradient(#ff5252, #ffb300, #ffd400, #4caf50, #2196f3, #7c4dff, #e040fb, #ff5252);
 }
 .nl-find-row {
   display: flex;

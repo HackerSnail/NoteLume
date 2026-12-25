@@ -53,6 +53,7 @@ export default {
   'cmd.app.focusMode': 'Mode concentration',
   'cmd.app.typewriterMode': 'Mode machine à écrire',
   'cmd.app.toggleSidebar': 'Afficher la barre latérale',
+  'cmd.app.toggleTabbar': 'Afficher la barre d’onglets',
   'cmd.app.toggleInspector': 'Afficher l\'inspecteur',
   'cmd.app.outlineRail': 'Rail de plan : gauche / droite / désactivé',
   'cmd.app.shortcuts': 'Raccourcis clavier…',
@@ -225,6 +226,7 @@ export default {
   'ui.tipReplace': 'Rechercher & remplacer (Ctrl+H)',
   'ui.dark': 'Sombre',
   'ui.tipTheme': 'Changer de thème',
+  'ui.moreTools': 'Plus d’outils (Rechercher / Remplacer / Enregistrement auto / Thème)',
   'ui.winMin': 'Réduire',
   'ui.winMax': 'Agrandir',
   'ui.winRestore': 'Restaurer',
@@ -345,6 +347,8 @@ export default {
   'hl.teal': 'Surlignage turquoise',
   'hl.violet': 'Surlignage violet',
   'hl.custom': 'Couleur de surlignage personnalisée',
+  'hl.palette': 'Couleurs de surlignage',
+  'hl.customPick': 'Couleur personnalisée…',
   'hl.clear': 'Effacer le surlignage',
 
   // —— Chaîne d’ouverture de fichiers (p5plan §6.6 : arguments de lancement / instance unique / glisser / restauration) ——
@@ -420,6 +424,7 @@ export default {
   // —— Lot 2 : main.js (largeur des colonnes / ouvrir & enregistrer / arbre / recherche / étiquettes / liens / export / import) ——
   'stats.goal': ' · objectif {goal} ({pct} %)',
   'col.sidebar': 'barre latérale',
+  'col.tabbar': 'barre d’onglets',
   'col.inspector': 'inspecteur',
   'col.aiPanel': 'panneau IA',
   'status.colHidden': '{label} repliée',

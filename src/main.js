@@ -96,6 +96,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { listen } from '@tauri-apps/api/event'
 import { initTitlebar } from './titlebar.js'
+import { initWindowDrag } from './window-drag.js'
 import { openGraph } from './graph-view.js'
 import { createSnapshotPanel } from './snapshot-panel.js'
 import { createGitPanel } from './git-panel.js'
@@ -531,6 +532,25 @@ function toggleSidebar() {
   const hidden = localStorage.getItem('nl-sidebar') !== 'hidden'
   setSidebar(hidden)
   setStatus(hidden ? t('status.colHidden', { label: t('col.sidebar') }) : t('status.colShown', { label: t('col.sidebar') }))
+}
+
+// 顶部标签条（每窗格 .nl-pane-strip）独立显隐：与左栏各存一份状态（nl-sidebar / nl-tabbar），
+// 收起左栏不动标签条，收起标签条也不动左栏。标签仍留在窗格里，只是不画那条子
+function tabbarHidden() {
+  return localStorage.getItem('nl-tabbar') === 'hidden'
+}
+function applyTabbar() {
+  const hidden = tabbarHidden()
+  for (const el of document.querySelectorAll('.nl-pane-strip')) el.classList.toggle('tabbar-hidden', hidden)
+}
+function setTabbar(hidden) {
+  localStorage.setItem('nl-tabbar', hidden ? 'hidden' : 'shown')
+  applyTabbar()
+}
+function toggleTabbar() {
+  const hidden = !tabbarHidden()
+  setTabbar(hidden)
+  setStatus(hidden ? t('status.colHidden', { label: t('col.tabbar') }) : t('status.colShown', { label: t('col.tabbar') }))
 }
 
 // —— 侧栏「文件 / 大纲」共用一块区域：tab 互斥（Typora 式），tab 态持久化 ——
@@ -2381,6 +2401,7 @@ function openMoreMenu(anchorEl) {
   addMenuCmd(menu, 'app.focusMode', 'target')
   addMenuCmd(menu, 'app.typewriterMode', 'keyboard')
   addMenuCmd(menu, 'app.toggleSidebar', 'sidebar')
+  addMenuCmd(menu, 'app.toggleTabbar', 'window')
   addMenuCmd(menu, 'app.toggleInspector', 'sliders')
   addMenuCmd(menu, 'app.aiPanel', 'sparkle')
   const r = anchorEl.getBoundingClientRect()
@@ -2977,29 +2998,14 @@ async function deleteVaultFile(rel, name) {
     await deleteFile(state.vaultRoot, rel)
     // 索引同步：从索引移除这条文档（canvas 不在索引内，为空操作）
     try { await removeIndexDoc(rel) } catch (_) {}
-    // 删的是当前打开文档（或其所在目录）时：清空编辑区，回到无文档态
-    const hitCurrent = !!state.currentFile && (state.currentFile === rel || state.currentFile.startsWith(rel + '/'))
-    if (hitCurrent) {
-      // 删的是当前打开文档：清空编辑区，回到无文档态
-      state.dirty = false
-      state.currentFile = null
-      state.scratch = false
-      setMode('md')
-      editor.setMarkdown('')
-      updateDocStats() // 清空后统计归零，不沿用被删文档的字数
-      els.filename.textContent = t('ui.noDocOpen')
-      els.filename.classList.remove('dirty')
-      refreshLinkPanels()
-      if (snapshotPanel) snapshotPanel.refresh()
-      // 关掉当前页并激活邻居（没有就清空窗格）
-      const tabs = ftabs()
-      const act = tabs && tabs.active()
-      if (act) {
-        const next = tabs.neighborOf(act.id)
-        tabs.remove(act.id)
-        if (next) await openDocInPane(panes.focused, next, { preview: !!next.preview })
-        else await closePaneIfEmpty(panes.focused)
-      }
+    // 左栏只删磁盘上的这份文件，不碰顶部标签条：标签页、编辑区、光标一概留着——
+    // 两处各管各的，删列表不动已打开的页。真要把文件找回来，Ctrl+S 写回原路径即可
+    // （回收站里那份也还在）。索引那一条已经摘掉，搜索不会再命中它
+    // 删的正好是当前这篇：把待触发的自动保存按住，免得两秒后又把文件写回来，
+    // 看着像「删了个寂寞」（手动 Ctrl+S 仍是显式写回）
+    if (state.currentFile === rel && state.autosave.idleTimer) {
+      clearTimeout(state.autosave.idleTimer)
+      state.autosave.idleTimer = null
     }
     renderTree(await scanVault(state.vaultRoot))
     setStatus(t('status.trashed', { rel }))
@@ -4521,6 +4527,8 @@ function registerAppCommands() {
   app('app.focusMode', 'Mod-Shift-`', () => toggleFocusMode())
   app('app.typewriterMode', 'Mod-Shift-t', () => toggleTypewriterMode())
   app('app.toggleSidebar', 'Mod-Shift-s', () => toggleSidebar())
+  // 顶部标签条单独开合：与左栏无联动，键位不占默认（命令面板 / 视图菜单可达）
+  app('app.toggleTabbar', null, () => toggleTabbar())
   // 正文侧边大纲悬浮条：左 → 右 → 关 三档循环（与设置-外观里的选择同一份状态）
   app('app.outlineRail', null, () => {
     const cur = railSide()
@@ -4718,6 +4726,7 @@ const MENU_CHECKED = {
   'app.focusMode': () => localStorage.getItem('nl-focus') === '1',
   'app.typewriterMode': () => localStorage.getItem('nl-typewriter') === '1',
   'app.toggleSidebar': () => localStorage.getItem('nl-sidebar') !== 'hidden',
+  'app.toggleTabbar': () => !tabbarHidden(),
   'app.toggleInspector': () => !inspectorHidden(),
   'app.aiPanel': () => !aiPanelHidden(),
   'app.autosave': () => state.autosave.enabled,
@@ -4887,6 +4896,51 @@ function menuBarRow(label, fn, opt = {}) {
   return el
 }
 
+// 顶栏「⋯」浮层：查找 / 替换 / 自动保存 / 主题收在这里，顶栏空出整片留白给窗口拖动。
+// 控件本体没换（els.btnFind / els.btnTheme / els.chkAutosave 仍是原节点），只换摆放位置。
+function setupToolsPop() {
+  const btn = document.getElementById('btn-tools')
+  const pop = document.getElementById('tools-pop')
+  if (!btn || !pop) return
+  const close = () => {
+    pop.hidden = true
+    btn.setAttribute('aria-expanded', 'false')
+  }
+  const open = () => {
+    pop.hidden = false
+    btn.setAttribute('aria-expanded', 'true')
+    const r = btn.getBoundingClientRect()
+    const pw = pop.offsetWidth
+    const ph = pop.offsetHeight
+    let left = r.right - pw
+    if (left + pw > window.innerWidth - 4) left = window.innerWidth - pw - 4
+    left = Math.max(4, left)
+    // 顶栏在上 → 往下展开；mac 工具条沉在底部 → 放不下就翻到按钮上方
+    let top = r.bottom + 4
+    if (top + ph > window.innerHeight - 4) top = Math.max(4, r.top - ph - 4)
+    pop.style.left = left + 'px'
+    pop.style.top = top + 'px'
+  }
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation()
+    if (pop.hidden) open()
+    else close()
+  })
+  // 点浮层里的操作（查找 / 替换 / 主题）收起；点自动保存的勾选框不收起，方便看到勾选态
+  pop.addEventListener('click', (e) => {
+    if (e.target.closest('button')) close()
+  })
+  document.addEventListener('pointerdown', (e) => {
+    if (pop.hidden) return
+    if (pop.contains(e.target) || btn.contains(e.target)) return
+    close()
+  })
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !pop.hidden) close()
+  })
+  window.addEventListener('resize', close)
+}
+
 function initMenuBar() {
   if (IS_MAC || !els.menubar) return
   // 角标行原本浮在 .body 右上（z-index 5），正好被不透明的窗格标签条（z-index 6）整片盖住：
@@ -4937,7 +4991,7 @@ async function pushMacMenu() {
   }
 }
 
-// Windows / Linux 标题栏是应用自绘的（.appbar-lead 已随语言走），但 OS 窗口标题与任务栏
+// Windows / Linux 的标题栏是应用自绘的，但 OS 窗口标题与任务栏
 // 悬浮提示仍取 tauri.conf.json 里的静态产品名。启动时与切语言后按当前界面语言改一次；
 // mac 的标题留给 syncWindowTitle 写文档名，不动。
 function syncAppWindowTitle() {
@@ -4999,8 +5053,12 @@ async function setupMacMenu() {
     return
   }
   macMenuOn = true
-  // 词数统计上移到标题条右侧，与三个栏切换图标同组；底部状态条只留状态与主题
+  // 词数统计与栏切换图标一起并进底部工具条（与 win/linux 的 initMenuBar 同口径）：
+  // 原来这组 fixed 在顶部标题条右端，把 28px 的拖拽带切掉一小块；搬走后顶部整条让给拖动
   const corner = document.querySelector('.side-corner')
+  const toolbar = document.querySelector('.toolbar')
+  const winBtns = toolbar && toolbar.querySelector('.win-btns')
+  if (corner && toolbar && winBtns) toolbar.insertBefore(corner, winBtns)
   if (corner && els.docstats) corner.insertBefore(els.docstats, corner.firstChild)
   syncWindowTitle()
   // filename 由多处直接赋值，用观察器统一同步标题，避免逐个改调用点
@@ -5637,6 +5695,7 @@ function mountPaneChrome(paneId) {
       onClosePane: () => closePaneUi(paneId),
     }),
   )
+  applyTabbar() // 新拆出来的窗格立刻跟上标签条显隐
 }
 
 // 多窗格时才显示各窗格的关窗格按钮；焦点窗格打标（打印只打焦点窗格用）
@@ -5762,6 +5821,8 @@ async function boot() {
     if (legacy) ap = normalizeAppearance({ ...ap, theme: legacy })
   }
   initTitlebar()
+  initWindowDrag()
+  setupToolsPop()
   // mac 原生菜单在第一帧之后立刻挂上：命令注册（菜单文案与快捷键的唯一来源）与菜单装配
   // 提到分栏 / 开库 / 文档恢复之前，否则刚打开那几秒用的还是系统默认菜单。
   registerAppCommands()
@@ -5888,6 +5949,7 @@ async function boot() {
     })
   }
   setSidebar(localStorage.getItem('nl-sidebar') === 'hidden')
+  applyTabbar()
   bindSideTabs()
   bindColResizers()
   // 窗口缩放时侧栏按设置里的比例重算像素（clamp 在 colWidth 里）

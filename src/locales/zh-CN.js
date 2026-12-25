@@ -53,6 +53,7 @@ export default {
   'cmd.app.focusMode': '专注模式',
   'cmd.app.typewriterMode': '打字机模式',
   'cmd.app.toggleSidebar': '显示侧栏',
+  'cmd.app.toggleTabbar': '显示标签条',
   'cmd.app.toggleInspector': '显示检查器',
   'cmd.app.outlineRail': '大纲悬浮条：左 / 右 / 关',
   'cmd.app.shortcuts': '快捷键设置…',
@@ -225,6 +226,7 @@ export default {
   'ui.tipReplace': '查找替换 (Ctrl+H)',
   'ui.dark': '暗黑',
   'ui.tipTheme': '切换主题',
+  'ui.moreTools': '更多工具（查找 / 替换 / 自动保存 / 主题）',
   'ui.winMin': '最小化',
   'ui.winMax': '最大化',
   'ui.winRestore': '向下还原',
@@ -345,6 +347,8 @@ export default {
   'hl.teal': '青色高亮',
   'hl.violet': '紫色高亮',
   'hl.custom': '自定义高亮色',
+  'hl.palette': '常用高亮色',
+  'hl.customPick': '自制颜色…',
   'hl.clear': '清除高亮',
 
   // —— 文件打开链路（p5plan §6.6：启动参数 / 单实例 / 拖入 / 工作区恢复） ——
@@ -420,6 +424,7 @@ export default {
   // —— 第二批：main.js 全量（栏宽 / 打开保存 / 文件树 / 搜索 / 标签 / 链接 / 导出 / 导入） ——
   'stats.goal': ' · 目标 {goal}（{pct}%）',
   'col.sidebar': '侧栏',
+  'col.tabbar': '标签条',
   'col.inspector': '检查器',
   'col.aiPanel': 'AI 面板',
   'status.colHidden': '{label}：已收起',

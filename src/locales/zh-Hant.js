@@ -53,6 +53,7 @@ export default {
   'cmd.app.focusMode': '專注模式',
   'cmd.app.typewriterMode': '打字機模式',
   'cmd.app.toggleSidebar': '顯示側欄',
+  'cmd.app.toggleTabbar': '顯示標籤條',
   'cmd.app.toggleInspector': '顯示檢查器',
   'cmd.app.outlineRail': '大綱懸浮條：左 / 右 / 關',
   'cmd.app.shortcuts': '快捷鍵設定…',
@@ -225,6 +226,7 @@ export default {
   'ui.tipReplace': '尋找取代 (Ctrl+H)',
   'ui.dark': '暗黑',
   'ui.tipTheme': '切換主題',
+  'ui.moreTools': '更多工具（尋找 / 取代 / 自動儲存 / 主題）',
   'ui.winMin': '縮到最小',
   'ui.winMax': '最大化',
   'ui.winRestore': '向下還原',
@@ -345,6 +347,8 @@ export default {
   'hl.teal': '青色高亮',
   'hl.violet': '紫色高亮',
   'hl.custom': '自訂高亮色',
+  'hl.palette': '常用高亮色',
+  'hl.customPick': '自製顏色…',
   'hl.clear': '清除高亮',
 
   // —— 檔案開啟鏈路（p5plan §6.6：啟動參數 / 單實例 / 拖入 / 工作區恢復） ——
@@ -420,6 +424,7 @@ export default {
   // —— 第二批：main.js 全量（欄寬 / 開檔儲存 / 檔案樹 / 搜尋 / 標籤 / 連結 / 匯出 / 匯入） ——
   'stats.goal': ' · 目標 {goal}（{pct}%）',
   'col.sidebar': '側欄',
+  'col.tabbar': '標籤條',
   'col.inspector': '檢查器',
   'col.aiPanel': 'AI 面板',
   'status.colHidden': '{label}：已收起',

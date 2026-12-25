@@ -53,6 +53,7 @@ export default {
   'cmd.app.focusMode': 'Focus Mode',
   'cmd.app.typewriterMode': 'Typewriter Mode',
   'cmd.app.toggleSidebar': 'Show Sidebar',
+  'cmd.app.toggleTabbar': 'Show Tab Bar',
   'cmd.app.toggleInspector': 'Show Inspector',
   'cmd.app.outlineRail': 'Outline rail: left / right / off',
   'cmd.app.shortcuts': 'Keyboard Shortcuts…',
@@ -226,6 +227,7 @@ export default {
   'ui.tipReplace': 'Find & replace (Ctrl+H)',
   'ui.dark': 'Dark',
   'ui.tipTheme': 'Switch theme',
+  'ui.moreTools': 'More tools (Find / Replace / Auto Save / Theme)',
   'ui.winMin': 'Minimize',
   'ui.winMax': 'Maximize',
   'ui.winRestore': 'Restore Down',
@@ -346,6 +348,8 @@ export default {
   'hl.teal': 'Teal highlight',
   'hl.violet': 'Violet highlight',
   'hl.custom': 'Custom highlight color',
+  'hl.palette': 'Highlight palette',
+  'hl.customPick': 'Custom color…',
   'hl.clear': 'Clear highlight',
 
   // —— File opening chain (p5plan §6.6: launch args / single instance / drag-in / workspace restore) ——
@@ -421,6 +425,7 @@ export default {
   // —— Batch 2: main.js (column resize / open & save / file tree / search / tags / links / export / import) ——
   'stats.goal': ' · goal {goal} ({pct}%)',
   'col.sidebar': 'sidebar',
+  'col.tabbar': 'tab bar',
   'col.inspector': 'inspector',
   'col.aiPanel': 'AI panel',
   'status.colHidden': '{label} collapsed',

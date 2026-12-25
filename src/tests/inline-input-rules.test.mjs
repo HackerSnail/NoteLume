@@ -55,6 +55,11 @@ const POSITIVE = [
   ['中*斜*中', 'em'],
   ['**粗**b', 'strong'],
   ['**注：**123', 'strong'],
+  // 半角标点紧贴收尾（中文输入里最常见）：按「打了重点就加粗」的口径也要落成 strong
+  ['**注意:**后面', 'strong'],
+  ['**详见(附录)**', 'strong'],
+  ['**真的!**好', 'strong'],
+  ['**foo:**bar', 'strong'],
 ]
 for (const [src, mark] of POSITIVE) {
   t(`输入 ${JSON.stringify(src)} → ${mark}`, () => {
