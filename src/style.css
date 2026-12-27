@@ -644,6 +644,12 @@ html:not([data-mac]) .body:has(#sidebar.hidden) ~ .nl-drag-corner.bl { backgroun
   font-style: italic;
   opacity: 0.75;
 }
+/* 磁盘文件已被删除的标签：删了左栏那份，标签页照旧留着内容。删除线 + 降透明提示
+   「这一页的磁盘文件已经不在了」，Ctrl+S 会写回原路径、提示随之消失 */
+.tab.orphan .tab-name {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
 .tab-dot {
   display: none;
   width: 6px;

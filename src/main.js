@@ -151,6 +151,7 @@ import { createOutlineRail, normalizeRailSide } from './outline-rail.js'
 import { sanitizeHtml } from './html-sanitize.js'
 import MarkdownIt from 'markdown-it'
 import { tempDir, join } from '@tauri-apps/api/path'
+import { isUnderRemovedPath, normalizeRel } from './delete-guard.js'
 
 // mac 上的系统文件管理器是访达，其余平台沿用「文件管理器」这一通用说法。
 // 各处右键入口共用这一个取词口，不在每张菜单里重复判平台。
@@ -341,6 +342,45 @@ function dirtyPaneIds() {
     if (c.dirty && c.rel) out.push(id)
   }
   return out
+}
+
+// —— 删除后的自动保存护栏 ——
+// 删掉的文件 / 文件夹在磁盘上已经没了，打开着的标签页却照旧留着内容。自动保存这时若触发，
+// write_md_file 的 create_dir_all(parent) 会把刚删掉的目录和文件原地重建回来。
+// 落进删除范围的窗格打上 removedFromVault：自动保存一律跳过，手动 Ctrl+S 是显式写回，
+// 照写并解除标记。删文件夹时子文档（dir/a.md 对 dir）也算在内——这正是目录前缀判断。
+function markRemovedFromVault(rel) {
+  const base = normalizeRel(rel)
+  const root = normalizeRel(state.vaultRoot)
+  let hit = 0
+  for (const [id] of panes.editors) {
+    const c = paneCtx(id)
+    if (!c.rel || c.scratch) continue // 临时草稿不在库里，删库文件与它无关
+    if (normalizeRel(c.vaultRoot) !== root) continue // 别的根下的同名路径不算
+    if (!isUnderRemovedPath(c.rel, base)) continue
+    c.removedFromVault = true
+    hit++
+    const strip = panes.strips.get(id)
+    const active = strip && strip.tabs.active()
+    if (active) strip.tabs.setOrphan(active.id, true)
+  }
+  // 待触发的那次自动保存就地按住：别等它 2 秒后把整条目录重建回来
+  if (hit && state.autosave.idleTimer) {
+    clearTimeout(state.autosave.idleTimer)
+    state.autosave.idleTimer = null
+  }
+  return hit
+}
+
+// 文件重新落盘（手动保存 / 另存为 / 重新打开）后解除护栏，标签上的删除提示也一并撤掉
+function clearRemovedFromVault(paneId) {
+  const c = paneCtx(paneId)
+  if (!c.removedFromVault) return
+  c.removedFromVault = false
+  c.lastSaveError = ''
+  const strip = panes.strips.get(paneId)
+  const active = strip && strip.tabs.active()
+  if (active) strip.tabs.setOrphan(active.id, false)
 }
 
 // 脏标记统一入口：按窗格记（各窗格独立）；写给该窗格活动标签的脏点，
@@ -3001,12 +3041,9 @@ async function deleteVaultFile(rel, name) {
     // 左栏只删磁盘上的这份文件，不碰顶部标签条：标签页、编辑区、光标一概留着——
     // 两处各管各的，删列表不动已打开的页。真要把文件找回来，Ctrl+S 写回原路径即可
     // （回收站里那份也还在）。索引那一条已经摘掉，搜索不会再命中它
-    // 删的正好是当前这篇：把待触发的自动保存按住，免得两秒后又把文件写回来，
-    // 看着像「删了个寂寞」（手动 Ctrl+S 仍是显式写回）
-    if (state.currentFile === rel && state.autosave.idleTimer) {
-      clearTimeout(state.autosave.idleTimer)
-      state.autosave.idleTimer = null
-    }
+    // 删的可能是这篇、也可能是装着它的整个文件夹：落在删除范围内的窗格一律暂停自动保存，
+    // 否则 2 秒后 write_md_file 的 create_dir_all 会把删掉的目录和文件重建回来
+    markRemovedFromVault(rel)
     renderTree(await scanVault(state.vaultRoot))
     setStatus(t('status.trashed', { rel }))
   } catch (e) {
@@ -3179,6 +3216,8 @@ async function loadDocIntoPane(paneId, doc) {
       if (pluginManager) pluginManager.fireFileOpen(doc.rel, md)
     }
     markPaneDirty(paneId, false) // setMarkdown 会 onDirty(false)，显式一次确保脏点清掉
+    // 这一篇刚从磁盘读出来（文件在），删掉之后又重新打开 / 换回来的情况解除护栏
+    clearRemovedFromVault(paneId)
     resetBackupTimer()
     if (paneId === panes.focused) {
       if (rootChangedNow) {
@@ -3622,6 +3661,12 @@ async function savePane(paneId, manual = true) {
     if (manual && paneId === panes.focused) setStatus(t('status.nothingToSave'))
     return
   }
+  // 这个文件已经从库里删掉了：自动保存一律不写盘，否则 create_dir_all 会把删掉的目录
+  // 和文件重建回来。手动保存是用户的显式意图（Ctrl+S 写回原路径），照写并解除护栏
+  if (!manual && ctx.removedFromVault) {
+    ctx.lastSaveError = t('msg.diskRemovedNoSave')
+    return
+  }
   const isFocus = paneId === panes.focused
   // 新建未定落的临时文件：手动保存 = 选正式位置（另存为），自动保存仍写临时目录保命
   if (manual && isFocus && ctx.scratch) return saveScratchAs()
@@ -3649,6 +3694,8 @@ async function savePane(paneId, manual = true) {
       const snap = saveSnapshot(cur.vaultRoot, cur.rel, editorInst.getVersion ? editorInst.getVersion() : 0)
       await writeMdFile(snap.root, snap.rel, md)
       cur.lastSaveError = ''
+      // 写回成功 = 这个路径上又有文件了（手动存回被删的一篇也算），护栏与标签提示一起撤
+      clearRemovedFromVault(paneId)
       const now = paneCtx(paneId)
       const nowVersion = editorInst.getVersion ? editorInst.getVersion() : 0
       const sameDoc = panes.editors.get(paneId) === editorInst &&
@@ -3707,6 +3754,7 @@ async function savePaneAs(paneId) {
     ctx.rel = name
     ctx.scratch = false
     ctx.lastSaveError = ''
+    clearRemovedFromVault(paneId) // 另存到新位置：原路径的删除状态不再挂在这个窗格上
     if (inst.markSaved(version)) markPaneDirty(paneId, false)
     const strip = panes.strips.get(paneId)
     const act = strip && strip.tabs.active()
@@ -3800,8 +3848,12 @@ function scheduleAutosave() {
   if (!state.autosave.enabled) return
   if (state.autosave.idleTimer) clearTimeout(state.autosave.idleTimer)
   state.autosave.idleTimer = setTimeout(async () => {
-    // 分栏后所有脏窗格都存：定时器触发时焦点可能已经不在当初触发它的窗格上
-    for (const id of dirtyPaneIds()) await savePane(id, false)
+    // 分栏后所有脏窗格都存：定时器触发时焦点可能已经不在当初触发它的窗格上。
+    // 已被删掉的文档跳过——它的路径上不该再长出文件来（savePane 里还有同一道闸）
+    for (const id of dirtyPaneIds()) {
+      if (paneCtx(id).removedFromVault) continue
+      await savePane(id, false)
+    }
   }, AUTOSAVE_IDLE_MS)
 }
 
