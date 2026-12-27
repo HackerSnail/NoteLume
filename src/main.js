@@ -2,6 +2,7 @@
 // P1 追加：Rust 索引触发与轮询、双向链接面板、全局搜索、悬浮预览（在 editor-view 里挂）、
 // 自动保存 + 库内备份、HTML 导出、打印。
 import { selectAllStaged } from './select-all.js'
+import { platform } from './platform.js'
 import { normalizeAiMath } from './ai-markdown.js'
 import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
@@ -378,7 +379,7 @@ function syncNoteNotice() {
 }
 
 async function refreshRecoveries() {
-  if (!window.__TAURI_INTERNALS__) return
+  if (!window.__TAURI_INTERNALS__ && !platform) return
   const turn = ++recoveryScan
   try {
     const list = await listNoteDrafts()
@@ -1515,17 +1516,25 @@ function applyAppearanceChange(next) {
 // —— 打开文件夹作为知识库 ——
 async function openFolder() {
   try {
+    if (platform && !(await closeDailyCapture())) return
     // 换库 = 离开当前文档：未保存改动先按切换文档的老规矩问（保存 / 不保存 / 取消）
     if (!(await ensureSavedBeforeLeave())) return
-    const root = await pickFolder()
+    const root = platform ? await platform.selectVault(() => dirtyPaneIds().length === 0) : await pickFolder()
     if (!root) return
     if (!leaveCurrentVault(root)) {
+      if (platform) {
+        renderTree(await scanVault(root))
+        startIndexPolling()
+        await startVaultWatcher(root)
+        await inspectOpenNotes(root, true)
+      }
       // 挑的就是当前库：什么都不动（也顺带保护已打开的标签页不被清掉）
       setStatus(t('status.inVault', { root }))
       return
     }
     setVaultRoot(root)
     state.vaultFromFolder = true
+    if (platform) persistWorkspace()
     state.tempImportRoot = '' // 正式库接管，不再属于临时导入回显位
     const tree = await scanVault(root)
     renderTree(tree)
@@ -1573,9 +1582,15 @@ function startIndexPolling() {
 // —— 打开单个文件（把文件所在目录作为工作根，保存/图片/wikilink 都依赖一个根）——
 async function openSingleFile() {
   if (!(await ensureSavedBeforeLeave())) return
-  const abs = await pickFile()
-  if (!abs) return
   try {
+    const abs = await pickFile()
+    if (!abs) return
+    if (platform) {
+      renderTree(await scanVault(state.vaultRoot))
+      await openFile(abs)
+      startIndexPolling()
+      return
+    }
     await openAbsPath(abs)
   } catch (e) {
     const msg = (e && e.message) || e
@@ -1994,7 +2009,7 @@ function bindNativeDrop() {
 async function importWordViaDialog() {
   const paths = await pickDocxFiles()
   if (!paths || !paths.length) return
-  const sources = paths.map((p) => ({ srcPath: p }))
+  const sources = paths.map((p) => typeof p === 'string' ? { srcPath: p } : p)
 
   if (state.vaultRoot) {
     // 已开库：接受即落到当前文档所在夹（否则库根），走去重索引 + 刷树
@@ -3216,6 +3231,7 @@ async function ensureScratchDir() {
 }
 
 async function newScratchFile() {
+  if (platform && state.vaultRoot) return newFileIn('')
   if (!(await ensureSavedBeforeLeave())) return
   const d = new Date()
   const pad = (n) => String(n).padStart(2, '0')
@@ -3568,6 +3584,15 @@ function showPaneEmpty(paneId, on) {
 // 返回 false = 挑的就是当前根，调用方应原样返回，不动任何状态。
 function leaveCurrentVault(root) {
   if (normVaultPath(root) === normVaultPath(state.vaultRoot)) return false
+  // The Picker can revoke the previous grant on a switch. Retire every
+  // previous pane before displaying the next library, including split panes.
+  if (platform) {
+    for (const [id, strip] of panes.strips) {
+      if (id === panes.focused) continue
+      strip.tabs.clear()
+      clearPane(id)
+    }
+  }
   const tabs = ftabs()
   if (tabs) tabs.clear()
   // 停止旧库的文件系统监听
@@ -3927,7 +3952,7 @@ async function savePaneAs(paneId, suggested) {
       state.currentFile = rel
       state.scratch = false
       state.tempImportRoot = ''
-      els.filename.textContent = label
+      els.filename.textContent = platform ? rel : label
       if (changed || wasScratch) {
         state.vaultFromFolder = false
         state.singleFile = rel
@@ -4690,8 +4715,10 @@ function rebuildKeymap() {
 }
 
 function registerAppCommands() {
-  const app = (id, defaultKey, run, defaultKeyMac) =>
+  const app = (id, defaultKey, run, defaultKeyMac) => {
+    if (platform && !platform.supports(id)) return
     commandRegistry.register({ id, title: t('cmd.' + id), category: 'app', defaultKey, defaultKeyMac, run })
+  }
   app('app.save', 'Mod-s', () => saveCurrent(true))
   app('app.recoverNotes', null, () => openNoteRecovery())
   app('app.openFile', 'Mod-o', () => openSingleFile())
@@ -5151,7 +5178,7 @@ const menuBarRoleHandler = {
     if (ops && ops[role.toLowerCase()]) ops[role.toLowerCase()]()
   },
   enabled: (role) => {
-    if (WINDOW_ROLES.has(role)) return '__TAURI_INTERNALS__' in window
+    if (WINDOW_ROLES.has(role)) return !platform && '__TAURI_INTERNALS__' in window
     if (!EDIT_ROLES.has(role)) return true
     const ops = menuEditOps()
     if (!ops) return false
@@ -6089,7 +6116,7 @@ async function boot() {
   // 能力门控要的 toolModels 不能只靠「首次那一次」的缓存，否则用户第二次启动起就再也没信号了；
   // 会打扰人的引导弹框仍只一次（nl-ollama-probed），拒过记 nl-ollama-skip，
   // 等用户在 AI 设置里主动选 Ollama 时再提示一次 ——
-  if (IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) {
+  if (!platform && IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) {
     ollamaProbe().then((st) => {
       noteOllamaStatus(st)
       if (!localStorage.getItem('nl-ollama-probed')) {
@@ -6111,6 +6138,7 @@ async function boot() {
     ai: (raw) => raw ?? normalizeAiConfig(),
   })
   await settingsStore.load()
+  if (platform) await platform.restore(settingsStore)
   // 靠 CSS 生效的显示层开关（有序列表分级编号）必须在 boot 就装上：refreshFeatureFlags 只在
   // 用户点开关时跑，光靠它启动后是不生效的（真机实测逮到过这个坑）。
   syncListNumberingStyle()
@@ -6522,6 +6550,13 @@ async function boot() {
   setupCloseGuard()
   setupNoteRecovery()
   setUpdateGuard(prepareForUpdate)
+  if (platform) platform.ready({
+    run: onMenuSelect, openFile, openFolder, focus: focusPaneUi, setSidebar, setSideTab, setInspector, setAiPanel,
+    flush: async () => {
+      const writes = dirtyPaneIds().map(id => panes.ctx.get(id)?.note?.flush())
+      await Promise.allSettled([...writes, settingsStore.flush()])
+    },
+  })
   if (IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) checkForUpdates().catch(() => {})
 
   // 文件树右键菜单：点击菜单外任意处即关闭

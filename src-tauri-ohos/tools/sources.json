@@ -1,0 +1,9 @@
+{
+  "tauri": ["LeenHawk/tauri", "44ae4230ab7ce2f7361a957f50e4fb1df580ce49", "a6dd026220cf6ced1effb734dfd3faed0654e0434b467a7589ebb443999f277e"],
+  "wry": ["LeenHawk/wry", "9feaf086c3bd02ca14a8a1492f87e7a7714ea2fb", "1d7f6fab8d40794dbffd5a7ff0dc5d323dbe217bb141838952fc632156c30c38"],
+  "tao": ["tauri-apps/tao", "813572fbe582005e2fb513458bc212842745ceab", "cef33f18698befe259461d7c14ec9b959d1413069828b0e3534a2ea15592c41f"],
+  "cargo-mobile2": ["LeenHawk/cargo-mobile2", "1b752a8a9e10a9881835e88f4996ba4872e4ac66", "cb8a35a04432bf7707b44bffa1925a16473b433cf130c4c8b46bb2da2a9767a7"],
+  "ability": ["LeenHawk/openharmony-ability", "c5f0a450f7bbfedc52160f2fbeaa04886e0eb34b", "e6cbecd252254d5746cb33c12f1cc7ac256d06ad9e722661b295f352cb65a73a"],
+  "bindings": ["LeenHawk/ohos-native-bindings", "0726726847ae4807c7adc6b86a91742219733d9e", "e7ccd8ca6542ab86c4d960503e1f8ea49c3d70806f2b657eeb70c34ed382ac1f"],
+  "schemars": ["tauri-apps/schemars", "c30f98480e6e4742aa72202d55d5264c6b2e6476", "55b88f74346475dd35604f9ea949a14dd7b3cc62c8d57a0c086059ad9b04b78d"]
+}

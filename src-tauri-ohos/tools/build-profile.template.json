@@ -1,0 +1,17 @@
+{
+  "app": {
+    "signingConfigs": [],
+    "products": [{
+      "name": "default",
+      "runtimeOS": "HarmonyOS",
+      "compatibleSdkVersion": "26.0.0",
+      "targetSdkVersion": "26.0.0",
+      "buildOption": { "strictMode": { "caseSensitiveCheck": true, "useNormalizedOHMUrl": true } }
+    }],
+    "buildModeSet": [{ "name": "debug" }, { "name": "release" }]
+  },
+  "modules": [
+    { "name": "entry", "srcPath": "./entry", "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "ability", "srcPath": "./ability" }
+  ]
+}

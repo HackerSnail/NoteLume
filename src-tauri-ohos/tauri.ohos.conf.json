@@ -1,0 +1,7 @@
+{
+  "app": {
+    "windows": [
+      { "label": "main", "title": "NoteLume", "devtools": false, "url": "index.html" }
+    ]
+  }
+}

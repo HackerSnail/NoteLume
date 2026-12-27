@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "app.notelume.harmony",
+    "vendor": "NoteLume",
+    "versionCode": 1,
+    "versionName": "0.3.4",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "entry",
+  "version": "0.3.4",
+  "dependencies": {
+    "@ohos-rs/ability": "file:../ability",
+    "libnotelume_ohos.so": "file:./src/main/cpp/types/libnotelume_ohos"
+  }
+}
