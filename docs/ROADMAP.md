@@ -5,7 +5,7 @@
 
 ## 一、决策原则（硬约束回顾）
 
-1. **纯文件、无自建服务器**：一切能力优先走"本地文件夹 + 标准文件"路线；同步/分享不自建后端。
+1. **纯文件、无自建服务器**。桌面和移动端优先使用本地文件夹与标准文件，同步和分享不新增专用后端。云端 K 及其可选私有部署独立立项。
 2. **无损互操作**：继续与 GFM / Obsidian / Typora / JSON Canvas 文件互通，不引入私有格式。
 3. **不引 UI 框架**：前端仍是 Vanilla JS + ProseMirror。
 4. **复用优先**：新功能尽量接在已有能力上（`create_file` / `rename_item` / frontmatter / `.nl-suggest` 下拉 / 单篇 HTML 导出 / 插件钩子）。
@@ -25,6 +25,7 @@
 | 8 | 鸿蒙端（HarmonyOS NEXT，社区移植版 Tauri） | 中 | 大 | 高 | ✅ | H（单独立项） |
 | 9 | 云端版（与桌面功能等价） | 高 | 特大 | 高 | ✅ | K（单独立项） |
 | 10 | 苹果移动端（iOS / iPadOS，Tauri v2） | 中 | 大 | 高 | ✅ | L（单独立项） |
+| 11 | [平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md) | 高 | 按专题拆分 | 中–高 | 本地优先 | M01–M18（按依赖推进） |
 
 ## 三、各方向细化
 
@@ -97,6 +98,14 @@
 - 2026-11-08 设计完成（[spec](superpowers/specs/2026-11-08-ios-mobile-design.md)）：iPhone 复用手机单窗格，iPad 复用平板双窗格；存储用 security-scoped bookmark + `NSFileCoordinator` + iCloud 下载状态；Swift 插件走 `run_mobile_plugin`；AI Key 进 Keychain。
 - 首版保留文件树 / 编辑 / 搜索 / 反链 / AI / 单篇导出；Git、剪藏、打印、Canvas、图谱、插件、语音、模板、docx 隐藏。Phase 0 先过 macOS 构建、bookmark 持久化、iCloud 占位、TestFlight 四道闸口。
 
+### 11. 平台与使用场景适配
+
+2026-12-27 新增[平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md)及 18 份独立设计。以下优先级只用于批次 M，所有新专题均待验证。G、H、K、L 各自的首版范围保持不变。
+
+- **P0（M01–M04）** 先让[跨端保存与冲突恢复](superpowers/specs/2026-12-27-vault-save-design.md)和[桌面更新](superpowers/specs/2026-12-27-desktop-update-design.md)覆盖多开、外部修改与未保存标签，同时验证[输入法和无障碍](superpowers/specs/2026-12-27-input-accessibility-design.md)、[系统凭据与 AI 数据范围](superpowers/specs/2026-12-27-credentials-ai-design.md)。
+- **P1（M05–M13）** 扩展 Windows ARM64、Linux ARM64 与国产发行版、浏览器和 ChromeOS，再按宿主能力推进 WebDAV、Firefox / Safari 剪藏、移动分享、大屏、迁移和低内存适配。
+- **P2（M14–M18）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。设备与渠道按实际测试结果单独开放。
+
 ## 四、建议执行批次（顺序）
 
 - **批次 A**：模板 + 每日笔记（最小、最高留存价值、零风险）— ✅ 已完成（新 `src/template.js` 从模板新建 + `src/daily-capture.js` 全局「今日速记」浮层（按反馈与知识库解绑：不占主编辑区/不切根/未开库可用，存固定绝对目录）+ 工具条两枚按钮（图标 calendar / clipboard）+ `Ctrl+Shift+D`）
@@ -109,6 +118,7 @@
 - **批次 H** 的[鸿蒙端设计](superpowers/specs/2026-11-08-harmonyos-tauri-design.md)已修订，待 Phase 0 验证独立构建、真机目录授权与安全保存。单篇文件读写不足以通过整库验收。
 - **批次 K** 的[云端版设计](superpowers/specs/2026-11-08-cloud-parity-design.md)已完成，待 Phase 0。后端采用 Rust + Axum，无 Java 依赖，前端沿用 JavaScript + ProseMirror。云端独立立项，不合并 `web`，不进 `master`。
 - **批次 L**：苹果端（单独立项）— iOS / iPadOS 首版设计完成，待 Phase 0（见 [`2026-11-08-ios-mobile-design.md`](superpowers/specs/2026-11-08-ios-mobile-design.md)）；官方 Tauri，macOS 构建，bookmark 单库锁定，iPhone 单窗格 / iPad 两窗格
+- **批次 M** 的[平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md)已按 P0–P2 拆分。建议从 M01 的双窗口冲突与重启恢复开始，各专题的 Phase 0 验收记录独立维护。
 - **功能项 I（Word/.docx → Markdown 离线保真导入）+ 前置功能项 J（编辑器无损扩展）**：不在上表候选内、由“迁移 Obsidian/Word 用户”诉求单独立项。**先 J 后 I**：J 让编辑器能无损往返脚注/合并表，I 的保真产物才不会一打开就坏。✅ **J（已完成）**：脚注（Typora 式、`markdown-it-footnote` 入主 tokenizer）+ 合并单元格表（含 colspan/rowspan 存真 `<table>` HTML 往返 + 接 `mergeCells`/`splitCell`），纯前端无 Rust（见 [`docs/superpowers/specs/2026-10-15-editor-footnote-merged-table-design.md`](superpowers/specs/2026-10-15-editor-footnote-merged-table-design.md)）。✅ **I（已完成）**：`.docx` 离线零配置→保真 Markdown 逐个校对导入 + 图片去重（Rust `docx_import.rs` zip+roxmltree 映射 OOXML、**无 openssl**；`docx_preview` 只转不写 → 前端校对模态（独立 markdown-it 预览 + CodeMirror 源码）→ `docx_commit` 落库+sha256 去重；批量队列状态机失败不阻断；含 Rust 须重启 `tauri dev`；见 [`docs/superpowers/specs/2026-10-15-docx-markdown-import-design.md`](superpowers/specs/2026-10-15-docx-markdown-import-design.md)）
   - ✅ **I 后续·交叉引用 + 多级列表 + 内部锚点三处联动（已完成）**：把 Word 交叉引用（`REF`/`PAGEREF`/`NOTEREF` 域 + 书签锚点超链接）导成 `[可见文本](#slug)` 内部链接，多级列表放开到任意深度（护栏重设而非移除）；`#锚点` 从死链变可跳——以 `src/heading-anchor.js`↔Rust `heading_anchor_slug` 的**共享 slug 契约**（由 `src/tests/fixtures/heading-slug.json` 双边锁死）串起导入（写链接）/ 站点导出（`site-export.js` 给标题发 `id`）/ 编辑器（`anchor-link.js` 点击反查跳转）三处；非标题目标（图/表/公式）降级为纯文本 + warning。含 Rust 须重启 `tauri dev`；见 [`docs/superpowers/specs/2026-10-16-docx-xref-multilevel-list-design.md`](superpowers/specs/2026-10-16-docx-xref-multilevel-list-design.md)
 - ✅ **I 后续②·交叉引用可点击跳到非标题目标（已完成）**：接上一条——把内部锚点从「仅标题」扩展到「被引用的非标题书签」。Word 交叉引用（`REF`/`PAGEREF`/`NOTEREF` 域 + `w:anchor` 内部超链接）指向图/表/公式/参考文献时，现于目标 `bookmarkStart` 处发一个标准 GFM 行内 HTML 锚 `<a id="净化书签名"></a>`（与合并表存 `<table>` 同一先例、非私有格式）、引用转 `[可见文本](#id)`；四处联动：导入（`docx_import.rs` 预扫描被引用且存在的非标题书签并发锚）/ 编辑器 schema（`editor-schema.js` 新增 `anchor` 原子行内节点，避开 `html:false` 转义）/ 编辑器跳转（`anchor-link.js` `buildAnchorMap` 用 `descendants` 收集 anchor）/ 站点导出（`site-export.js` `R.anchor` 渲染原始 `<a id>`）。含 Rust + schema 须重启 `tauri dev`；见 [`docs/superpowers/specs/2026-10-16-docx-xref-nonheading-anchor-design.md`](superpowers/specs/2026-10-16-docx-xref-nonheading-anchor-design.md)
@@ -121,4 +131,4 @@
 - **知识图谱大图 / 复杂 3D**：维持"可选附加、不默认渲染"的既定取舍。
 
 ---
-_本文档为规划草案，随每批次落地后回填状态（未开始 / 进行中 / 已完成）。当前：批次 A/B/C/D 已完成；批次 E（Git 集成 L + R1 + R1-B + R2 + R3，R4 经评估不做 LFS）已闭环；批次 F（插件 v2）已拆 F1~F4，**F1（文件夹化清单 + 权限同意软闸门）已完成**、F2/F3/F4 待做；批次 G（移动端）Android 首版设计完成、待实现，iOS 走批次 L；批次 H（鸿蒙端）设计已修订、待 Phase 0 独立构建、真机授权与安全保存验证；批次 K（云端版）设计完成、待 Phase 0（`note-core` 抽取 + 全栈闭环）；批次 L（苹果端）设计完成、待 Phase 0（macOS 构建 + bookmark 闸口）；功能项 I（docx 导入）及其前置 **功能项 J（编辑器无损扩展：脚注 + 合并表）均已完成**。_
+_本文档为规划草案，随每批次落地后回填状态（未开始 / 进行中 / 已完成）。当前：批次 A/B/C/D 已完成；批次 E（Git 集成 L + R1 + R1-B + R2 + R3，R4 经评估不做 LFS）已闭环；批次 F（插件 v2）已拆 F1~F4，**F1（文件夹化清单 + 权限同意软闸门）已完成**、F2/F3/F4 待做；批次 G（移动端）Android 首版设计完成、待实现，iOS 走批次 L；批次 H（鸿蒙端）设计已修订、待 Phase 0 独立构建、真机授权与安全保存验证；批次 K（云端版）设计完成、待 Phase 0（`note-core` 抽取 + 全栈闭环）；批次 L（苹果端）设计完成、待 Phase 0（macOS 构建 + bookmark 闸口）；功能项 I（docx 导入）及其前置 **功能项 J（编辑器无损扩展：脚注 + 合并表）均已完成**。批次 M 已形成 18 份适配设计提案，待验证。_
