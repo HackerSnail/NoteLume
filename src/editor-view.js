@@ -408,6 +408,7 @@ export function createEditor(opts) {
           editVersion++
 
           modelDirty = true
+          opts.onEdit?.()
           if (!dirty) {
             dirty = true
             opts.onDirty && opts.onDirty(true)
@@ -424,6 +425,7 @@ export function createEditor(opts) {
       if (tr.docChanged) {
         editVersion++
         if (!sourceMode) modelDirty = true
+        opts.onEdit?.()
         if (!dirty) {
           dirty = true
           opts.onDirty && opts.onDirty(true)
@@ -587,6 +589,7 @@ export function createEditor(opts) {
     rawSource = text
     editVersion++ // 源码里打字同样是内容改动，保存期间的新输入不能被旧保存清脏
     modelDirty = false // 源码即最新全文，模型将据其重建
+    opts.onEdit?.()
     if (!dirty) { dirty = true; opts.onDirty && opts.onDirty(true) }
     if (srcChangeTimer) clearTimeout(srcChangeTimer)
     srcChangeTimer = setTimeout(() => { opts.onSourceTextChange && opts.onSourceTextChange(text) }, 200)
@@ -925,12 +928,14 @@ export function createEditor(opts) {
         src.setDoc(joinFrontmatter(raw, body)) // 程序化写入，不触发 onChange
         rawSource = src.getDoc()
         modelDirty = false
+        opts.onEdit?.()
         dirty = true
         opts.onDirty && opts.onDirty(true)
         opts.onFrontmatterChange && opts.onFrontmatterChange()
         return
       }
       fmRaw = raw == null ? null : String(raw)
+      opts.onEdit?.()
       dirty = true
       opts.onDirty && opts.onDirty(true)
       opts.onFrontmatterChange && opts.onFrontmatterChange()

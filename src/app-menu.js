@@ -171,6 +171,7 @@ export function buildMacMenuSpec(ctx = {}) {
       submenu('templates', t('menu.templatesMac'), 'templates', ['app.newTemplate', 'app.dailySettings']),
       'sep',
       'app.save',
+      'app.recoverNotes',
       'app.renameFile',
       'app.revealFile',
       'sep',

@@ -6,7 +6,10 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-fn lock_file(path: &Path) -> Result<File, String> {
+pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| crate::note_storage::is_link(&m) || !m.is_file()) {
+        return Err(ui_msg!("badFilePath"));
+    }
     let file = File::options()
         .create(true)
         .truncate(false)
@@ -55,12 +58,24 @@ fn daily_path(root: &str, name: &str) -> Result<PathBuf, String> {
 // 不跟随链接（包括悬空链接），也不能把解码失败、目录和权限错误当成文件缺失。
 fn read_daily(path: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_file() => Err(ui_msg!("badFilePath")),
+        Ok(meta) if !meta.is_file() || crate::note_storage::is_link(&meta) => {
+            Err(ui_msg!("badFilePath"))
+        }
         Ok(_) => fs::read_to_string(path)
             .map(Some)
             .map_err(|e| ui_msg!("readFailed", "err" => e)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(ui_msg!("readFailed", "err" => e)),
+    }
+}
+
+pub(crate) fn daily_reader(target: &Path) -> Result<Option<File>, String> {
+    let path = target.with_file_name(".notelume-daily.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(m) if crate::note_storage::is_link(&m) || !m.is_file() => Err(ui_msg!("badFilePath")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(_) => wait_for_lock(File::open(path).map_err(|e| e.to_string())?, true).map(Some),
     }
 }
 
@@ -74,11 +89,7 @@ pub(crate) fn open_daily_note(
     let lock_path = target.with_file_name(".notelume-daily.lock");
     if target.try_exists().map_err(|e| e.to_string())? {
         // 排他创建会先出现空文件，写入者已先持有锁。已有文件只取读锁，不要求目录可写。
-        let _reader = match File::open(&lock_path) {
-            Ok(file) => Some(wait_for_lock(file, true)?),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
+        let _reader = daily_reader(&target)?;
         return read_daily(&target)?.ok_or_else(|| ui_msg!("fileNotFound", "path" => path));
     }
     let _lock = lock_file(&lock_path)?;
@@ -98,12 +109,30 @@ pub(crate) fn open_daily_note(
 /// false 表示基线不再匹配（包括文件已被删除）。调用方保留未保存的输入。
 #[tauri::command(async)]
 pub(crate) fn save_daily_note(
+    app: tauri::AppHandle,
+    vault_root: String,
+    path: String,
+    expected: String,
+    content: String,
+) -> Result<bool, String> {
+    save_daily_at(
+        &crate::note_storage::local_dir(&app)?,
+        vault_root,
+        path,
+        expected,
+        content,
+    )
+}
+
+fn save_daily_at(
+    local: &Path,
     vault_root: String,
     path: String,
     expected: String,
     content: String,
 ) -> Result<bool, String> {
     let target = daily_path(&vault_root, &path)?;
+    let _target_lock = crate::note_storage::lock_target(local, &target)?;
     let _lock = lock_file(&target.with_file_name(".notelume-daily.lock"))?;
     let current = read_daily(&target)?;
     if current.as_deref() == Some(&content) {
@@ -236,8 +265,14 @@ mod tests {
             }
             let vault = root.display().to_string();
             let seed = open_daily_note(vault.clone(), "new.md".into(), writer.clone()).unwrap();
-            let won =
-                save_daily_note(vault, "today.md".into(), "before".into(), writer.clone()).unwrap();
+            let won = save_daily_at(
+                &root,
+                vault,
+                "today.md".into(),
+                "before".into(),
+                writer.clone(),
+            )
+            .unwrap();
             fs::write(
                 root.join(format!("{writer}.result")),
                 format!("{seed}/{won}"),
@@ -354,7 +389,8 @@ mod tests {
         let target = root.join("today.md");
         fs::write(&target, "old").unwrap();
         let save = |text: &str| {
-            save_daily_note(
+            save_daily_at(
+                &root,
                 root.display().to_string(),
                 "today.md".into(),
                 "old".into(),

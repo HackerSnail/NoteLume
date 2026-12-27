@@ -106,7 +106,16 @@ export function readMdFile(vaultRoot, path) {
   return invoke('read_md_file', { vaultRoot, path })
 }
 
-/** 写回库内 md 内容 */
+/** 正文和基线来自同一次读取。普通笔记的回写必须携带该基线。 */
+export const readNoteWithVersion = (vaultRoot, path) => invoke('read_note_with_version', { vaultRoot, path })
+export const saveNoteIfCurrent = (vaultRoot, args) => invoke('save_note_if_current', { vaultRoot, args })
+export const writeNoteDraft = (draft, attempt = null) => invoke('write_note_draft', { draft, attempt })
+export const finishNoteDraft = (id, keep) => invoke('finish_note_draft', { id, keep })
+export const listNoteDrafts = () => invoke('list_note_drafts')
+export const readNoteDraft = ({ id, token }) => invoke('read_note_draft', { id, token })
+export const forgetNoteDraft = ({ id, token }) => invoke('forget_note_draft', { id, token })
+
+/** 画布等原有写入路径。普通笔记使用 saveNoteIfCurrent。 */
 export function writeMdFile(vaultRoot, path, content) {
   return invoke('write_md_file', { vaultRoot, path, content })
 }

@@ -19,7 +19,8 @@ import {
   inspectMdOpenTarget,
   decideMdOpenMode,
   readMdFile,
-  writeMdFile,
+  readNoteWithVersion,
+  listNoteDrafts,
   syncShortcutName,
   resolveWikiLink,
   createMdFile,
@@ -109,7 +110,11 @@ import { createRegistry } from './commands.js'
 import { createTabs } from './tabs.js'
 import { createPaneStrip } from './pane-strip.js'
 import { normVaultPath, rootChanged } from './vault-path.js'
-import { withSaveLock, saveSnapshot, saveVersionStillCurrent } from './save-guard.js'
+import { withSaveLock } from './save-guard.js'
+import { createNoteSession, noteText } from './note-session.js'
+import { reviewAndSave } from './note-workflow.js'
+import { copyName, recoverNotes, saveNoteCopy, splitAbs } from './note-dialogs.js'
+import './note-dialogs.css'
 import { canEditPane, isReadOnlyTarget } from './edit-state.js'
 import { splitSourceTab } from './split-source.js'
 
@@ -227,6 +232,7 @@ const els = {
   editor: $('editor'),
   filename: $('filename'),
   saveHint: $('save-hint'),
+  noteWarning: $('note-warning'),
   tabs: null,
   tabsSplit: null,
   btnTheme: $('btn-theme'),
@@ -344,6 +350,89 @@ function paneCtx(paneId) {
   }
   return c
 }
+// 顶栏只在有待处理的保存问题或可恢复草稿时出现入口。切换焦点不隐藏其他窗格的问题。
+let recoveryCount = 0, recoveryOpen = false, recoveryScan = 0
+function problemPane() {
+  for (const id of new Set([panes.focused, ...panes.editors.keys()])) {
+    const c = panes.ctx.get(id)
+    if (c?.note?.issue || c?.note?.draftError) return id
+  }
+  return null
+}
+
+function syncNoteNotice() {
+  const btn = els.noteWarning
+  if (!btn) return
+  const c = panes.ctx.get(problemPane())
+  const note = c?.note
+  btn.hidden = !note && !recoveryCount
+  btn.toggleAttribute('data-alert', !!note)
+  btn.textContent = note
+    ? t(note.draftError ? 'note.draftWarning' : note.issue === 'conflict' ? 'note.conflictShort' : 'note.paused')
+    : t('note.recoverCount', { n: recoveryCount })
+  btn.title = note
+    ? c.rel + ' · ' + (note.draftError ? errText(note.draftError) : t('note.' + note.issue))
+    : t('cmd.app.recoverNotes')
+}
+
+async function refreshRecoveries() {
+  if (!window.__TAURI_INTERNALS__) return
+  const turn = ++recoveryScan
+  try {
+    const list = await listNoteDrafts()
+    if (turn !== recoveryScan) return
+    recoveryCount = list.items.length + list.unreadable
+    syncNoteNotice()
+  } catch (e) { console.warn('[drafts]', e) }
+}
+
+async function openNoteRecovery() {
+  if (recoveryOpen) return
+  recoveryOpen = true
+  try { await recoverNotes() }
+  finally { recoveryOpen = false; void refreshRecoveries() }
+}
+
+function setupNoteRecovery() {
+  els.noteWarning.addEventListener('click', async () => {
+    const id = problemPane()
+    if (!id) return openNoteRecovery()
+    if (panes.focused !== id) await focusPaneUi(id)
+    const ctx = panes.ctx.get(id)
+    if (ctx?.note?.draftError && !ctx.note.issue) {
+      if (ctx.dirty && !(await ctx.note.flush())) {
+        await messageDialog(t('note.draftFailure', { err: errText(ctx.note.draftError) }))
+      } else if (!ctx.dirty) await openNoteRecovery()
+      return
+    }
+    if (ctx?.note?.issue) await savePane(id, true)
+  })
+  const flush = () => {
+    for (const id of dirtyPaneIds()) void panes.ctx.get(id)?.note?.flush()
+  }
+  window.addEventListener('blur', flush)
+  window.addEventListener('focus', () => {
+    void inspectOpenNotes()
+    if (!recoveryOpen) void refreshRecoveries()
+  })
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush() })
+  void refreshRecoveries()
+}
+
+function bindNote(paneId, snapshot) {
+  const ctx = paneCtx(paneId)
+  const inst = panes.editors.get(paneId)
+  ctx.note = createNoteSession({
+    root: ctx.vaultRoot, rel: ctx.rel, snapshot, editor: inst,
+    isCurrent: (note) => panes.ctx.get(paneId) === ctx && ctx.note === note &&
+      panes.editors.get(paneId) === inst && ctx.vaultRoot === note.root && ctx.rel === note.rel,
+    onState: syncNoteNotice,
+  })
+  ctx.lastSaveError = ''
+  lastRunAt.delete('app.save')
+  syncNoteNotice()
+}
+
 function paneLeaf(paneId) {
   const body = panes.contents.get(paneId)
   return body && body.parentElement ? body.parentElement : null
@@ -358,13 +447,10 @@ function dirtyPaneIds() {
 }
 
 // —— 删除后的自动保存护栏 ——
-// 删掉的文件 / 文件夹在磁盘上已经没了，打开着的标签页却照旧留着内容。自动保存这时若触发，
-// write_md_file 的 create_dir_all(parent) 会把刚删掉的目录和文件原地重建回来。
-// 落进删除范围的窗格打上 removedFromVault：自动保存一律跳过，手动 Ctrl+S 是显式写回，
-// 照写并解除标记。删文件夹时子文档（dir/a.md 对 dir）也算在内——这正是目录前缀判断。
-function markRemovedFromVault(rel) {
+// 打开的标签保留正文。只有本窗口主动删除的文档才接受 Ctrl+S 排他重建。
+function markRemovedFromVault(rel, vaultRoot) {
   const base = normalizeRel(rel)
-  const root = normalizeRel(state.vaultRoot)
+  const root = normalizeRel(vaultRoot)
   let hit = 0
   for (const [id] of panes.editors) {
     const c = paneCtx(id)
@@ -377,8 +463,7 @@ function markRemovedFromVault(rel) {
     const active = strip && strip.tabs.active()
     if (active) strip.tabs.setOrphan(active.id, true)
   }
-  // 待触发的那次自动保存就地按住：别等它 2 秒后把整条目录重建回来
-  if (hit && state.autosave.idleTimer) {
+  if (hit && state.autosave.idleTimer && !dirtyPaneIds().some(id => !paneCtx(id).removedFromVault)) {
     clearTimeout(state.autosave.idleTimer)
     state.autosave.idleTimer = null
   }
@@ -404,13 +489,12 @@ function markPaneDirty(paneId, d) {
   const strip = panes.strips.get(paneId)
   const active = strip && strip.tabs.active()
   if (strip && active) strip.tabs.setDirty(active.id, d)
+  if (d) scheduleAutosave()
   if (paneId === panes.focused) {
     state.dirty = d
     els.filename.classList.toggle('dirty', d)
-    if (d) {
-      scheduleAutosave()
-    } else if (state.autosave.idleTimer) {
-      // 变干净（已保存 / 撤销回原状）：清掉待触发的自动保存，避免多余写盘
+    if (!d && state.autosave.idleTimer && !dirtyPaneIds().length) {
+      // 其他窗格仍脏时保留计时器，否则切到一篇干净文档会取消它们的自动保存。
       clearTimeout(state.autosave.idleTimer)
       state.autosave.idleTimer = null
     }
@@ -430,7 +514,14 @@ async function askSavePanes(ids) {
   const dirty = ids && ids.length ? ids : dirtyPaneIds()
   if (!dirty.length) return true
   if (state.autosave.enabled) {
-    for (const id of dirty) await savePane(id, false)
+    for (const id of dirty) {
+      await savePane(id, false)
+      const ctx = panes.ctx.get(id)
+      // 关窗、切标签是前台操作，冲突时给出比较机会，不重复自动尝试写回。
+      if (ctx?.dirty && !ctx.removedFromVault && ['conflict', 'mixed', 'uncertain'].includes(ctx.note?.issue)) {
+        if (!(await savePane(id, true))) return false
+      }
+    }
     // 自动保存也写不进去时必须有出口（U 盘拔出、网络盘断开、文件被占用）：
     // 早先这里只弹一句「自动保存失败」就 return false，打开 / 切换 / 关窗全部被
     // 这一个失败卡住，关不掉窗口只能重启。现在给「另存为 / 放弃改动 / 取消」三选。
@@ -439,8 +530,8 @@ async function askSavePanes(ids) {
       const picked = await stuckSaveDialog(stuck)
       if (picked === 'cancel') return false
       if (picked === 'neutral') {
-        for (const id of stuck) markPaneDirty(id, false) // 明知存不了，放弃改动继续
-        return true
+        for (const id of stuck) if (!(await abandonDraft(id, true))) return false
+        return !dirty.some((id) => panes.ctx.get(id)?.dirty)
       }
       let saved = false
       for (const id of stuck) saved = (await savePaneAs(id)) || saved
@@ -470,19 +561,29 @@ async function askSavePanes(ids) {
   // 编辑器接着要装另一篇文档（新建 EditorState），未保存正文和撤销栈一起没了，
   // 用户回头只能在空白的文档里重敲（实测 D1：选「不保存」静默丢整篇正文）。
   // 快照落进 .notelume-backup，检查器「历史版本」里可预览可回滚；弹窗文案已写明这一点。
-  for (const id of dirty) await abandonDraft(id)
-  for (const id of dirty) markPaneDirty(id, false)
-  return true
+  for (const id of dirty) if (!(await abandonDraft(id))) return false
+  return !dirty.some((id) => panes.ctx.get(id)?.dirty)
 }
 
-// 弃稿前的保命快照。画布内容不在编辑器实例里（在 canvasView），跳过；
-// 快照本身失败只记日志（maybeBackup 内部已吞异常），不拦住弃稿这个显式动作
-async function abandonDraft(paneId) {
+// 用户选择不保存时，优先保留历史版本。库离线或文档已删除时改留应用本地草稿。
+async function abandonDraft(paneId, localOnly = false) {
   const ctx = paneCtx(paneId)
-  if (!ctx.rel || !ctx.vaultRoot || isCanvasPath(ctx.rel)) return
-  const inst = panes.editors.get(paneId)
-  if (!inst || typeof inst.getMarkdown !== 'function') return
-  await maybeBackup(ctx.vaultRoot, ctx.rel, inst.getMarkdown(), true)
+  if (!ctx.note || isCanvasPath(ctx.rel)) {
+    markPaneDirty(paneId, false)
+    return true
+  }
+  const note = ctx.note
+  const snap = note.capture()
+  const local = await note.flush(snap)
+  const history = !localOnly && !ctx.removedFromVault && await maybeBackup(snap.root, snap.rel, snap.content, true)
+  if (!local && !history && !(await confirmDialog(t('note.loseDraft', { name: snap.rel })))) return false
+  if (!note.current(snap)) return false
+  await note.finish(!history)
+  if (!history) void refreshRecoveries()
+  if (!note.current(snap)) return false
+  note.issue = null
+  syncNoteNotice()
+  return panes.editors.get(paneId).markSaved(snap.version)
 }
 
 // 自动保存写不进去时的三选：另存为 / 放弃改动 / 取消。
@@ -523,17 +624,23 @@ async function ensurePaneSaved(paneId) {
 // 本版 @tauri-apps/api：handler 会被 await，返回后若未 preventDefault 则框架自动 destroy()，
 // 故取消时 preventDefault 保住窗口，保存/不保存时顺其自然关闭（需 core:window:allow-destroy 权限）。
 function setupCloseGuard() {
+  let closing = false
   try {
     getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (!(await closeDailyCapture()) || !(await ensureSavedBeforeLeave())) {
+        if (closing || document.querySelector('.nl-note-dialog[open]')) return event.preventDefault()
+        closing = true
+        try {
+          if (!(await closeDailyCapture()) || !(await ensureSavedBeforeLeave())) return event.preventDefault()
+          if (settingsStore && !(await settingsStore.flush())) {
+            const err = errText(settingsStore.getLastError())
+            if (!(await confirmDialog(t('settings.closeUnsaved', { err })))) return event.preventDefault()
+          }
+          if (dirtyPaneIds().length || hasUnsavedDailyCapture()) event.preventDefault()
+        } catch (e) {
           event.preventDefault()
-          return
-        }
-        if (settingsStore && !(await settingsStore.flush())) {
-          const err = errText(settingsStore.getLastError())
-          if (!(await confirmDialog(t('settings.closeUnsaved', { err })))) event.preventDefault()
-        }
+          await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
+        } finally { closing = false }
       })
       .catch(() => {}) // 非 Tauri 环境（如纯浏览器预览）忽略
   } catch {
@@ -1454,11 +1561,6 @@ function startIndexPolling() {
 }
 
 // —— 打开单个文件（把文件所在目录作为工作根，保存/图片/wikilink 都依赖一个根）——
-function splitAbs(p) {
-  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
-  return i < 0 ? { dir: '', name: p } : { dir: p.slice(0, i), name: p.slice(i + 1) }
-}
-
 async function openSingleFile() {
   if (!(await ensureSavedBeforeLeave())) return
   const abs = await pickFile()
@@ -1777,11 +1879,13 @@ function bindTreeDnd() {
 
 async function doMove(srcRel, isFolder, destDir) {
   if (!state.vaultRoot || !srcRel) return
+  const root = state.vaultRoot
   const newRel = joinRel(destDir, baseName(srcRel))
   if (newRel === srcRel) return // 原地，不处理
   try {
-    await renameItem(state.vaultRoot, srcRel, newRel)
-    remapCurrentAfterRename(srcRel, newRel, isFolder)
+    await renameItem(root, srcRel, newRel)
+    remapCurrentAfterRename(srcRel, newRel, isFolder, root)
+    if (state.vaultRoot !== root) return
     renderTree(await scanVault(state.vaultRoot))
     startIndexPolling()
     setStatus(t('status.moved', { from: srcRel, to: newRel }))
@@ -2947,6 +3051,7 @@ async function newFolderIn(dirRel) {
 
 async function renameEntry(rel, name, isFolder) {
   if (!state.vaultRoot) return
+  const root = state.vaultRoot
   const input = await promptDialog({
     title: t(isFolder ? 'dlg.renameFolder' : 'dlg.renameFile'),
     defaultValue: name,
@@ -2961,8 +3066,10 @@ async function renameEntry(rel, name, isFolder) {
   }
   if (to === rel) return
   try {
-    await renameItem(state.vaultRoot, rel, to)
-    remapCurrentAfterRename(rel, to, isFolder)
+    if (state.vaultRoot !== root) return
+    await renameItem(root, rel, to)
+    remapCurrentAfterRename(rel, to, isFolder, root)
+    if (state.vaultRoot !== root) return
     renderTree(await scanVault(state.vaultRoot))
     startIndexPolling() // 索引重建，反映改名 / 移动后的新路径
     setStatus(t('status.renamed', { from: rel, to }))
@@ -2971,22 +3078,28 @@ async function renameEntry(rel, name, isFolder) {
   }
 }
 
-function remapCurrentAfterRename(from, to, isFolder) {
-  const cf = state.currentFile
-  if (!cf) return
-  let newCf = null
-  if (cf === from) newCf = to
-  else if (isFolder && cf.startsWith(from + '/')) newCf = to + cf.slice(from.length)
-  if (!newCf) return
-  // 内容未变，仅路径变了：保留编辑器缓冲与脏状态，只更新当前路径标识
-  state.currentFile = newCf
-  paneCtx(panes.focused).rel = newCf
-  els.filename.textContent = newCf
-  highlightActiveFile()
-  const tabs = ftabs()
-  if (tabs && tabs.active()) {
-    tabs.update(tabs.active().id, { rel: newCf })
+function remapCurrentAfterRename(from, to, isFolder, root = state.vaultRoot) {
+  const remap = (rel) => rel === from || (isFolder && rel?.startsWith(from + '/'))
+    ? to + rel.slice(from.length) : null
+  for (const [id, ctx] of panes.ctx) {
+    // 后台标签也要跟随改名，避免重新激活时读旧路径。不同根即使同名也不能改。
+    const tabs = panes.strips.get(id)?.tabs
+    for (const tab of tabs?.list() || []) {
+      const rel = tab.root === root && remap(tab.rel)
+      if (rel) tabs.update(tab.id, { rel })
+    }
+    const rel = ctx.vaultRoot === root && remap(ctx.rel)
+    if (!rel) continue
+    ctx.rel = rel
+    ctx.note?.retarget(root, rel)
+    if (id === panes.focused) {
+      state.currentFile = rel
+      els.filename.textContent = rel
+      highlightActiveFile()
+      snapshotPanel?.refresh()
+    }
   }
+  persistPanes()
 }
 
 /**
@@ -3042,20 +3155,19 @@ async function deleteAttachments(rels, root, stamps, isCurrent) {
 }
 
 async function deleteVaultFile(rel, name) {
-  if (!state.vaultRoot) return
+  const root = state.vaultRoot
+  if (!root) return
   const ok = await confirmDialog(t('msg.trashConfirm', { name }), t('msg.trashTitle'))
-  if (!ok) return
+  if (!ok || state.vaultRoot !== root) return
   try {
-    await deleteFile(state.vaultRoot, rel)
-    // 索引同步：从索引移除这条文档（canvas 不在索引内，为空操作）
+    await deleteFile(root, rel)
+    // 先按实际删除的根更新各窗格。其后即使重扫失败也不能解除删除保护。
+    markRemovedFromVault(rel, root)
+    if (state.vaultRoot !== root) return
     try { await removeIndexDoc(rel) } catch (_) {}
-    // 左栏只删磁盘上的这份文件，不碰顶部标签条：标签页、编辑区、光标一概留着——
-    // 两处各管各的，删列表不动已打开的页。真要把文件找回来，Ctrl+S 写回原路径即可
-    // （回收站里那份也还在）。索引那一条已经摘掉，搜索不会再命中它
-    // 删的可能是这篇、也可能是装着它的整个文件夹：落在删除范围内的窗格一律暂停自动保存，
-    // 否则 2 秒后 write_md_file 的 create_dir_all 会把删掉的目录和文件重建回来
-    markRemovedFromVault(rel)
-    renderTree(await scanVault(state.vaultRoot))
+    const tree = await scanVault(root)
+    if (state.vaultRoot !== root) return
+    renderTree(tree)
     setStatus(t('status.trashed', { rel }))
   } catch (e) {
     await messageDialog(t('msg.deleteFailed', { err: (e && e.message) || e }))
@@ -3120,7 +3232,19 @@ async function switchToTab(id) {
   const tab = tabs.get(id)
   if (!tab) return
   if (tabs.active() && tabs.active().id === id) return // 点的就是当前标签
-  await openDocInPane(panes.focused, tab, { preview: !!tab.preview })
+  try { await openDocInPane(panes.focused, tab, { preview: !!tab.preview }) }
+  catch (e) { await messageDialog(t('status.openFailed', { msg: errText(e) })) }
+}
+
+// 同一窗格只有一份编辑器。切标签、关标签需要把标签激活与正文装载排在一起。
+// 换库或销毁窗格后，已排队的旧库导航不再执行。
+function withPaneNavigation(paneId, action) {
+  const ctx = panes.ctx.get(paneId)
+  const epoch = ctx?.navigationEpoch
+  return withSaveLock('navigate\0' + paneId, () => {
+    if (!ctx || panes.ctx.get(paneId) !== ctx || ctx.navigationEpoch !== epoch) return false
+    return action()
+  })
 }
 
 /**
@@ -3146,28 +3270,42 @@ async function openDocInPane(paneId, doc, { preview = false } = {}) {
     setStatus(t('pn.canvasSplit'))
     return
   }
+  return withPaneNavigation(paneId, () => openPaneTab(paneId, strip, doc, preview))
+}
+
+async function openPaneTab(paneId, strip, doc, preview) {
   const exist = strip.tabs.list().find((x) => x.root === doc.root && x.rel === doc.rel)
   if (exist) {
     if (strip.tabs.active() && strip.tabs.active().id === exist.id) {
       // 已是活动标签：固定入口（双击 / wikilink / 启动参数）把预览转正，再重载内容
       if (!preview && exist.preview) strip.tabs.pin(exist.id)
-      await loadDocIntoPane(paneId, doc) // 重载内容（外部改动），不问脏
+      // 重复打开或从预览转正不能拿磁盘内容覆盖仍在编辑的稿件。
+      if (!paneCtx(paneId).dirty) await loadDocIntoPane(paneId, doc)
       persistPanes() // 转正改变序列化结果；纯重载被 dedupe 拦下，不产生写盘
       return
     }
     if (!(await ensurePaneSaved(paneId))) return
+    const oldId = strip.tabs.active()?.id
     strip.tabs.activate(exist.id)
-    await loadDocIntoPane(paneId, doc)
+    try { await loadDocIntoPane(paneId, doc) }
+    catch (e) {
+      if (oldId && strip.tabs.active()?.id === exist.id) strip.tabs.activate(oldId)
+      throw e
+    }
     persistPanes() // 激活位要落盘，重启才能恢复到这个标签
     return
   }
   if (!(await ensurePaneSaved(paneId))) return
+  const old = strip.tabs.active()
+  const oldPreview = preview && strip.tabs.list().find(tab => tab.preview)
   let opened = null
   try {
     opened = preview ? strip.tabs.openPreview(doc) : strip.tabs.open(doc)
     await loadDocIntoPane(paneId, doc)
   } catch (e) {
     if (opened && !opened.existed) strip.tabs.remove(opened.id)
+    if (oldPreview && opened?.replaced === oldPreview.id) strip.tabs.openPreview(oldPreview)
+    if (old && strip.tabs.get(old.id)) strip.tabs.activate(old.id)
     if (!strip.tabs.list().length) showPaneEmpty(paneId, true)
     throw e
   }
@@ -3185,85 +3323,104 @@ async function openDocInPane(paneId, doc, { preview = false } = {}) {
  * 全局 state.vaultRoot 只镜像焦点窗格。焦点窗格额外同步全局镜像；根没变只刷
  * 高亮与面板，根变了才重扫树 / 重建索引 / 重载插件（预览浏览不能每次都重扫）。
  */
-async function loadDocIntoPane(paneId, doc) {
+async function loadDocIntoPane(paneId, doc, confirmed = null) {
   const ctx = paneCtx(paneId)
-  saveHint.hide() // 换文档了，之前的「保存到正式位置」提示指向的是上一篇
-  const rootChangedNow = rootChanged(ctx.vaultRoot, doc.root)
-  // 失败回滚用：读取 / 装载半路抛错时上下文退回原状。留着 doc.rel 的「幽灵 ctx」
-  // 会让 openFile 的同文档早退误命中——窗格明明是空态，点那个文件却再没反应
-  const prev = { vaultRoot: ctx.vaultRoot, rel: ctx.rel, scratch: ctx.scratch }
-  // 全局镜像另记一份：开库只设 state.vaultRoot，焦点窗格的 ctx.vaultRoot 要等首个文档
-  // 装载才写。按 ctx 的旧值回退全局会把「库已打开」抹掉，之后点文件树全在
-  // openFile 开头静默返回
-  const prevGlobal = { root: state.vaultRoot, file: state.currentFile, scratch: state.scratch }
-  ctx.vaultRoot = doc.root
-  ctx.rel = doc.rel
-  ctx.scratch = !!doc.scratch
-  ctx.dirty = false
-  try {
-    if (paneId === panes.focused) {
-      state.tempImportRoot = '' // 独立解析模式只对焦点窗格有意义
-      state.currentFile = doc.rel
-      state.scratch = ctx.scratch
-      // 全局根一并镜像：boot 恢复布局只走这条路装文档，不补镜像的话
-      // state.vaultRoot 停在 null，重启后点文件树会在 openFile 静默返回
-      setVaultRoot(doc.root)
-    }
-    if (doc.canvas) {
-      await openCanvas(doc.rel)
-    } else {
-      const md = await readMdFile(doc.root, doc.rel)
-      const inst = panes.editors.get(paneId)
+  const inst = panes.editors.get(paneId)
+  const epoch = ctx.navigationEpoch
+  const turn = Symbol()
+  const live = () => panes.ctx.get(paneId) === ctx && panes.editors.get(paneId) === inst && ctx.navigationEpoch === epoch
+  const valid = () => live() && ctx.loading === turn
+  // 同一窗格不能同时把两篇大文档灌入源码编辑器。旧读取返回时先检查装载代次。
+  return withSaveLock('load\0' + paneId, async () => {
+    if (!live()) return false
+    ctx.loading = turn
+    const prev = { vaultRoot: ctx.vaultRoot, rel: ctx.rel, scratch: ctx.scratch, note: ctx.note, dirty: ctx.dirty }
+    const prevGlobal = { root: state.vaultRoot, file: state.currentFile, scratch: state.scratch, mode: state.mode }
+    const rootChangedNow = rootChanged(ctx.vaultRoot, doc.root)
+    let installed = false
+    try {
+      if (ctx.dirty && !confirmed) throw new Error(t('note.editChanged'))
+      if (confirmed && !confirmed.snap.note.current(confirmed.snap)) throw new Error(t('note.editChanged'))
+      inst.setEditable(false)
+      const snapshot = doc.canvas ? null : confirmed?.disk || await readNoteWithVersion(doc.root, doc.rel)
+      const label = doc.scratch ? await joinPath(doc.root, doc.rel) : doc.rel
+      if (!valid()) return false
+      if ((ctx.dirty && !confirmed) || (confirmed && !confirmed.snap.note.current(confirmed.snap))) {
+        throw new Error(t('note.editChanged'))
+      }
+      saveHint.hide()
+      Object.assign(ctx, { vaultRoot: doc.root, rel: doc.rel, scratch: !!doc.scratch, dirty: false, note: null })
       if (paneId === panes.focused) {
-        setMode('md')
-        await loadMarkdownIntoEditor(editor, md, true)
-        updateDocStats() // setMode 里的刷新发生在换文档之前，这里补一次
-        els.filename.textContent = ctx.scratch ? await joinPath(doc.root, doc.rel) : doc.rel
-      } else if (inst) {
-        // 非焦点窗格：装进它自己的编辑器实例，不抢全局焦点与面板
-        await loadMarkdownIntoEditor(inst, md, false)
+        if (!confirmed) state.tempImportRoot = ''
+        state.currentFile = doc.rel
+        state.scratch = ctx.scratch
+        setVaultRoot(doc.root)
       }
-      showPaneEmpty(paneId, false)
-      if (pluginManager) pluginManager.fireFileOpen(doc.rel, md, doc.root)
-    }
-    markPaneDirty(paneId, false) // setMarkdown 会 onDirty(false)，显式一次确保脏点清掉
-    // 这一篇刚从磁盘读出来（文件在），删掉之后又重新打开 / 换回来的情况解除护栏
-    clearRemovedFromVault(paneId)
-    resetBackupTimer()
-    if (paneId === panes.focused) {
-      if (rootChangedNow) {
-        // 跨根：树与索引跟着这个窗格的文档走（既有跨库切页链路）
-        if (ctx.scratch || state.singleFile || !prevGlobal.root) {
-          // 临时目录 / 单文件模式 / 启动恢复时并没有开过库（只记住了那篇文档）：
-          // 侧栏不铺开目录，只列当前这一个
-          state.tree = []
-          renderSingleFileTree(doc.rel)
-        } else {
-          renderTree(await scanVault(doc.root))
-        }
-        startIndexPolling()
-        if (pluginManager) pluginManager.reload()
+      if (doc.canvas) {
+        await openCanvas(doc.rel)
       } else {
-        highlightActiveFile()
-        refreshLinkPanels()
+        if (paneId === panes.focused) setMode('md')
+        await loadMarkdownIntoEditor(inst, noteText(snapshot.content), paneId === panes.focused)
+        if (!valid()) return false
+        bindNote(paneId, snapshot)
+        showPaneEmpty(paneId, false)
       }
-      if (snapshotPanel) snapshotPanel.refresh()
-      if (gitPanel) gitPanel.refresh()
-      if (aiPanel) aiPanel.refresh() // 上下文圆环跟活动文档走，切文档不重算会停在上一篇的用量（BUG-004）
-    }
-  } catch (e) {
-    Object.assign(ctx, prev)
-    if (paneId === panes.focused) {
-      state.currentFile = prevGlobal.file
-      state.scratch = prevGlobal.scratch
-      if (state.vaultRoot !== prevGlobal.root) {
-        setVaultRoot(prevGlobal.root)
-        pluginManager?.reload()
+      if (!valid()) return false
+      installed = true
+      void prev.note?.detach()
+      ctx.loading = null
+      clearRemovedFromVault(paneId)
+      markPaneDirty(paneId, false)
+      resetBackupTimer()
+      if (paneId === panes.focused) {
+        els.filename.textContent = label
+        updateDocStats()
+      }
+      if (snapshot) pluginManager?.fireFileOpen(doc.rel, snapshot.content, doc.root)
+      if (paneId === panes.focused) {
+        if (rootChangedNow) {
+          if (ctx.scratch || state.singleFile || !prevGlobal.root) {
+            state.tree = []
+            renderSingleFileTree(doc.rel)
+          } else {
+            const tree = await scanVault(doc.root)
+            if (paneId !== panes.focused || state.vaultRoot !== doc.root || ctx.rel !== doc.rel) return true
+            renderTree(tree)
+          }
+          startIndexPolling()
+          pluginManager?.reload()
+        } else {
+          highlightActiveFile()
+          refreshLinkPanels()
+        }
+        snapshotPanel?.refresh()
+        gitPanel?.refresh()
+        aiPanel?.refresh()
+      }
+      scheduleMacChrome()
+      return true
+    } catch (e) {
+      // 内容已经装好之后，树或索引刷新失败不能把会话身份退回上一篇。
+      if (installed) { console.warn('[refresh]', e); return true }
+      if (!valid()) return false
+      Object.assign(ctx, prev)
+      if (paneId === panes.focused) {
+        state.currentFile = prevGlobal.file
+        state.scratch = prevGlobal.scratch
+        if (state.vaultRoot !== prevGlobal.root) {
+          setVaultRoot(prevGlobal.root)
+          pluginManager?.reload()
+        }
+        if (state.mode !== prevGlobal.mode) setMode(prevGlobal.mode)
+      }
+      throw e
+    } finally {
+      if (valid()) {
+        ctx.loading = null
+        inst.setEditable(!!ctx.rel)
       }
     }
-    throw e
-  }
-  scheduleMacChrome()
+  })
 }
 
 // 窗格空了之后的收尾：多于一个窗格时整格关掉（点 × 关的是文档，没人想留一排
@@ -3285,11 +3442,19 @@ async function closePaneIfEmpty(paneId) {
 // 非活动标签直接摘；活动标签先问脏（临时页多问一次要不要选正式位置），关完激活
 // 右邻再左邻，关光了就整格自动关掉（最后一个窗格保留空态）。
 async function closeTab(id) {
+  const paneId = panes.focused
+  return withPaneNavigation(paneId, async () => {
+    if (panes.focused !== paneId) return
+    try { await closePaneTab(paneId, id) }
+    catch (e) { await messageDialog(t('status.openFailed', { msg: errText(e) })) }
+  })
+}
+
+async function closePaneTab(paneId, id) {
   const tabs = ftabs()
   if (!tabs) return
   const tab = tabs.get(id)
   if (!tab) return
-  const paneId = panes.focused
   const isActive = !!tabs.active() && tabs.active().id === id
   if (isActive) {
     if (tab.scratch) {
@@ -3312,12 +3477,19 @@ async function closeTab(id) {
   // 另存为会改这一页的 id（root/rel 变了），故用 tab 对象上的现值，不用入参 id
   const cur = tabs.get(tab.id) || tab
   const next = isActive ? tabs.neighborOf(cur.id) : null // 先问邻居，再移除
-  tabs.remove(cur.id)
   if (next) {
-    await openDocInPane(paneId, next, { preview: !!next.preview })
-  } else if (isActive) {
-    await closePaneIfEmpty(paneId)
+    // 邻居可能已经被外部移动。先装载成功再移除旧标签，失败时保留旧正文和活动位。
+    tabs.activate(next.id)
+    try {
+      if (!(await loadDocIntoPane(paneId, next))) return
+    } catch (e) {
+      if (tabs.get(cur.id)) tabs.activate(cur.id)
+      throw e
+    }
   }
+  tabs.remove(cur.id)
+  if (isActive && !next) await closePaneIfEmpty(paneId)
+  else { persistPanes(); persistWorkspace() }
 }
 
 // 回到无文档态：清编辑器 / 统计 / 脏标记 / 文件名（标签页与面板由调用方决定）
@@ -3329,6 +3501,12 @@ function resetToNoDoc() {
 // 清空指定窗格（内容 + 上下文 + 空态提示），不动其它窗格；焦点窗格额外清全局镜像
 function clearPane(paneId) {
   const ctx = paneCtx(paneId)
+  ctx.navigationEpoch = Symbol()
+  ctx.loading = null
+  void ctx.note?.detach()
+  ctx.note = null
+  ctx.removedFromVault = false
+  syncNoteNotice()
   ctx.vaultRoot = null
   ctx.rel = null
   ctx.scratch = false
@@ -3410,55 +3588,11 @@ async function cycleTab(dir) {
 
 // 临时文件的「保存」：选一个正式位置写盘，然后把这一页改指到新位置（退出临时态）
 async function saveScratchAs() {
-  try {
-    const md = editor.getMarkdown()
-    const version = editor.getVersion ? editor.getVersion() : 0
-    // 另存为对话框的默认名：首行有一级标题就用它（删掉文件名不支持的字符），
-    // 没有标题就还是「未命名-时间戳」，让用户自己输——不猜、不硬编
-    const fallbackName = state.currentFile || t('doc.untitledMd')
-    const abs = await pickSaveAs(suggestFileName(md, fallbackName))
-    if (!abs) {
-      setStatus(t('status.saveCanceled'))
-      return false
-    }
-    const { dir, name } = splitAbs(abs)
-    await writeMdFile(dir, name, md)
-    setVaultRoot(dir)
-    state.vaultFromFolder = false // 选的是「这个文件存哪儿」，不是把该目录当库打开
-    state.tempImportRoot = ''
-    state.scratch = false
-    state.currentFile = name
-    const ctx = paneCtx(panes.focused)
-    ctx.vaultRoot = dir
-    ctx.rel = name
-    ctx.scratch = false
-    if (editor.markSaved(version)) markPaneDirty(panes.focused, false)
-    els.filename.textContent = abs
-    const tabs = ftabs()
-    if (tabs && tabs.active()) {
-      // update 自己按新 root/rel 重拼 id 并搬脏标记，没有外部绑定表要 rekey
-      tabs.update(tabs.active().id, { root: dir, rel: name, scratch: false })
-    }
-    renderTree(await scanVault(dir))
-    highlightActiveFile()
-    try {
-      await updateIndexDoc(name, md)
-      refreshLinkPanels()
-    } catch (_) {
-      /* 索引增量失败不阻断保存 */
-    }
-    recordRecent(dir, name)
-    startIndexPolling()
-    if (snapshotPanel) snapshotPanel.refresh()
-    if (gitPanel) gitPanel.refresh()
-    if (pluginManager) pluginManager.reload()
-    setStatus(t('status.savedTo', { abs }))
-    saveHint.hide() // 已落到正式位置，提示的使命结束
-    return true
-  } catch (e) {
-    await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
-    return false
-  }
+  const id = panes.focused
+  const ctx = paneCtx(id)
+  if (!ctx.scratch || !ctx.note?.current()) return false
+  const fallback = ctx.rel || t('doc.untitledMd')
+  return savePaneAs(id, suggestFileName(panes.editors.get(id).getMarkdown(), fallback))
 }
 
 function cssEscape(s) {
@@ -3480,6 +3614,7 @@ async function autoNameScratchPane(paneId, md) {
   const ctx = paneCtx(paneId)
   if (!ctx.scratch || !ctx.vaultRoot || !ctx.rel) return
   const oldRel = ctx.rel
+  const root = ctx.vaultRoot
   const oldName = baseName(oldRel)
   if (!isDefaultDocName(oldName, t('doc.untitled'))) return
   const want = suggestFileName(md, '') // 取不到 H1 是空串：保持默认名，让用户存的时候自己输
@@ -3491,11 +3626,11 @@ async function autoNameScratchPane(paneId, md) {
     if (name === oldName) return
     const to = joinRel(dirRel, name)
     try {
-      await renameItem(ctx.vaultRoot, oldRel, to)
+      await renameItem(root, oldRel, to)
     } catch (_) {
       continue // 重名（或目标已存在）：换个序号再试，最多 5 次
     }
-    remapScratchRename(oldRel, to)
+    remapScratchRename(oldRel, to, root)
     // 索引跟着换：先摘旧路径再按新路径入库，免得搜索里留一条打不开的记录
     try { await removeIndexDoc(oldRel) } catch (_) {}
     try { await updateIndexDoc(to, md) } catch (_) {}
@@ -3508,20 +3643,8 @@ async function autoNameScratchPane(paneId, md) {
 
 // 临时文档改名后的指针同步：所有窗格里指着这个文件的上下文与标签都换到新 rel。
 // 分栏下同一篇可能开在两个窗格，只更焦点窗格会留下一条写旧路径的上下文。
-function remapScratchRename(from, to) {
-  for (const id of paneIds(panes.tree)) {
-    const c = panes.ctx.get(id)
-    if (!c || c.rel !== from) continue
-    c.rel = to
-    const strip = panes.strips.get(id)
-    const act = strip && strip.tabs.active()
-    if (act && act.rel === from) strip.tabs.update(act.id, { rel: to })
-  }
-  if (state.currentFile === from) {
-    state.currentFile = to
-    if (els.filename) els.filename.textContent = to
-  }
-  highlightActiveFile()
+function remapScratchRename(from, to, root) {
+  remapCurrentAfterRename(from, to, false, root)
 }
 
 // —— 打开/切换文档 ——
@@ -3675,8 +3798,7 @@ async function savePane(paneId, manual = true) {
     if (manual && paneId === panes.focused) setStatus(t('status.nothingToSave'))
     return
   }
-  // 这个文件已经从库里删掉了：自动保存一律不写盘，否则 create_dir_all 会把删掉的目录
-  // 和文件重建回来。手动保存是用户的显式意图（Ctrl+S 写回原路径），照写并解除护栏
+  // 自动保存永不重建已删文件。普通笔记按 Ctrl+S 时只在原位置仍空缺的情况下重建。
   if (!manual && ctx.removedFromVault) {
     ctx.lastSaveError = t('msg.diskRemovedNoSave')
     return
@@ -3685,62 +3807,75 @@ async function savePane(paneId, manual = true) {
   // 新建未定落的临时文件：手动保存 = 选正式位置（另存为），自动保存仍写临时目录保命
   if (manual && isFocus && ctx.scratch) return saveScratchAs()
   // 独立解析模式（temp 一次性目录）下的手动保存 → 升级为“另存为”（仅焦点窗格）
-  if (manual && isFocus && state.tempImportRoot && normVaultPath(ctx.vaultRoot) === normVaultPath(state.tempImportRoot)) {
+  if (manual && isFocus && !ctx.note?.issue && state.tempImportRoot && normVaultPath(ctx.vaultRoot) === normVaultPath(state.tempImportRoot)) {
     return saveTempAsFormal()
   }
-  // 同一文件的保存排队：取快照放到锁内，后一条等前一条写完再取，写的是用户最新的内容。
-  // 分栏下两个窗格开同一篇也共用这把锁，不会两条写盘互相覆盖。
-  const lockKey = normVaultPath(ctx.vaultRoot) + '\u0000' + String(ctx.rel).replace(/\\/g, '/')
+  const root = ctx.vaultRoot, rel = ctx.rel, note = ctx.note
+  const lockKey = root + '\0' + rel
   return withSaveLock(lockKey, async () => {
-    const cur = paneCtx(paneId)
-    const editorInst = panes.editors.get(paneId)
-    if (!cur.rel || !cur.vaultRoot || !editorInst) return
+    // 要求装载会话也相同。关掉再打开同一条路径后，编辑版本号可能又从零开始。
+    if (panes.ctx.get(paneId) !== ctx || ctx.loading || ctx.note !== note ||
+        ctx.rel !== rel || ctx.vaultRoot !== root || panes.editors.get(paneId) !== inst) return false
+    if (!manual && ctx.removedFromVault) return false
     try {
-      if (state.mode === 'canvas' && paneId === panes.canvasPane) {
+      if (isCanvasPath(rel) && paneId === panes.canvasPane) {
         await canvasView.save()
         setStatus(manual
-          ? t('status.saved', { name: cur.rel, time: timeStr() })
-          : t('status.autoSaved', { name: cur.rel, time: timeStr() }))
-        return
+          ? t('status.saved', { name: rel, time: timeStr() })
+          : t('status.autoSaved', { name: rel, time: timeStr() }))
+        return true
       }
-      const md = editorInst.getMarkdown()
-      // 快照记下写盘目标与内容版本；写盘期间的新编辑 / 换文档在返回后核对出来
-      const snap = saveSnapshot(cur.vaultRoot, cur.rel, editorInst.getVersion ? editorInst.getVersion() : 0)
-      await writeMdFile(snap.root, snap.rel, md)
-      cur.lastSaveError = ''
-      // 写回成功 = 这个路径上又有文件了（手动存回被删的一篇也算），护栏与标签提示一起撤
+      if (!note?.current()) throw new Error(t('note.editChanged'))
+      // 未编辑时不要触发富文本序列化，原始字节和时间戳都应保持不变。
+      if (!ctx.dirty && !ctx.removedFromVault && !note.issue) return true
+      const outcome = await reviewAndSave({
+        note, manual, removed: !!ctx.removedFromVault,
+        saveCopy: () => savePaneAs(paneId),
+        reload: async (disk, snap) => {
+          await loadDocIntoPane(paneId, { root, rel, scratch: ctx.scratch }, { disk, snap })
+          void refreshRecoveries()
+        },
+      })
+      syncNoteNotice()
+      if (outcome.status === 'reloaded' || outcome.status === 'copied') return !ctx.dirty
+      if (outcome.status !== 'saved') {
+        if (note.current() && note.issue) ctx.lastSaveError = t('note.' + note.issue)
+        if (manual && ['conflict', 'uncertain', 'mixed'].includes(outcome.status)) {
+          await messageDialog(t('note.' + outcome.status))
+        }
+        return false
+      }
+      if (!note.current()) return false
+      const md = outcome.content
+      ctx.lastSaveError = ''
       clearRemovedFromVault(paneId)
-      const now = paneCtx(paneId)
-      const nowVersion = editorInst.getVersion ? editorInst.getVersion() : 0
-      const sameDoc = panes.editors.get(paneId) === editorInst &&
-        saveVersionStillCurrent(snap, saveSnapshot(now.vaultRoot, now.rel, nowVersion))
-      // 版本变了就保留脏标记：磁盘上是快照那份，编辑器里更新的一份还没落盘
-      const clean = sameDoc && editorInst.markSaved(snap.version)
-      if (clean) markPaneDirty(paneId, false)
-      if (pluginManager) pluginManager.fireSave(snap.rel, md, snap.root)
-      setStatus(manual
-        ? t('status.saved', { name: snap.rel, time: timeStr() })
-        : t('status.autoSaved', { name: snap.rel, time: timeStr() }))
-      // 索引增量：无需重扫全库（索引按刚写盘的那篇更新，不用当前标签的 rel）
-      try {
-        await updateIndexDoc(snap.rel, md)
-        if (paneId === panes.focused && sameDoc) refreshLinkPanels()
-      } catch (e) {
-        console.warn(t('msg.indexUpdateFailed'), e)
+      const clean = outcome.clean && inst.markSaved(outcome.version)
+      pluginManager?.fireSave(rel, md, root)
+      if (clean) setStatus(manual
+        ? t('status.saved', { name: rel, time: timeStr() })
+        : t('status.autoSaved', { name: rel, time: timeStr() }))
+      if (state.vaultRoot === root) {
+        try {
+          await updateIndexDoc(rel, md)
+          if (paneId === panes.focused && note.current()) refreshLinkPanels()
+        } catch (e) { console.warn(t('msg.indexUpdateFailed'), e) }
       }
-      // 备份：手动保存一定做一次；自动保存受间隔约束（在 scheduleAutosave 里）
-      await maybeBackup(snap.root, snap.rel, md, manual)
-      // 新建未定落的临时文档：正文已安全落盘，再把临时文件名对齐到首行标题。
-      // 只有文档没被换掉（sameDoc）才动，否则改的是别人家的文件名
-      if (cur.scratch && sameDoc) await autoNameScratchPane(paneId, md)
-      if (snapshotPanel && manual && paneId === panes.focused) snapshotPanel.refresh()
-      if (gitPanel && manual && paneId === panes.focused) gitPanel.refresh()
+      await maybeBackup(root, rel, md, manual)
+      if (!note.current()) return false
+      if (ctx.scratch && outcome.clean && !ctx.dirty) await autoNameScratchPane(paneId, md)
+      if (manual && paneId === panes.focused) {
+        snapshotPanel?.refresh()
+        gitPanel?.refresh()
+      }
+      return !ctx.dirty
     } catch (e) {
-      // 失败原因留在窗格上：自动保存平时只进 console，用户要等到切换 / 关窗被拦下来
-      // 才看得到失败框，那时得说清是哪一条路径写不进去
-      cur.lastSaveError = errText(e)
-      if (manual) await messageDialog(t('msg.saveFailedDlg', { err: e }))
+      if (ctx.note !== note || ctx.rel !== rel || ctx.vaultRoot !== root) return false
+      ctx.lastSaveError = errText(e)
+      if (note && !note.issue) note.issue = 'failed'
+      syncNoteNotice()
+      if (manual) await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
       else console.warn(t('msg.autosaveFailed'), e)
+      return false
     }
   })
 }
@@ -3748,46 +3883,66 @@ async function savePane(paneId, manual = true) {
 /**
  * 另存为逃生口（stuckSaveDialog 的「另存为」）：把窗格里的内容写到用户选的位置，
  * 该窗格改指新文件——之后自动保存写的是新位置，不再反复撞那条写不进去的老路径。
- * 不碰 state.vaultRoot 与文件树：原库可能只是这一篇写不了（文件被占用），
- * 把整棵树换到新目录属于另一件事（那是「打开文件夹」）。
+ * 目标在别的目录时仅打开选定的文件，不把整个目录作为新知识库。
  */
-async function savePaneAs(paneId) {
+async function savePaneAs(paneId, suggested) {
   const ctx = paneCtx(paneId)
   const inst = panes.editors.get(paneId)
-  if (!ctx.rel || !inst) return false
-  // 画布窗格存的是 JSON，另存为走不通这里（画布的失败只能放弃改动）
-  if (state.mode === 'canvas' && paneId === panes.canvasPane) return false
-  const md = inst.getMarkdown()
-  const version = inst.getVersion ? inst.getVersion() : 0
+  const note = ctx.note
+  if (!ctx.rel || !inst || !note?.current() || isCanvasPath(ctx.rel)) return false
+  const snap = note.capture()
   try {
-    const abs = await pickSaveAs(baseName(ctx.rel))
-    if (!abs) return false
-    const { dir, name } = splitAbs(abs)
-    await writeMdFile(dir, name, md)
-    ctx.vaultRoot = dir
-    ctx.rel = name
+    const saved = await saveNoteCopy(suggested || copyName(snap.rel), snap.content)
+    if (!saved) return false
+    if (!note.current() || ctx.vaultRoot !== snap.root || ctx.rel !== snap.rel) return false
+    const { root, rel, snapshot, label } = saved
+    const wasScratch = ctx.scratch
+    ctx.vaultRoot = root
+    ctx.rel = rel
     ctx.scratch = false
     ctx.lastSaveError = ''
-    clearRemovedFromVault(paneId) // 另存到新位置：原路径的删除状态不再挂在这个窗格上
-    if (inst.markSaved(version)) markPaneDirty(paneId, false)
+    note.retarget(root, rel, snapshot, snap.version)
+    clearRemovedFromVault(paneId)
     const strip = panes.strips.get(paneId)
-    const act = strip && strip.tabs.active()
-    if (act) strip.tabs.update(act.id, { root: dir, rel: name, scratch: false })
+    const act = strip?.tabs.active()
+    if (act) strip.tabs.update(act.id, { root, rel, scratch: false })
+    const clean = inst.markSaved(snap.version)
+    if (clean) await note.finish()
+    else note.edited()
+    if (!note.current()) return false
     if (paneId === panes.focused) {
-      state.currentFile = name
-      if (els.filename) els.filename.textContent = abs
+      const changed = root !== state.vaultRoot
+      setVaultRoot(root)
+      state.currentFile = rel
+      state.scratch = false
+      state.tempImportRoot = ''
+      els.filename.textContent = label
+      if (changed || wasScratch) {
+        state.vaultFromFolder = false
+        state.singleFile = rel
+        state.tree = []
+        renderSingleFileTree(rel)
+        startIndexPolling()
+        pluginManager?.reload()
+      }
+      snapshotPanel?.refresh()
+      gitPanel?.refresh()
     }
-    try {
-      await updateIndexDoc(name, md)
-      if (paneId === panes.focused) refreshLinkPanels()
-    } catch (e) {
-      console.warn(t('msg.indexUpdateFailed'), e)
+    if (state.vaultRoot === root) {
+      try {
+        await updateIndexDoc(rel, snap.content)
+        if (paneId === panes.focused && note.current()) refreshLinkPanels()
+      } catch (e) { console.warn(t('msg.indexUpdateFailed'), e) }
     }
-    recordRecent(dir, name)
-    setStatus(t('status.savedTo', { abs }))
-    return true
+    recordRecent(root, rel)
+    persistPanes()
+    persistWorkspace()
+    syncNoteNotice()
+    setStatus(t('status.savedTo', { abs: label }))
+    if (wasScratch) saveHint.hide()
+    return note.current() && !ctx.dirty
   } catch (e) {
-    ctx.lastSaveError = errText(e)
+    if (note.current()) ctx.lastSaveError = errText(e)
     await messageDialog(t('msg.saveAsFailed', { err: errText(e) }))
     return false
   }
@@ -3800,15 +3955,16 @@ async function savePaneAs(paneId) {
  */
 async function saveTempAsFormal() {
   const tempRoot = state.tempImportRoot
+  const id = panes.focused
+  const ctx = paneCtx(id)
+  const rel = ctx.rel
+  const note = ctx.note
   try {
     // 1) 先把当前编辑器内容回写到 temp，确保取消弹框时不丢修改
     if (state.mode === 'canvas') {
       await canvasView.save()
     } else {
-      const md = editor.getMarkdown()
-      const version = editor.getVersion ? editor.getVersion() : 0
-      await writeMdFile(tempRoot, state.currentFile, md)
-      editor.markSaved(version) // 对话框期间又有输入就别清脏，那份新内容还没落盘
+      if (!(await savePane(id, false)) || !note?.current()) return false
     }
     // 2) 选目标目录
     const target = await pickFolder()
@@ -3817,11 +3973,16 @@ async function saveTempAsFormal() {
       return
     }
     // 3) 递归拷贝整棵 temp → target（覆写同名，保留相对路径）
+    if (panes.focused !== id || ctx.rel !== rel || ctx.note !== note || ctx.dirty) return false
     await relocateImport(tempRoot, target)
+    const next = note && await readNoteWithVersion(target, rel)
+    if (panes.focused !== id || ctx.rel !== rel || ctx.note !== note) return false
+    if (note && next.revision !== note.revision) throw new Error(t('note.conflict'))
     // 4) 切换工作根到新目录：同 rel 内容已存在，无需重开文件，只换 vaultRoot 标识
     setVaultRoot(target)
     state.vaultFromFolder = true // 目录是用户在保存对话框里点名的库位
     paneCtx(panes.focused).vaultRoot = target
+    note?.retarget(target, rel, next)
     state.tempImportRoot = ''
     state.scratch = false
     paneCtx(panes.focused).scratch = false
@@ -3834,10 +3995,34 @@ async function saveTempAsFormal() {
     if (pluginManager) pluginManager.reload()
     if (gitPanel) gitPanel.refresh()
     setStatus(t('status.savedAs', { target }))
+    return true
   } catch (e) {
     await messageDialog(t('msg.saveAsFailed', { err: (e && e.message) || e }))
     setStatus(t('status.saveAsFailed'))
   }
+}
+
+async function rollbackNote(note, snap, content) {
+  const id = panes.focused
+  return withSaveLock(snap.root + '\0' + snap.rel, async () => {
+    const ctx = panes.ctx.get(id)
+    if (panes.focused !== id || ctx?.note !== note || !note.current(snap) || ctx.loading) {
+      throw new Error(t('note.editChanged'))
+    }
+    if (ctx.removedFromVault || note.issue) throw new Error(t('note.conflict'))
+    const result = await note.save(snap, { replacement: content })
+    if (result.status !== 'saved') {
+      throw new Error(t(result.status === 'uncertain' ? 'note.uncertain' : 'note.conflict'))
+    }
+    if (!note.current(snap)) throw new Error(t('note.editChanged'))
+    const disk = { content, revision: result.revision, rootId: note.rootId }
+    await loadDocIntoPane(id, { root: snap.root, rel: snap.rel, scratch: ctx.scratch }, { disk, snap })
+    void refreshRecoveries()
+    if (state.vaultRoot === snap.root) {
+      try { await updateIndexDoc(snap.rel, content) } catch (_) {}
+      refreshLinkPanels()
+    }
+  })
 }
 
 async function maybeBackup(vaultRoot, rel, md, force) {
@@ -3847,15 +4032,17 @@ async function maybeBackup(vaultRoot, rel, md, force) {
   try {
     await backupWrite(vaultRoot, rel, md)
     state.autosave.lastBackupAt = now
+    return true
   } catch (e) {
     console.warn(t('msg.backupFailed'), e)
+    return false
   }
 }
 
 function resetBackupTimer() {
   if (state.autosave.backupTimer) clearInterval(state.autosave.backupTimer)
   state.autosave.lastBackupAt = 0
-  // 打开文档时立刻做一次基线备份，之后每 BACKUP_INTERVAL_MS 由 autosave tick 触发
+  // 下一次自动保存可立即写历史快照。每次写入前另有一份滚动备份。
 }
 
 function scheduleAutosave() {
@@ -4495,6 +4682,7 @@ function registerAppCommands() {
   const app = (id, defaultKey, run, defaultKeyMac) =>
     commandRegistry.register({ id, title: t('cmd.' + id), category: 'app', defaultKey, defaultKeyMac, run })
   app('app.save', 'Mod-s', () => saveCurrent(true))
+  app('app.recoverNotes', null, () => openNoteRecovery())
   app('app.openFile', 'Mod-o', () => openSingleFile())
   app('app.openFolder', 'Mod-Shift-o', () => openFolder())
   // Ctrl+F = 当前文档内查找（Typora/Obsidian 语义）；全库搜索改到 Ctrl+Shift+F
@@ -4676,39 +4864,49 @@ function registerAppCommands() {
   }
 }
 
-// 批次 E（R1）· pull 改动磁盘文件后的编辑器集成（spec §6.4）：
-//  · 重扫文件树 + 重建索引 + 刷双链/全局标签（复用 openFolder 那套）
-//  · 当前打开文档：脏则询问是否放弃本地改动重载，净则直接回灌新内容
-// 由 git-panel 的快进 pull 成功后回调（面板不直接碰编辑器，保持解耦）。
-async function afterRemotePull() {
-  if (!state.vaultRoot) return
-  try {
-    renderTree(await scanVault(state.vaultRoot))
-  } catch (_) {
-    /* 重扫失败不阻断后续 */
-  }
-  startIndexPolling()
-  // 当前文档按脏/净态处理（仅 md 模式；画布不受 pull 影响）
-  const cf = state.currentFile
-  if (cf && state.mode === 'md') {
-    const reload = async () => {
+// 窗口重新获得焦点、文件监听或 Git 拉取均只触发复查。真正的条件写不依赖事件到达。
+async function inspectOpenNotes(root, reloadClean = false) {
+  for (const [id, ctx] of panes.ctx) {
+    const { note, rel, vaultRoot } = ctx
+    if (!note || ctx.loading || ctx.removedFromVault || (root && root !== vaultRoot)) continue
+    if (!reloadClean && (!ctx.dirty || note.issue)) continue
+    await withSaveLock(vaultRoot + '\0' + rel, async () => {
+      if (!note.current() || note.rel !== rel || ctx.loading || ctx.removedFromVault) return
       try {
-        const md = await readMdFile(state.vaultRoot, cf)
-        editor.setMarkdown(md)
-        updateDocStats() // 重新加载的是远端版本，字数/时长跟着换
-        markDirty(false)
-        refreshLinkPanels()
-      } catch (_) {
-        /* 文件可能被删，忽略 */
+        const disk = await readNoteWithVersion(vaultRoot, rel)
+        if (!note.current() || note.rel !== rel || ctx.loading || ctx.removedFromVault) return
+        if (disk.rootId === note.rootId && disk.revision === note.revision) return
+        if (ctx.dirty) {
+          note.issue = 'conflict'
+          await note.flush()
+          syncNoteNotice()
+        } else if (reloadClean && disk.rootId === note.rootId) {
+          await loadDocIntoPane(id, { root: vaultRoot, rel, scratch: ctx.scratch })
+        }
+      } catch (e) {
+        // 目录离线或文件已移走时不擅自重建。保留编辑器，用户可以另存。
+        if (note.current() && ctx.dirty && !ctx.removedFromVault) {
+          note.issue = 'failed'
+          note.saveError = errText(e)
+          await note.flush()
+          syncNoteNotice()
+        }
       }
-    }
-    if (state.dirty) {
-      const ok = await confirmDialog(t('msg.pullConflict'), t('msg.pullConflictTitle'))
-      if (ok) await reload()
-    } else {
-      await reload()
-    }
+    })
   }
+}
+
+async function afterRemotePull() {
+  const root = state.vaultRoot
+  if (!root) return
+  try {
+    const tree = await scanVault(root)
+    if (root === state.vaultRoot) renderTree(tree)
+  } catch (_) {
+    /* 重扫失败仍需检查编辑中的文档 */
+  }
+  if (root === state.vaultRoot) startIndexPolling()
+  await inspectOpenNotes(root, true)
 }
 
 // editor 命令入注册表：与 app 同一张表（面板可列、可重绑），但执行经 ctx.runEditorCommand 转给 PM
@@ -4873,6 +5071,7 @@ function onMenuSelect(id) {
 // 同一条绑定的两个入口：窗口内 keydown 分发器与 mac 菜单 accelerator。
 // macOS 通常由菜单吃掉按键，但装配结果不保证一致，故 200ms 内同一命令只执行一次。
 function runViaShortcut(id) {
+  if (document.querySelector('.nl-note-dialog[open]')) return
   // 系统预定义项（Cut/Copy/Quit…，id 形如 builtin:*）由原生侧自己处理，不进注册表
   if (!commandRegistry.get(id)) return
   const now = Date.now()
@@ -5156,6 +5355,7 @@ function bindShortcuts() {
     if (inst) inst.setKeymapOverrides(loadKeymapOverrides()) // 编辑器层：应用持久化的重绑
   }
   document.addEventListener('keydown', (e) => {
+    if (document.querySelector('.nl-note-dialog[open]')) return
     // F 键允许裸按（F2 重命名），其余仍要求至少一个修饰键
     if (!(e.ctrlKey || e.metaKey || e.altKey || /^F([1-9]|1[0-2])$/.test(e.key))) return
     const logical = eventToBinding(e, IS_MAC)
@@ -5217,6 +5417,14 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
       onMetaChange(meta)
     },
     onDirty: (d) => markPaneDirty(paneId, d),
+    onEdit: () => {
+      const c = panes.ctx.get(paneId)
+      if (!c?.note) return
+      // 200ms 内又有真实输入时，下一次 Ctrl+S 对应新版本，不能当作菜单重复派发。
+      lastRunAt.delete('app.save')
+      c.note.edited()
+      if (c.dirty) scheduleAutosave()
+    },
     onNotify: (msg) => setStatus(msg),
     // 粘贴内容超过闸门被自动精简时，弹一次说明（降级了什么、想保图文该走哪条路）
     onPasteDegraded: (info) => { void pasteDegradedNotice(info) },
@@ -5408,6 +5616,7 @@ async function focusPaneUi(paneId) {
 }
 
 async function syncFocusedEditor() {
+  lastRunAt.delete('app.save')
   const paneId = panes.focused
   const inst = panes.editors.get(paneId) || null
   editor = inst
@@ -5433,6 +5642,7 @@ async function syncFocusedEditor() {
       : ctx.rel
     : t('ui.noDocOpen')
   els.filename.classList.toggle('dirty', ctx.dirty)
+  syncNoteNotice()
   if (rootChanged) {
     // 跨根焦点切换：树与索引跟着新焦点的文档走（既有跨库切页链路）
     if (ctx.scratch) {
@@ -5720,6 +5930,7 @@ async function closePaneUi(paneId) {
     return
   }
   if (paneId === panes.canvasPane) rehomeCanvasMount(paneId)
+  void panes.ctx.get(paneId)?.note?.detach()
   const inst = panes.editors.get(paneId)
   if (inst) {
     try {
@@ -6040,11 +6251,11 @@ async function boot() {
     closeBtn: els.snapshotClose,
     getVaultRoot: () => state.vaultRoot,
     getCurrentFile: () => state.currentFile,
-    getEditor: () => editor,
+    getNote: () => panes.ctx.get(panes.focused)?.note,
     renderMarkdown: (md) => exportMd.render(md),
     escapeHtml,
     setStatus,
-    onAfterRollback: () => refreshLinkPanels(),
+    rollback: rollbackNote,
   })
   snapshotPanel.refresh()
 
@@ -6283,6 +6494,7 @@ async function boot() {
         .catch(() => {})
       startIndexPolling()
       setStatus(t('status.vaultChanged', { kind: p.kind || '' }))
+      void inspectOpenNotes(state.vaultRoot)
     }
   }).catch(() => {})
   await handleLaunchArgs()
@@ -6290,6 +6502,7 @@ async function boot() {
   installGlobalContextMenu()
   bindTreeBgMenu() // 开机即绑：一个文档都没开时右键树区也不漏原生菜单
   setupCloseGuard()
+  setupNoteRecovery()
 
   // 文件树右键菜单：点击菜单外任意处即关闭
   document.addEventListener('pointerdown', (e) => {

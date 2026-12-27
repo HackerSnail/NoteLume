@@ -1,4 +1,3 @@
-use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -32,6 +31,9 @@ mod webclip;
 mod fs_watcher;
 mod attachment_inventory;
 mod storage_guard;
+mod note_storage;
+mod note_history;
+mod note_recovery;
 
 // Quarkdown 引擎（JS + Rust 重写）：源 Markdown → 求值展开后的 Markdown + 诊断。
 // 设计与分期见 docs/superpowers/specs/2026-10-25-quarkdown-engine-design.md。
@@ -625,9 +627,12 @@ where
     Ok(())
 }
 
-/// 写回库内 md 文件（UTF-8，标准 GFM，不引入任何私有格式）
+/// 兼容原画布接口。普通 Markdown 必须走带版本的 save_note_if_current。
 #[tauri::command]
 fn write_md_file(vault_root: String, path: String, content: String) -> Result<(), String> {
+    if !is_canvas(&path) {
+        return Err(ui_msg!("badFilePath"));
+    }
     let root = fs::canonicalize(&vault_root).map_err(|e| e.to_string())?;
     let mut abs = root.clone();
     for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -2122,102 +2127,6 @@ fn remove_index_doc(
     }
     remove_doc_from_index(&mut g, &path);
     Ok(())
-}
-
-/// 备份：.notelume-backup/YYYY-MM-DD/{stem}-HH-MM-SS.md
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupArgs {
-    pub path: String,
-    pub content: String,
-}
-
-#[tauri::command]
-fn backup_write(vault_root: String, args: BackupArgs) -> Result<String, String> {
-    let root = fs::canonicalize(&vault_root).map_err(|e| e.to_string())?;
-    let now = Local::now();
-    let day = now.format("%Y-%m-%d").to_string();
-    let ts = now.format("%H-%M-%S").to_string();
-    let file_name = args.path.rsplit('/').next().unwrap_or(&args.path);
-    let stem = file_name
-        .rsplit_once('.')
-        .map_or(file_name.to_string(), |(s, _)| s.to_string());
-    let file_rel = format!(".notelume-backup/{}/{}-{}.md", day, stem, ts);
-    let mut abs = root.clone();
-    for seg in file_rel.split('/') {
-        abs.push(seg);
-    }
-    if let Some(p) = abs.parent() {
-        fs::create_dir_all(p).map_err(|e| e.to_string())?;
-    }
-    fs::write(&abs, args.content).map_err(|e| ui_msg!("writeBackupFailed", "err" => e))?;
-    Ok(file_rel)
-}
-
-/// 列出库内已有备份（按时间倒序，用于 P2 版本快照 UI；P1 只做写入不做展示）
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupEntry {
-    pub path: String,
-    pub day: String,
-    pub name: String,
-}
-
-#[tauri::command]
-fn list_backups(vault_root: String, doc_rel: Option<String>) -> Result<Vec<BackupEntry>, String> {
-    let root = fs::canonicalize(&vault_root).map_err(|e| e.to_string())?;
-    let base = root.join(".notelume-backup");
-    if !base.exists() {
-        return Ok(Vec::new());
-    }
-    let stem_filter = doc_rel.as_deref().and_then(|p| {
-        let f = p.rsplit('/').next().unwrap_or(p);
-        f.rsplit_once('.').map(|(s, _)| s.to_string()).or_else(|| Some(f.to_string()))
-    });
-    let mut out = Vec::new();
-    let days = fs::read_dir(&base).map_err(|e| e.to_string())?;
-    for day_entry in days.flatten() {
-        if !day_entry.path().is_dir() {
-            continue;
-        }
-        let day = day_entry.file_name().to_string_lossy().to_string();
-        let files = match fs::read_dir(day_entry.path()) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        for f in files.flatten() {
-            let name = f.file_name().to_string_lossy().to_string();
-            if !name.ends_with(".md") {
-                continue;
-            }
-            if let Some(filter) = &stem_filter {
-                if !name.starts_with(&format!("{}-", filter)) {
-                    continue;
-                }
-            }
-            if let Ok(rel) = f.path().strip_prefix(&root) {
-                out.push(BackupEntry {
-                    path: rel.to_string_lossy().replace('\\', "/"),
-                    day: day.clone(),
-                    name,
-                });
-            }
-        }
-    }
-    out.sort_by(|a, b| b.day.cmp(&a.day).then_with(|| b.name.cmp(&a.name)));
-    Ok(out)
-}
-
-/// 读取 .notelume-backup 下某个快照全文（P2 版本快照 UI 预览 / 回滚用）。
-/// 仅允许读取备份目录内文件，前缀白名单 + abs_in_vault 双重防路径穿越。
-#[tauri::command]
-fn read_backup(vault_root: String, backup_rel: String) -> Result<String, String> {
-    let norm = backup_rel.replace('\\', "/");
-    if !norm.starts_with(".notelume-backup/") {
-        return Err(ui_msg!("backupOnly"));
-    }
-    let abs = abs_in_vault(&vault_root, &norm)?;
-    fs::read_to_string(&abs).map_err(|e| ui_msg!("readBackupFailed", "err" => e))
 }
 
 /// 插件包条目（批次 F1：文件夹化安装包）
@@ -4265,13 +4174,13 @@ mod tests {
         let root_str = tmp.to_string_lossy().to_string();
 
         // 目录内快照可读
-        let ok = read_backup(root_str.clone(), ".notelume-backup/2026-01-01/note-12-00-00.md".to_string()).unwrap();
+        let ok = note_history::read_backup(root_str.clone(), ".notelume-backup/2026-01-01/note-12-00-00.md".to_string()).unwrap();
         assert_eq!(ok, "# hello snapshot\n");
 
         // 非备份目录前缀被白名单拒绝
-        assert!(read_backup(root_str.clone(), "secret.md".to_string()).is_err());
+        assert!(note_history::read_backup(root_str.clone(), "secret.md".to_string()).is_err());
         // 借 .. 越权跳出被 abs_in_vault 拒绝
-        assert!(read_backup(root_str.clone(), ".notelume-backup/../../escape.md".to_string()).is_err());
+        assert!(note_history::read_backup(root_str.clone(), ".notelume-backup/../../escape.md".to_string()).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -4822,8 +4731,7 @@ fn set_ui_lang(lang: String) -> bool {
 // 两条都不能省：冷启动时前端监听未必就绪，排着等它 boot 来取；应用常驻时前端不再主动
 // 取，得靠这次 emit 叫醒。emit 不带路径（同一条走队列只出一份，不会开两遍）。
 //
-// 多实例的已知取舍：settings.json（工作区 / 标签列 / AI / 剪藏配置）单份文件、各实例
-// 整份读改写，后写者赢——两个实例同时改设置时后保存的覆盖先保存的，属接受的行为；
+// 多实例共用 settings.json，锁内合并路径变更，仅同一字段的显式提交以后写者为准。
 // 剪藏 HTTP 服务按端口顺延规则各自监听（3210 起 +1 至多 10 个），浏览器扩展打到哪个
 // 端口就落到哪个实例；全文检索索引 IndexState 与文件监听 FsWatcherState 本就是进程内
 // 状态，多实例天然各一份、互不干扰。
@@ -5086,8 +4994,21 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         // 应用多开（2026-11-06 起）：不挂 single-instance，第二次启动起独立实例、各开各的库。
         // 已关联文件的路径各实例自己消化（上面的 launch_targets 冷启动路径 + mac 的
-        // RunEvent::Opened），不需要进程间转发。已知取舍：settings.json 各实例整份覆写、
-        // 后写者赢；剪藏 HTTP 服务端口被先启动的实例占着时按既有规则顺延。
+        // RunEvent::Opened），不需要进程间转发。普通笔记与设置通过本机文件锁协调写入。
+        .manage(note_recovery::DraftLeases::default())
+        .on_page_load(|webview, payload| {
+            // 刷新 WebView 不会销毁宿主窗口。新页面启动前释放上一次编辑会话的草稿锁。
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                use tauri::Manager;
+                webview.state::<note_recovery::DraftLeases>().release_window(webview.window().label());
+            }
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                use tauri::Manager;
+                window.state::<note_recovery::DraftLeases>().release_window(window.label());
+            }
+        })
         .manage(LaunchPaths(std::sync::Mutex::new(launch)))
         .manage(WindowVaults::default())
         .manage(IndexState(Arc::new(Mutex::new(VaultIndex::default()))))
@@ -5181,9 +5102,16 @@ pub fn run() {
             doc_preview,
             update_index_doc,
             remove_index_doc,
-            backup_write,
-            list_backups,
-            read_backup,
+            note_history::backup_write,
+            note_history::list_backups,
+            note_history::read_backup,
+            note_storage::read_note_with_version,
+            note_storage::save_note_if_current,
+            note_recovery::write_note_draft,
+            note_recovery::finish_note_draft,
+            note_recovery::list_note_drafts,
+            note_recovery::read_note_draft,
+            note_recovery::forget_note_draft,
             list_plugins,
             read_plugin,
             export_file,

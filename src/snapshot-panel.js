@@ -4,13 +4,11 @@
 import {
   listBackups,
   readBackup,
-  writeMdFile,
-  backupWrite,
-  updateIndexDoc,
   confirmDialog,
   messageDialog,
 } from './tauri-bridge.js'
 import { t } from './i18n.js'
+import { copyName, saveNoteCopy } from './note-dialogs.js'
 
 export function createSnapshotPanel(deps) {
   const {
@@ -26,36 +24,37 @@ export function createSnapshotPanel(deps) {
     renderMarkdown,
     escapeHtml,
     setStatus,
-    onAfterRollback,
+    getNote,
+    rollback,
   } = deps
-  // 分栏后编辑器实例随焦点窗格变（P5 §6.1）：回滚写回的永远是焦点窗格
-  const editor = {
-    getMarkdown: () => deps.getEditor().getMarkdown(),
-    setMarkdown: (md) => deps.getEditor().setMarkdown(md),
-    markSaved: () => deps.getEditor().markSaved(),
-  }
+  let pending = null, generation = 0
+  const buttonLabel = rollbackBtn.querySelector('span') || rollbackBtn
+  const valid = (target) => target && target.root === getVaultRoot() &&
+    target.file === getCurrentFile() && target.note === getNote() && target.note?.current()
 
-  let pending = null // 当前预览中的快照 { entry, content }
-
-  // name 形如 {stem}-HH-MM-SS.md，day 形如 YYYY-MM-DD → "YYYY-MM-DD HH:MM:SS"
   function formatLabel(entry) {
-    const m = entry.name.match(/(\d{2})-(\d{2})-(\d{2})\.md$/)
-    const time = m ? `${m[1]}:${m[2]}:${m[3]}` : ''
-    return time ? `${entry.day} ${time}` : entry.day
+    if (entry.previous) return t('note.previous')
+    const m = entry.name.match(entry.legacy ? /(\d{2})-(\d{2})-(\d{2})\.md$/ : /^(\d{2})-(\d{2})-(\d{2})-/)
+    return entry.day + (m ? ' ' + m.slice(1).join(':') : '')
   }
 
   async function refresh() {
     const vaultRoot = getVaultRoot()
     const file = getCurrentFile()
+    const target = { root: vaultRoot, file, note: getNote() }
+    const turn = ++generation
+    if (pending && !valid(pending)) close()
     listEl.innerHTML = ''
-    if (!vaultRoot || !file) {
+    if (!vaultRoot || !file || !target.note) {
       listEl.innerHTML = '<div class="link-empty">' + t('snapshot.needDoc') + '</div>'
       return
     }
     let entries = []
     try {
       entries = await listBackups(vaultRoot, file)
+      if (turn !== generation || !valid(target)) return
     } catch (e) {
+      if (turn !== generation || !valid(target)) return
       listEl.innerHTML = '<div class="link-empty">' + t('snapshot.readFailed') + '</div>'
       return
     }
@@ -70,20 +69,27 @@ export function createSnapshotPanel(deps) {
       row.title = entry.path
       row.innerHTML =
         '<span class="snapshot-item-time">' + escapeHtml(formatLabel(entry)) + '</span>' +
-        '<span class="snapshot-item-name">' + escapeHtml(entry.name) + '</span>'
-      row.addEventListener('click', () => openPreview(entry))
+        '<span class="snapshot-item-name">' + escapeHtml(entry.legacy ? t('note.legacy') : file) + '</span>'
+      row.addEventListener('click', () => openPreview(entry, target))
       listEl.appendChild(row)
     })
   }
 
-  async function openPreview(entry) {
-    const vaultRoot = getVaultRoot()
+  async function openPreview(entry, target) {
+    if (!valid(target)) return
+    const turn = ++generation
     try {
-      const content = await readBackup(vaultRoot, entry.path)
-      pending = { entry, content }
+      const content = await readBackup(target.root, entry.path)
+      if (turn !== generation || !valid(target)) return
+      pending = { ...target, entry, content }
+      buttonLabel.textContent = t(entry.legacy ? 'note.saveCopy' : 'snapshot.rollback')
       labelEl.textContent = formatLabel(entry)
-      metaEl.textContent = t('snapshot.source', { path: entry.path })
-      previewEl.innerHTML = renderMarkdown(content)
+      metaEl.textContent = entry.legacy ? t('note.legacyHint') : t('snapshot.source', { path: entry.path })
+      if (entry.legacy) {
+        const pre = document.createElement('pre')
+        pre.textContent = content
+        previewEl.replaceChildren(pre)
+      } else previewEl.innerHTML = renderMarkdown(content)
       modalEl.classList.remove('hidden')
       previewEl.scrollTop = 0
     } catch (e) {
@@ -98,35 +104,30 @@ export function createSnapshotPanel(deps) {
   }
 
   async function doRollback() {
-    if (!pending) return
-    const { entry, content } = pending
-    const vaultRoot = getVaultRoot()
-    const file = getCurrentFile()
-    const ok = await confirmDialog(
-      t('snapshot.rollbackConfirm', { label: formatLabel(entry) }),
-      t('snapshot.rollbackLabel'),
-    )
-    if (!ok) return
+    const chosen = pending
+    if (rollbackBtn.disabled || !valid(chosen)) return
+    const { entry, content, note } = chosen
+    rollbackBtn.disabled = true
     try {
-      // 先把当前内容备份一份，保证回滚可逆
-      try {
-        await backupWrite(vaultRoot, file, editor.getMarkdown())
-      } catch (_) {
-        /* 基线备份失败不阻断回滚 */
+      if (entry.legacy) {
+        const saved = await saveNoteCopy(copyName(chosen.file), content)
+        if (saved && chosen === pending) close()
+        return
       }
-      await writeMdFile(vaultRoot, file, content)
-      editor.setMarkdown(content)
-      editor.markSaved()
-      try {
-        await updateIndexDoc(file, content)
-      } catch (_) {}
+      const snap = note.capture()
+      const ok = await confirmDialog(
+        t('snapshot.rollbackConfirm', { label: formatLabel(entry) }),
+        t('snapshot.rollbackLabel'),
+      )
+      if (!ok || pending !== chosen || !valid(chosen)) return
+      if (!note.current(snap)) throw new Error(t('note.editChanged'))
+      await rollback(note, snap, content)
       setStatus(t('snapshot.rolledBack', { label: formatLabel(entry) }))
-      close()
-      if (onAfterRollback) onAfterRollback()
-      refresh()
+      if (pending === chosen) close()
+      void refresh()
     } catch (e) {
       await messageDialog(t('snapshot.rollbackFailed', { err: (e && e.message) || e }))
-    }
+    } finally { rollbackBtn.disabled = false }
   }
 
   // —— 一次性接线 ——

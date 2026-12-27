@@ -195,6 +195,13 @@ const TABLE: &[Entry] = &[
         "Échec de lecture du fichier {path} : {err}",
         "Datei {path} konnte nicht gelesen werden: {err}",
     ]},
+    Entry { key: "draftBusy", texts: [
+        "草稿正在使用或已变化，请刷新后重试。",
+        "草稿使用中或已變更，請重新整理後再試。",
+        "This draft is in use or has changed. Refresh and try again.",
+        "Le brouillon est ouvert ou a changé. Actualisez et réessayez.",
+        "Der Entwurf wird verwendet oder wurde geändert. Bitte aktualisieren und erneut versuchen.",
+    ]},
     Entry { key: "pluginManifestChanged", texts: [
         "插件清单已变化，请重新加载并核对权限。",
         "外掛程式清單已變更，請重新載入並核對權限。",

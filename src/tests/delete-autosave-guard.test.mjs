@@ -84,7 +84,8 @@ t('路径判定', () => {
 t('main.js 接线', () => {
   const main = fs.readFileSync(path.join(SRC, 'main.js'), 'utf8')
   assert.match(main, /import \{ isUnderRemovedPath, normalizeRel \} from '\.\/delete-guard\.js'/)
-  assert.match(main, /markRemovedFromVault\(rel\)\s*\n\s*renderTree/, '删除成功后要打护栏')
+  assert.match(main, /await deleteFile\(root, rel\)\s*(?:\/\/[^\n]*\s*)?markRemovedFromVault\(rel, root\)/,
+    '按实际删除的库打护栏，先于重扫或其它异步操作')
   assert.ok(
     !/state\.currentFile === rel && state\.autosave\.idleTimer/.test(main),
     '旧的「只比当前文件」判断应已移除'

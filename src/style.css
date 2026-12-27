@@ -468,7 +468,7 @@ html:not([data-mac]) .body:has(#sidebar.hidden) ~ .nl-drag-corner.bl { backgroun
   opacity: .55;
   cursor: default;
 }
-.save-hint[hidden] {
+.toolbar .save-hint[hidden] {
   display: none;
 }
 .toolbar .spacer {
