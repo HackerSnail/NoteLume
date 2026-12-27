@@ -10,6 +10,7 @@
     "postbuild": "node scripts/wrap-mac-dmg.mjs",
     "build:web": "npm --prefix ./src run build",
     "tauri": "node src/node_modules/@tauri-apps/cli/tauri.js",
+    "test:update-manifest": "cargo build --release --locked --manifest-path scripts/update-manifest/Cargo.toml && node scripts/update-manifest/test.mjs",
     "test:roundtrip": "npm --prefix ./src run test:roundtrip",
     "test:footnote": "npm --prefix ./src run test:footnote",
     "test:merged-table": "npm --prefix ./src run test:merged-table"

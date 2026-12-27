@@ -40,6 +40,12 @@ jobs:
       - name: Vite build
         run: npm run build
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test updater manifest with disposable signatures
+        working-directory: .
+        run: npm run test:update-manifest
+
       - name: Desktop tests (src/tests, skip web-*)
         run: |
           failed=0
@@ -230,6 +236,8 @@ jobs:
   #   已在本进程内设 WEBKIT_DISABLE_DMABUF_RENDERER / WEBKIT_DISABLE_COMPOSITING_MODE 兜住。
   package-linux:
     name: Package (linux, glibc 2.35 base)
+    outputs:
+      updater_signing: ${{ steps.bundle.outputs.updater_signing }}
     if: >
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
@@ -278,10 +286,17 @@ jobs:
       # updater 产物签名：TAURI_SIGNING_PRIVATE_KEY 需在仓库 secrets 配置；
       # 未配置时 tauri build 会跳过 updater 签名，不影响普通安装包产出。
       - name: Build bundles (appimage, deb, rpm)
+        id: bundle
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node src/node_modules/@tauri-apps/cli/tauri.js build --bundles appimage,deb,rpm
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "updater_signing=enabled" >> "$GITHUB_OUTPUT"
+          else
+            echo "updater_signing=disabled" >> "$GITHUB_OUTPUT"
+          fi
+          node src/node_modules/@tauri-apps/cli/tauri.js build --bundles appimage,deb,rpm
 
       # 三种格式各上传一次，配 if-no-files-found: error——任一格式没产出就让 CI 红掉，不静默漏包
       - name: Upload AppImage
@@ -306,14 +321,15 @@ jobs:
           if-no-files-found: error
 
       # updater 签名产物：AppImage 本身被更新器复用，.sig 是它的签名。
-      # 已配置签名密钥时才产出；未配置则跳过，不阻塞普通安装包。
+      # 仅在配置了密钥时收集签名，启用后漏签应立即失败。
       - name: Upload updater signature (AppImage)
+        if: steps.bundle.outputs.updater_signing == 'enabled'
         uses: actions/upload-artifact@v4
         with:
           name: NoteLume-Linux-updater
           path: |
             src-tauri/target/release/bundle/appimage/*.AppImage.sig
-          if-no-files-found: warn
+          if-no-files-found: error
 
       # glibc 基线自检（防回归闸口）：目录测试报的错大多来自随包携带的 .so
       #（libgdk-3 / libcairo / libglib-2.0 / libwebkit2gtk-4.1），所以不只查主二进制，
@@ -326,6 +342,13 @@ jobs:
           chmod +x "$appimage"
           # 容器内无 /dev/fuse，用 APPIMAGE_EXTRACT_AND_RUN 让 runtime 解包而非挂载
           APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract >/dev/null
+
+          # 检查 AppImage 内的程序，不能仅靠下载文件名判断架构。
+          main=$(find squashfs-root -type f -name notelume)
+          if [ ! -f "$main" ] || ! LC_ALL=C file -b "$main" | grep -q 'ELF 64-bit LSB .*x86-64'; then
+            echo "::error::AppImage 内缺少唯一的 x86_64 主程序"
+            exit 1
+          fi
 
           # 分两条 find（不用 -o），避免 -maxdepth 与 -o 的优先级导致 usr/lib 漏扫
           {
@@ -422,10 +445,29 @@ jobs:
 
       # updater 产物签名：密钥取仓库 secrets；未配置时跳过 updater 签名，普通安装包不受影响。
       - name: Build bundles
+        id: bundle
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: node src/node_modules/@tauri-apps/cli/tauri.js build --bundles ${{ matrix.bundles }}
+        run: |
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "updater_signing=enabled" >> "$GITHUB_OUTPUT"
+          fi
+          node src/node_modules/@tauri-apps/cli/tauri.js build --bundles ${{ matrix.bundles }}
+
+      # NSIS 的启动外壳可能是 32 位，校验被打包的主程序。
+      - name: Verify Windows application architecture
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $stream = [System.IO.File]::OpenRead('src-tauri/target/release/notelume.exe')
+          try {
+            $pe = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+            try {
+              if ($pe.PEHeaders.CoffHeader.Machine -ne 'Amd64') { throw 'Expected windows-x86_64' }
+            } finally { $pe.Dispose() }
+          } finally { $stream.Dispose() }
 
       # mac 收尾，与本地 `npm run build` 的 postbuild 同一脚本：先补 ad-hoc 签名（Tauri 出的是
       # linker-signed，直接分发报「已损坏」），再按 stage 重卷 dmg、把 docs/macOS打开说明.txt 装进卷宗。
@@ -434,6 +476,7 @@ jobs:
       - name: Wrap mac dmg
         if: startsWith(matrix.platform, 'macos')
         env:
+          UPDATER_TARGET: ${{ matrix.updater_target }}
           # wrap 脚本在 codesign 后要重新打 updater 归档并签名，私钥必须注入本步骤；
           # 只注入上面的 Build 步骤时，脚本内的 signer sign 拿不到密钥会缺 .sig。
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -447,14 +490,14 @@ jobs:
           path: ${{ matrix.artifact_path }}
           if-no-files-found: error
 
-      # updater 产物（安装包本体 + .sig；mac 额外收 .app.tar.gz）。
-      # 已配置签名密钥时才产出，缺密钥只警告，不影响普通安装包上传。
+      # Windows 的本体在普通附件目录，mac 收重签后的归档和签名。无密钥时只上传手动安装包。
       - name: Upload updater artifacts
+        if: steps.bundle.outputs.updater_signing == 'enabled'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}-updater
           path: ${{ matrix.updater_path }}
-          if-no-files-found: warn
+          if-no-files-found: error
 
   # ── 发版：各平台打包全部结束后，汇总 artifact 发一个草稿 Release（仅 v* tag）──
   # 单独收口是为了避免 matrix 各作业并发改同一 Release 产生命令/草稿竞态。
@@ -498,97 +541,20 @@ jobs:
         with:
           path: artifacts
 
-      # 拼 updater 清单 latest.json：Tauri 不是 tauri-action，需要自己生成。
-      # 结构：version + platforms[target]{ url, signature }；signature 取 .sig 文件原文，
-      # 不能填路径或 URL。url 用 Release 附件直链（latest 别名 + 文件名），与
-      # tauri.conf.json 里的 endpoint 对应。
-      # 注意产物分两类目录：
-      #   - 普通 artifact：安装包本体（AppImage / exe / dmg）
-      #   - -updater artifact：.sig（Windows/Linux 只有签名，本体在普通目录；
-      #     mac 的 tar.gz + .sig 都在 -updater 目录）
-      # 所以 pkg 要跨目录按文件名配对，不能只在 -updater 目录里找，否则 Linux/Win 被静默跳过。
-      # 缺签名密钥时对应平台目录为空，跳过该平台，不阻断普通 Release。
+      # 从签名作业只传是否配置了密钥。最终附件用仓库中的公钥验证，汇总作业不接收私钥。
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Build updater manifest (latest.json)
         id: manifest
         shell: bash
+        env:
+          UPDATER_SIGNING: ${{ needs.package-linux.outputs.updater_signing }}
         run: |
           set -euo pipefail
-          version="${{ steps.notes.outputs.version }}"
-          base="https://github.com/${{ github.repository }}/releases/latest/download"
-
-          node -e '
-            const fs = require("fs");
-            const path = require("path");
-            const root = "artifacts";
-            const version = process.argv[1];
-            const base = process.argv[2];
-
-            // updater target -> 目录分组：
-            //   pkgDir 普通 artifact（安装包本体），sigDir 签名目录；
-            //   mac 两边都在 -updater 目录，pkgDir 与 sigDir 相同。
-            const groups = {
-              "linux-x86_64": {
-                pkgDir: "NoteLume-Linux-AppImage",
-                sigDir: "NoteLume-Linux-updater",
-                pkgExt: /\.AppImage$/,
-              },
-              "windows-x86_64": {
-                pkgDir: "NoteLume-Windows",
-                sigDir: "NoteLume-Windows-updater",
-                pkgExt: /\.exe$/,
-              },
-              "darwin-aarch64": {
-                pkgDir: "NoteLume-macOS-ARM64-updater",
-                sigDir: "NoteLume-macOS-ARM64-updater",
-                pkgExt: /^NoteLume_aarch64\.app\.tar\.gz$/,
-              },
-              "darwin-x86_64": {
-                pkgDir: "NoteLume-macOS-Intel-updater",
-                sigDir: "NoteLume-macOS-Intel-updater",
-                pkgExt: /^NoteLume_x64\.app\.tar\.gz$/,
-              },
-            };
-
-            function walk(dir) {
-              if (!fs.existsSync(dir)) return [];
-              const out = [];
-              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-                const p = path.join(dir, e.name);
-                if (e.isDirectory()) out.push(...walk(p));
-                else out.push(p);
-              }
-              return out;
-            }
-
-            function sigNameOf(pkgName) {
-              // 安装包名 + .sig：AppImage.sig / exe.sig / .app.tar.gz.sig
-              return `${pkgName}.sig`;
-            }
-
-            const platforms = {};
-            for (const [target, g] of Object.entries(groups)) {
-              const pkgs = walk(path.join(root, g.pkgDir)).filter((f) => g.pkgExt.test(path.basename(f)));
-              const sigs = walk(path.join(root, g.sigDir)).filter((f) => f.endsWith(".sig"));
-              if (!pkgs.length || !sigs.length) continue;
-
-              // 按文件名配对：sig 名 = pkg 名 + .sig；配对不上就跳过，不静默拿错包。
-              const pkg = pkgs[0];
-              const sig = sigs.find((s) => path.basename(s) === sigNameOf(path.basename(pkg)));
-              if (!sig) continue;
-
-              platforms[target] = {
-                signature: fs.readFileSync(sig, "utf8").trim(),
-                url: `${base}/${path.basename(pkg)}`,
-              };
-            }
-
-            const manifest = { version, platforms };
-            fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2));
-            console.log("latest.json 平台: " + Object.keys(platforms).join(", "));
-          ' "$version" "$base"
-
-          if [ ! -s latest.json ]; then
-            echo "::warning::未收集到带签名的 updater 产物，latest.json 未生成（检查是否配置了签名密钥）"
+          echo "Release commit: $GITHUB_SHA"
+          cargo run --locked --release --manifest-path scripts/update-manifest/Cargo.toml
+          if [ -s latest.json ]; then
+            echo "file=latest.json" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish GitHub Release (draft)
@@ -598,5 +564,5 @@ jobs:
           body_path: release-notes.md
           files: |
             artifacts/**/*
-            latest.json
+            ${{ steps.manifest.outputs.file }}
           draft: true

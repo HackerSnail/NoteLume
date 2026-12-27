@@ -34,8 +34,21 @@ if (!existsSync(app) || !statSync(app).isDirectory()) {
 const version = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8')).version
 // 卷宗名里的架构段跟着产物走：本地与 CI 的 arm64 包是 aarch64，Intel runner 上打出来的是 x64，
 // 两种都在 CI 的上传 glob 里，名字写死一种会把另一台机器的包覆盖成错的型号
-const arches = execFileSync('lipo', ['-archs', join(app, 'Contents', 'MacOS', 'NoteLume')], { encoding: 'utf8' })
+// 应用名与可执行文件名的大小写可能不同，按包内声明查找主程序。
+const executable = execFileSync('/usr/libexec/PlistBuddy',
+  ['-c', 'Print :CFBundleExecutable', join(app, 'Contents', 'Info.plist')], { encoding: 'utf8' }).trim()
+if (!executable || executable === '.' || executable === '..' || executable.includes('/')) {
+  throw new Error('应用未声明有效的 CFBundleExecutable')
+}
+const arches = execFileSync('lipo', ['-archs', join(app, 'Contents', 'MacOS', executable)], { encoding: 'utf8' })
   .trim().split(/\s+/)
+// CI 每个更新目标只允许一个架构。单独在本机构建时仍可打 universal 包。
+if (process.env.UPDATER_TARGET) {
+  const expected = { 'darwin-aarch64': 'arm64', 'darwin-x86_64': 'x86_64' }[process.env.UPDATER_TARGET]
+  if (!expected || arches.length !== 1 || arches[0] !== expected) {
+    throw new Error(`macOS 应用架构 ${arches.join(' ')} 与更新目标 ${process.env.UPDATER_TARGET} 不匹配`)
+  }
+}
 const arch = arches.length > 1 ? 'universal' : (arches[0] === 'x86_64' ? 'x64' : 'aarch64')
 const dmgDir = join(bundle, 'dmg')
 const dmg = join(dmgDir, `NoteLume_${version}_${arch}.dmg`)
