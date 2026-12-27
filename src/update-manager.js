@@ -1,127 +1,142 @@
-// update-manager.js —— 桌面端自动更新检查、下载与安装提示
-//
-// 仅在 Tauri 桌面端启用；纯网页预览直接跳过。更新元信息由 tauri-plugin-updater
-// 按 tauri.conf.json 的插件端点拉取，签名公钥在打包发布前替换。
-import { check } from '@tauri-apps/plugin-updater'
-import { relaunch } from '@tauri-apps/plugin-process'
+// 检查和下载都允许继续工作。只有用户再次点击安装，才处理未保存内容并短暂阻止输入。
 import { t } from './i18n.js'
-import { messageDialog } from './tauri-bridge.js'
+import {
+  checkDesktopUpdate, downloadDesktopUpdate, installDesktopUpdate, releaseDesktopUpdate, messageDialog,
+  waitForDesktopWork,
+} from './tauri-bridge.js'
 
-let checking = false
-let installing = false
+let prepare = null, current = null, checking = false, notify = false, committing = false
 
-function notesText(update) {
-  const notes = String(update.body || update.notes || '').trim()
-  return notes || t('about.desc')
+// 启动、应用菜单和「关于」共享这一个入口。工作区装配完成前不允许安装。
+export function setUpdateGuard(handler) { prepare = handler }
+export const isPreparingUpdate = () => committing
+
+const reasons = new Set(['managed', 'unavailable', 'working', 'otherWindows', 'check', 'download', 'install'])
+const failure = (err, stage) => err === 'updating' ? t('update.updating')
+  : t('update.error.' + (reasons.has(err) ? err : stage))
+const release = (rid) => { if (rid != null) releaseDesktopUpdate(rid).catch(() => {}) }
+
+function element(tag, className, text) {
+  const node = document.createElement(tag)
+  node.className = className
+  if (text) node.textContent = text
+  return node
 }
 
-function buildUpdateDialog(update) {
-  const overlay = document.createElement('div')
-  overlay.className = 'nl-prompt-overlay'
+function blockEditing() {
+  const dialog = element('dialog', 'nl-update-install', t('update.installing'))
+  dialog.setAttribute('aria-label', t('update.installing'))
+  dialog.addEventListener('cancel', event => event.preventDefault())
+  dialog.addEventListener('keydown', event => { event.preventDefault(); event.stopPropagation() })
+  document.body.append(dialog)
+  try { dialog.showModal() }
+  catch (e) { dialog.remove(); throw e }
+  return () => { dialog.close(); dialog.remove() }
+}
 
-  const box = document.createElement('div')
-  box.className = 'nl-prompt nl-about'
+function showOffer(offer, manual) {
+  const box = element('aside', 'nl-prompt nl-update')
+  const title = t('update.readyTitle', { version: offer.version })
+  box.setAttribute('aria-label', title)
+  const heading = element('div', 'nl-prompt-title', title)
+  const notes = element('div', 'nl-prompt-msg nl-update-notes', String(offer.body || '').trim())
+  const status = element('div', 'nl-prompt-msg nl-update-status')
+  status.setAttribute('role', 'status')
+  const row = element('div', 'nl-prompt-row')
+  const later = element('button', 'nl-prompt-btn', t('update.later'))
+  const action = element('button', 'nl-prompt-btn primary', t('update.downloadButton'))
+  later.type = action.type = 'button'
+  row.append(later, action)
+  box.append(heading, notes, status, row)
+  document.body.append(box)
+  let packageId = null, closed = false
+  current = { focus: () => (action.disabled ? later : action).focus() }
+  if (manual) later.focus()
 
-  const h = document.createElement('div')
-  h.className = 'nl-prompt-title'
-  h.textContent = t('update.readyTitle', { version: update.version })
-
-  const desc = document.createElement('div')
-  desc.className = 'nl-prompt-msg nl-about-desc'
-  desc.textContent = t('update.readyBody', { notes: notesText(update) })
-
-  const progress = document.createElement('div')
-  progress.className = 'nl-about-version'
-  progress.hidden = true
-
-  const row = document.createElement('div')
-  row.className = 'nl-prompt-row nl-about-row'
-
-  const later = document.createElement('button')
-  later.className = 'nl-prompt-btn'
-  later.textContent = t('update.later')
-
-  const install = document.createElement('button')
-  install.className = 'nl-prompt-btn primary'
-  install.textContent = t('update.installNow')
-
-  row.append(later, install)
-  box.append(h, desc, progress, row)
-  overlay.appendChild(box)
-  document.body.appendChild(overlay)
-
-  const close = () => {
-    if (overlay.parentNode) overlay.parentNode.removeChild(overlay)
-    document.removeEventListener('keydown', onKey, true)
+  function dismiss() {
+    if (closed || committing) return
+    closed = true
+    window.removeEventListener('pagehide', dismiss)
+    current = null
+    box.remove()
+    release(packageId)
+    release(offer.rid)
   }
 
-  function onKey(e) {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      close()
-    }
-  }
-
-  overlay.addEventListener('pointerdown', (e) => {
-    if (e.target === overlay) close()
+  window.addEventListener('pagehide', dismiss)
+  later.addEventListener('click', dismiss)
+  box.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); dismiss() }
   })
-  document.addEventListener('keydown', onKey, true)
 
-  later.addEventListener('click', close)
-
-  install.addEventListener('click', async () => {
-    if (installing) return
-    installing = true
-    install.disabled = true
-    later.disabled = true
-    progress.hidden = false
-
-    let downloaded = 0
-    let contentLength = 0
-
+  async function download() {
+    action.disabled = true
+    status.textContent = t('update.receiving')
     try {
-      await update.downloadAndInstall((event) => {
-        if (event.event === 'Started') {
-          contentLength = event.data.contentLength || 0
-          progress.textContent = t('update.downloading', { progress: '0' })
-        } else if (event.event === 'Progress') {
-          downloaded += event.data.chunkLength || 0
-          const progressValue = contentLength > 0 ? Math.round((downloaded / contentLength) * 100) : 0
-          progress.textContent = t('update.downloading', { progress: String(progressValue) })
-        } else if (event.event === 'Finished') {
-          progress.textContent = t('update.installing')
-        }
+      const rid = await downloadDesktopUpdate(offer.rid, ({ downloaded, total }) => {
+        if (closed || packageId != null || !total) return
+        const progress = Math.min(100, Math.floor(downloaded * 100 / total))
+        status.textContent = t('update.downloading', { progress })
       })
-      await relaunch()
+      // 「稍后」可发生在最后一个数据包和验签完成之间。迟到的包绝不能继续安装。
+      if (closed) { release(rid); return }
+      packageId = rid
+      notes.hidden = true
+      status.textContent = t('update.verified')
+      action.textContent = t('update.installNow')
     } catch (err) {
-      installing = false
-      install.disabled = false
-      later.disabled = false
-      progress.hidden = true
-      await messageDialog(t('update.failed', { err: String((err && err.message) || err || '') }), 'error')
+      if (!closed) status.textContent = failure(err, 'download')
+    } finally {
+      action.disabled = false
     }
-  })
+  }
 
-  setTimeout(() => install.focus(), 0)
+  async function install() {
+    if (!prepare) { status.textContent = failure('working'); return }
+    committing = true
+    later.disabled = action.disabled = true
+    status.textContent = t('update.reviewing')
+    let unblock
+    try {
+      const review = await prepare()
+      if (review === 'cancelled') { status.textContent = t('update.verified'); return }
+      if (typeof review !== 'function') { status.textContent = t('update.' + review); return }
+      if (!(await waitForDesktopWork())) { status.textContent = failure('working'); return }
+      // showModal 可能触发失焦和输入法提交，最后一次核对必须在它之后且与 IPC 之间不再 await。
+      unblock = blockEditing()
+      if (!review()) { status.textContent = t('update.unsaved'); return }
+      await installDesktopUpdate(packageId)
+    } catch (err) {
+      status.textContent = failure(err, 'install')
+    } finally {
+      unblock?.()
+      committing = later.disabled = action.disabled = false
+    }
+  }
+
+  action.addEventListener('click', event => {
+    if (closed || action.disabled || committing || event.detail > 1) return
+    if (packageId == null) void download()
+    else void install()
+  })
 }
 
-/** 检查更新；发现新版本时弹安装确认框。manual=true 时把“已是最新”也提示给用户。 */
 export async function checkForUpdates({ manual = false } = {}) {
-  if (typeof window === 'undefined' || !window.__TAURI_INTERNALS__) return
+  if (typeof window === 'undefined' || !window.__TAURI_INTERNALS__ || committing) return
+  if (current) {
+    if (manual) current.focus()
+    return
+  }
+  notify ||= manual
   if (checking) return
   checking = true
   try {
-    const update = await check()
-    if (!update) {
-      if (manual) await messageDialog(t('update.upToDate'), 'info')
-      return
-    }
-    buildUpdateDialog(update)
+    const offer = await checkDesktopUpdate()
+    if (offer) showOffer(offer, notify)
+    else if (notify) await messageDialog(t('update.upToDate'), 'info')
   } catch (err) {
-    if (manual) {
-      await messageDialog(t('update.failed', { err: String((err && err.message) || err || '') }), 'error')
-    }
+    if (notify) await messageDialog(failure(err, 'check'), err === 'managed' ? 'info' : 'error')
   } finally {
-    checking = false
+    checking = notify = false
   }
 }

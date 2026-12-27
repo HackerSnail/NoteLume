@@ -7,8 +7,6 @@
     "core:default",
     "dialog:default",
     "clipboard-manager:allow-read-text",
-    "updater:default",
-    "process:default",
     "core:webview:allow-print",
     "core:window:allow-destroy",
     "core:window:allow-set-title",

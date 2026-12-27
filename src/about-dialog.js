@@ -76,7 +76,10 @@ export function openAboutDialog() {
   const updateBtn = document.createElement('button')
   updateBtn.className = 'nl-prompt-btn primary'
   updateBtn.textContent = t('about.checkUpdate')
-  updateBtn.addEventListener('click', () => checkForUpdates({ manual: true }))
+  updateBtn.addEventListener('click', () => {
+    close()
+    checkForUpdates({ manual: true })
+  })
   row.append(
     updateBtn,
     mkLinkBtn(t('about.release'), REPO + '/releases'),

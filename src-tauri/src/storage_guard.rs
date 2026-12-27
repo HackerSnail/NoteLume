@@ -7,17 +7,20 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
+    wait_for_lock(open_lock_file(path)?, false)
+}
+
+pub(crate) fn open_lock_file(path: &Path) -> Result<File, String> {
     if fs::symlink_metadata(path).is_ok_and(|m| crate::note_storage::is_link(&m) || !m.is_file()) {
         return Err(ui_msg!("badFilePath"));
     }
-    let file = File::options()
+    File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)
-        .map_err(|e| e.to_string())?;
-    wait_for_lock(file, false)
+        .map_err(|e| e.to_string())
 }
 
 fn wait_for_lock(file: File, shared: bool) -> Result<File, String> {

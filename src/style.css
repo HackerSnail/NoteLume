@@ -1560,6 +1560,39 @@ details.panel[open] > summary::before {
   text-align: center;
 }
 
+/* 更新面板不抢编辑焦点。用户确认安装后才进入原生模态层。 */
+.nl-update {
+  position: fixed;
+  z-index: 950;
+  right: 16px;
+  bottom: 16px;
+  width: min(360px, calc(100vw - 32px));
+  box-sizing: border-box;
+  max-height: calc(100vh - 76px);
+  overflow: auto;
+  gap: 9px;
+}
+.nl-update-notes {
+  max-height: 24vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.nl-update-notes:empty, .nl-update-status:empty { display: none; }
+.nl-update .nl-prompt-row { flex-wrap: wrap; }
+.nl-update button:disabled { opacity: .6; cursor: wait; }
+.nl-update button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.nl-update-install {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 14px;
+  padding: 20px 24px;
+}
+.nl-update-install::backdrop { background: rgb(13 20 34 / 35%); }
+
 /* 命令面板（批次 D：Ctrl+Shift+P；复用 .nl-prompt/.nl-suggest 观感，靠顶部弹出） */
 .nl-palette-overlay {
   position: fixed;

@@ -65,6 +65,7 @@ import {
   takeLaunchPaths,
   openVaultWindow,
   takeWindowVault,
+  desktopUpdateBlocked,
   readImageDataUri,
   fetchRemoteImageDataUri,
   saveImageDataUri,
@@ -111,6 +112,7 @@ import { createTabs } from './tabs.js'
 import { createPaneStrip } from './pane-strip.js'
 import { normVaultPath, rootChanged } from './vault-path.js'
 import { withSaveLock } from './save-guard.js'
+import { reviewWorkspace } from './update-review.js'
 import { createNoteSession, noteText } from './note-session.js'
 import { reviewAndSave } from './note-workflow.js'
 import { copyName, recoverNotes, saveNoteCopy, splitAbs } from './note-dialogs.js'
@@ -128,7 +130,7 @@ import {
   toggleDailyCapture, configureDailyCapture, closeDailyCapture, flushDailyCapture, hasUnsavedDailyCapture,
 } from './daily-capture.js'
 import { openAboutDialog } from './about-dialog.js'
-import { checkForUpdates } from './update-manager.js'
+import { checkForUpdates, setUpdateGuard, isPreparingUpdate } from './update-manager.js'
 import { countWords, statsLabel } from './writing-stats.js'
 import { setIcon } from './icons.js'
 import {
@@ -542,11 +544,12 @@ async function askSavePanes(ids) {
     return true
   }
   const names = dirty.map((id) => baseName(paneCtx(id).rel))
+  const singleMessage = isCanvasPath(paneCtx(dirty[0]).rel) ? 'dlg.unsavedCanvas' : 'dlg.unsavedMsg'
   const choice = await confirm3Dialog({
     title: t('dlg.unsavedTitle'),
     message:
       dirty.length === 1
-        ? t('dlg.unsavedMsg', { name: names[0] })
+        ? t(singleMessage, { name: names[0] })
         : t('dlg.unsavedMulti', { n: dirty.length, names: names.join('、') }),
     confirmLabel: t('common.save'),
     neutralLabel: t('common.dontSave'),
@@ -557,10 +560,7 @@ async function askSavePanes(ids) {
     for (const id of dirty) await savePane(id, true)
     return !dirty.some((id) => paneCtx(id).dirty) // 保存失败（仍脏）则不继续，避免丢改动
   }
-  // 不保存：先给这份内容落一张历史版本快照，再清脏标记。只清标记就走的话，
-  // 编辑器接着要装另一篇文档（新建 EditorState），未保存正文和撤销栈一起没了，
-  // 用户回头只能在空白的文档里重敲（实测 D1：选「不保存」静默丢整篇正文）。
-  // 快照落进 .notelume-backup，检查器「历史版本」里可预览可回滚；弹窗文案已写明这一点。
+  // 普通笔记先保留历史或本机草稿。画布没有这两种恢复途径，需在确认时说明。
   for (const id of dirty) if (!(await abandonDraft(id))) return false
   return !dirty.some((id) => panes.ctx.get(id)?.dirty)
 }
@@ -620,23 +620,33 @@ async function ensurePaneSaved(paneId) {
   return askSavePanes([paneId])
 }
 
+let closing = false
+
+function prepareForUpdate() {
+  return reviewWorkspace({
+    panes, canvas: canvasView, settings: settingsStore,
+    blocked: () => closing || recoveryOpen || document.querySelector('.nl-note-dialog[open], .nl-prompt-overlay'),
+    save: (id, asCopy) => asCopy ? savePaneAs(id) : savePane(id, true),
+  })
+}
+
 // 关闭窗口前若仍有未保存改动，走与切换文档一致的「保存 / 不保存 / 取消」询问。
 // 本版 @tauri-apps/api：handler 会被 await，返回后若未 preventDefault 则框架自动 destroy()，
 // 故取消时 preventDefault 保住窗口，保存/不保存时顺其自然关闭（需 core:window:allow-destroy 权限）。
 function setupCloseGuard() {
-  let closing = false
   try {
     getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (closing || document.querySelector('.nl-note-dialog[open]')) return event.preventDefault()
+        if (closing || isPreparingUpdate() || document.querySelector('.nl-note-dialog[open]')) return event.preventDefault()
         closing = true
         try {
+          if (state.mode === 'canvas') canvasView.commitEdit()
           if (!(await closeDailyCapture()) || !(await ensureSavedBeforeLeave())) return event.preventDefault()
           if (settingsStore && !(await settingsStore.flush())) {
             const err = errText(settingsStore.getLastError())
             if (!(await confirmDialog(t('settings.closeUnsaved', { err })))) return event.preventDefault()
           }
-          if (dirtyPaneIds().length || hasUnsavedDailyCapture()) event.preventDefault()
+          if (dirtyPaneIds().length || hasUnsavedDailyCapture() || (state.mode === 'canvas' && canvasView.busy())) event.preventDefault()
         } catch (e) {
           event.preventDefault()
           await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
@@ -3819,7 +3829,8 @@ async function savePane(paneId, manual = true) {
     if (!manual && ctx.removedFromVault) return false
     try {
       if (isCanvasPath(rel) && paneId === panes.canvasPane) {
-        await canvasView.save()
+        if (manual) canvasView.commitEdit()
+        if (!(await canvasView.save())) return false
         setStatus(manual
           ? t('status.saved', { name: rel, time: timeStr() })
           : t('status.autoSaved', { name: rel, time: timeStr() }))
@@ -5045,6 +5056,7 @@ function menuSpecCtx() {
 }
 
 function onMenuSelect(id) {
+  if (isPreparingUpdate()) return
   if (!id || id === 'nl.noop') return
   if (id.startsWith('recent:')) {
     const e = loadRecents()[Number(id.slice('recent:'.length))]
@@ -5071,7 +5083,7 @@ function onMenuSelect(id) {
 // 同一条绑定的两个入口：窗口内 keydown 分发器与 mac 菜单 accelerator。
 // macOS 通常由菜单吃掉按键，但装配结果不保证一致，故 200ms 内同一命令只执行一次。
 function runViaShortcut(id) {
-  if (document.querySelector('.nl-note-dialog[open]')) return
+  if (isPreparingUpdate() || document.querySelector('.nl-note-dialog[open]')) return
   // 系统预定义项（Cut/Copy/Quit…，id 形如 builtin:*）由原生侧自己处理，不进注册表
   if (!commandRegistry.get(id)) return
   const now = Date.now()
@@ -5290,10 +5302,12 @@ function syncWindowTitle() {
 function setupTrayMenu() {
   if (!IS_MAC || !window.__TAURI_INTERNALS__) return
   listen('notelume://menu-action', (e) => {
+    if (isPreparingUpdate()) return
     if (e.payload === 'new') newScratchFile()
     // 'show' 由 Rust 侧 show()+set_focus() 处理，前端不用动；'quit' 由 Rust 走窗口关闭
   })
   listen('notelume://menu-open', (e) => {
+    if (isPreparingUpdate()) return
     const entry = loadRecents()[Number(e.payload)]
     if (entry) reopenRecent(entry)
   })
@@ -6037,6 +6051,7 @@ function pruneEmptyPanes(data) {
 // 才用当前焦点窗格）。语义与「打开方式」一致——文件在当前窗口开，文件夹另开一个窗口
 // 当知识库打开，当前窗口的库不变。
 async function handleDropTargets(targets, e) {
+  if (isPreparingUpdate()) return
   const list = (targets || []).filter((t) => t && t.path)
   if (!list.length) return
   for (const d of list.filter((t) => t.isDir)) {
@@ -6061,6 +6076,11 @@ async function boot() {
   // 这里把 <html lang> 与静态文案对齐当前语言（默认词条也是中文，重复一遍无副作用）
   document.documentElement.lang = getLocale()
   applyStaticDom(document)
+  if (window.__TAURI_INTERNALS__ && await desktopUpdateBlocked()) {
+    await messageDialog(t('update.updating'), 'info')
+    await getCurrentWindow().destroy()
+    return
+  }
   syncAppWindowTitle()
   syncAppShortcutName()
   // 后端同理：命令错误 / docx 警告 / git 结果 / 托盘菜单按当前语言取词（ui_lang.rs 词表）
@@ -6078,9 +6098,6 @@ async function boot() {
 
       }
     }).catch(() => {})
-  }
-  if (IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) {
-    checkForUpdates().catch(() => {})
   }
   // 应用设置（settings.json）：先读回再装配界面。外观状态（主题 / 颜色 / 字体 /
   // 字号 / 行高 / 自动换行 / 侧栏比例）恢复到上次保存的样子；文件不存在或损坏
@@ -6462,6 +6479,7 @@ async function boot() {
   // Rust 侧的唤起只排队、不带路径：事件叫醒后统一去 takeLaunchPaths 取。
   // 冷启动那次事件没人听也不丢——排着的同一份队列由 handleLaunchArgs 兜走。
   listen('file-opened', () => {
+    if (isPreparingUpdate()) return
     if (!IS_PRIMARY_WINDOW) return // 队列全应用共享：让主窗口取，另开的窗口不抢
     takeLaunchPaths()
       .then((targets) => {
@@ -6503,6 +6521,8 @@ async function boot() {
   bindTreeBgMenu() // 开机即绑：一个文档都没开时右键树区也不漏原生菜单
   setupCloseGuard()
   setupNoteRecovery()
+  setUpdateGuard(prepareForUpdate)
+  if (IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) checkForUpdates().catch(() => {})
 
   // 文件树右键菜单：点击菜单外任意处即关闭
   document.addEventListener('pointerdown', (e) => {

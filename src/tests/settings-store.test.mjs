@@ -32,8 +32,11 @@ async function openPair() {
   return [a, b]
 }
 const [a, b] = await openPair()
+assert.equal(a.hasPendingChanges(), false)
 a.update({ appearance: { theme: 'dark', size: 12 } })
+assert.equal(a.hasPendingChanges(), true)
 await a.flush()
+assert.equal(a.hasPendingChanges(), false)
 b.update({ attachments: { folder: 'media' } })
 await b.flush()
 assert.equal(disk.appearance.theme, 'dark', 'B 改附件目录不能撤销 A 的主题')
@@ -50,6 +53,7 @@ assert.equal(writes.length, count, '没有变化不写盘')
 hold = Promise.withResolvers()
 a.update({ list: [3] })
 const first = a.flush()
+assert.equal(a.hasPendingChanges(), true, '写入在途时不能安装')
 a.update({ list: [4], keep: undefined })
 const second = a.flush()
 hold.resolve()
@@ -60,9 +64,11 @@ assert.ok(!Object.hasOwn(disk, 'keep'))
 fail = true
 a.update({ list: [5] })
 assert.equal(await a.flush(), false)
+assert.equal(a.hasPendingChanges(), true, '写入失败仍有未保存的设置')
 assert.deepEqual(disk.list, [4])
 fail = false
 assert.equal(await a.flush(), true)
+assert.equal(a.hasPendingChanges(), false, '成功重试才能继续安装')
 assert.deepEqual(disk.list, [5])
 
 // 设置面板把稀疏配置补成完整默认值。同一组内两个首次修改也应互不覆盖。

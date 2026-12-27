@@ -1011,7 +1011,11 @@ pub fn start(app: &tauri::AppHandle, state: &ClipServerState, mut cfg: ClipConfi
         use tauri::Emitter;
         let _ = app_for_emit.emit(event, payload);
     });
-    let handle = thread::spawn(move || serve_loop(listener, index, cfg_for_thread, sd, emit));
+    let work = {
+        use tauri::Manager;
+        app.state::<crate::desktop_update::UpdateWork>().inner().clone()
+    };
+    let handle = thread::spawn(move || serve_loop(listener, index, cfg_for_thread, sd, emit, work));
     let mut g = state.0.lock().map_err(|e| e.to_string())?;
     *g = Some(ClipServer { cfg, shutdown, handle: Some(handle) });
     Ok(())
@@ -1068,6 +1072,7 @@ fn serve_loop(
     mut cfg: ClipConfig,
     shutdown: Arc<AtomicBool>,
     emit: EmitFn,
+    work: crate::desktop_update::UpdateWork,
 ) {
     // 端口以实际监听地址为准：起服务时端口可能顺延，/health 报出去的必须和扩展实际连的一致
     cfg.bound_port = listener.local_addr().ok().map(|a| a.port());
@@ -1077,8 +1082,9 @@ fn serve_loop(
                 let index = index.clone();
                 let cfg = cfg.clone();
                 let emit = emit.clone();
+                let work = work.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle_conn(stream, &index, &cfg, &emit) {
+                    if let Err(e) = handle_conn(stream, &index, &cfg, &emit, &work) {
                         eprintln!("NoteLume 剪藏请求处理失败：{e}");
                     }
                 });
@@ -1342,6 +1348,7 @@ fn handle_conn(
     index: &Arc<Mutex<crate::VaultIndex>>,
     cfg: &ClipConfig,
     emit: &EmitFn,
+    work: &crate::desktop_update::UpdateWork,
 ) -> Result<(), String> {
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     stream.set_nodelay(true).ok();
@@ -1370,7 +1377,12 @@ fn handle_conn(
             let has_vault = index.lock().map(|g| !g.vault_root.is_empty()).unwrap_or(false);
             write_response(&mut stream, 200, &health_json(cfg, has_vault))
         }
-        ("POST", "/clip") => handle_clip(&mut stream, index, cfg, &req, emit),
+        ("POST", "/clip") => {
+            let Ok(_active) = work.0.try_read() else {
+                return write_response(&mut stream, 409, &err_json("updating", &crate::ui_msg!("updateBusy")));
+            };
+            handle_clip(&mut stream, index, cfg, &req, emit)
+        }
         _ => write_response(&mut stream, 404, &err_json("not_found", &crate::ui_msg!("clip.notFound"))),
     }
 }
@@ -2110,7 +2122,9 @@ mod tests {
         let idx2 = index.clone();
         let cfg2 = cfg.clone();
         let sd2 = shutdown.clone();
-        thread::spawn(move || serve_loop(listener, idx2, cfg2, sd2, emit));
+        let work = crate::desktop_update::UpdateWork::default();
+        let server_work = work.clone();
+        thread::spawn(move || serve_loop(listener, idx2, cfg2, sd2, emit, server_work));
 
         // 发一个 POST 并读完全部响应（服务端写完即关连接）。extra_headers 是附加头
         // （不带 \r\n），空串表示只带默认头
@@ -2160,7 +2174,13 @@ mod tests {
 
         let body =
             serde_json::json!({"title": "http 测试", "url": "https://e.com/a", "markdown": "正文"}).to_string();
-        // 扩展来源 → 200
+        {
+            let _install = work.0.write().unwrap();
+            let resp = post(&body, "Origin: chrome-extension://abc");
+            assert!(resp.starts_with("HTTP/1.1 409") && resp.contains("updating"), "{resp}");
+            assert!(!root.join("Clippings").exists());
+        }
+        // 更新失败释放独占锁，扩展可在同一服务重试。
         let resp = post(&body, "Origin: chrome-extension://abc");
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"rel\""), "{resp}");

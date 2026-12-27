@@ -46,6 +46,7 @@ export function createCanvasView(deps) {
   let data = { nodes: [], edges: [] }
   let rel = null // 当前画布库内相对路径
   let dirty = false
+  let editVersion = 0
   const view = { tx: 0, ty: 0, k: 1 }
   const selected = new Set()
   let drag = null // 进行中的交互
@@ -246,10 +247,10 @@ export function createCanvasView(deps) {
 
   // —— 脏标记 ——
   function markDirty() {
-    if (!dirty) {
-      dirty = true
-      onDirty && onDirty(true)
-    }
+    editVersion++
+    dirty = true
+    // 保存途中又有新操作时也要重新安排自动保存。
+    onDirty && onDirty(true)
   }
 
   // —— 撤销 / 重做（快照式历史栈，按手势/离散操作粒度入栈）——
@@ -1318,6 +1319,7 @@ export function createCanvasView(deps) {
       edges: Array.isArray(parsed.edges) ? parsed.edges : [],
     }
     rel = path
+    editVersion++
     dirty = false
     onDirty && onDirty(false)
     selected.clear()
@@ -1332,6 +1334,7 @@ export function createCanvasView(deps) {
     closeMenu()
     data = { nodes: [], edges: [] }
     rel = path
+    editVersion++
     dirty = true
     onDirty && onDirty(true)
     selected.clear()
@@ -1347,9 +1350,12 @@ export function createCanvasView(deps) {
 
   async function save() {
     if (!rel) return
+    const version = editVersion
     await writeMdFile(deps.getVaultRoot(), rel, JSON.stringify(data, (k, v) => (k.startsWith('_') ? undefined : v), 2))
+    if (version !== editVersion) return false
     dirty = false
     onDirty && onDirty(false)
+    return true
   }
 
   function isDirty() {
@@ -1372,5 +1378,6 @@ export function createCanvasView(deps) {
   applyView()
   updateHistoryButtons()
   buildMinimap()
-  return { open, newBlank, save, isDirty, currentRel, render, destroy }
+  const busy = () => !!drag || !!editing
+  return { open, newBlank, save, isDirty, currentRel, busy, commitEdit, getVersion: () => editVersion, render, destroy }
 }

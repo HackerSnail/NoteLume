@@ -20,6 +20,7 @@ const SEED = '# {{date}} {{weekday}}\n\n'
 
 let overlay, ta, statusEl, dirLabelEl, discardBtn
 let current = null, timer = null, saving = null, switching = false
+let revision = 0
 const getFmt = () => localStorage.getItem(LS_FMT) || DEFAULT_FMT
 const dirName = (dir) => { const i = Math.max(dir.lastIndexOf('/'), dir.lastIndexOf('\\')); return i < 0 ? dir : (dir.slice(i + 1) || dir) }
 
@@ -101,6 +102,7 @@ async function loadAndShow(dir, fmt) {
     return false
   }
   ta.value = content
+  revision++
   // textarea 把 CRLF / CR 统一显示为 LF。界面基线用来判断是否编辑，原始字节用于冲突检查。
   current = { dir, rel, saved: ta.value, original: content, eol: content.match(/\r\n?|\n/)?.[0] || '\n' }
   discardBtn.hidden = true
@@ -150,6 +152,7 @@ export function flushDailyCapture() {
 }
 
 function onInput() {
+  revision++
   setStatus(t('daily.editing'))
   cancelTimer()
   timer = setTimeout(flushDailyCapture, 800)
@@ -209,4 +212,5 @@ export const toggleDailyCapture = toggle
 export const configureDailyCapture = configure
 export const closeDailyCapture = close
 export const isDailyCaptureOpen = () => !!current
-export const hasUnsavedDailyCapture = () => !!saving || (!!current && ta.value !== current.saved)
+export const dailyCaptureRevision = () => revision
+export const hasUnsavedDailyCapture = () => switching || !!saving || (!!current && ta.value !== current.saved)

@@ -1,13 +1,51 @@
 // tauri-bridge.js —— 封装对 Rust 后端的调用（invoke）与系统对话框
 // 参数命名遵循 Tauri v2 约定：Rust 里 snake_case -> JS 里 camelCase。
 
-import { invoke } from '@tauri-apps/api/core'
+import { invoke as invokeNative, Channel, Resource } from '@tauri-apps/api/core'
 import { open, save, confirm as dialogConfirm, message as dialogMessage } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { t } from './i18n.js'
 import { attachmentLink, base64ToBytes, pastedImageName } from './attachments.js'
 import { IMG_EXTS, isImageRel } from './image-exts.js'
 import { isMdDocName } from './doc-name.js'
+
+// 由本窗口发出的文档、设置、导入导出、Git 等请求都经过这里。安装前不能漏掉在途请求。
+// 更新本身单独调用，不把轮询和检查更新算作写入。
+const pending = new Set()
+let installing = false
+async function invoke(cmd, args) {
+  if (cmd === 'get_index_status') return invokeNative(cmd, args)
+  if (installing) throw new Error(t('update.updating'))
+  const request = invokeNative(cmd, args)
+  pending.add(request)
+  try { return await request }
+  finally { pending.delete(request) }
+}
+
+// 保存收尾会异步刷新历史和 Git 面板。等当前一批及其派生请求结束，超时则留在编辑器。
+export async function waitForDesktopWork(timeout = 1500) {
+  let timer
+  const limit = new Promise(resolve => { timer = setTimeout(() => resolve(false), timeout) })
+  try {
+    while (pending.size) {
+      if (!(await Promise.race([Promise.allSettled([...pending]), limit]))) return false
+    }
+    return true
+  } finally { clearTimeout(timer) }
+}
+
+export const desktopUpdateBlocked = () => invokeNative('desktop_update_blocked')
+export const checkDesktopUpdate = () => invokeNative('check_desktop_update')
+export const releaseDesktopUpdate = (rid) => new Resource(rid).close()
+export const downloadDesktopUpdate = (rid, onProgress) =>
+  invokeNative('download_desktop_update', { rid, progress: new Channel(onProgress) })
+
+export async function installDesktopUpdate(rid) {
+  if (installing || pending.size) throw 'working'
+  installing = true
+  try { await invokeNative('install_desktop_update', { rid }) }
+  finally { installing = false }
+}
 
 /** 打开文件夹选择器，返回选中的知识库根目录（取消返回 null） */
 export async function pickFolder() {

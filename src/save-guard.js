@@ -6,6 +6,7 @@
 // 版本由 editor-view 的 editVersion 提供，main.js 的 savePane 把两者接起来。
 
 const tails = new Map()
+export const hasPendingSaves = () => tails.size > 0
 
 /**
  * 同一把钥匙下的任务串行执行：前一条没结束，后一条连快照都不取，排队等它完成。

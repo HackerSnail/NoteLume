@@ -34,6 +34,7 @@ mod storage_guard;
 mod note_storage;
 mod note_history;
 mod note_recovery;
+mod desktop_update;
 
 // Quarkdown 引擎（JS + Rust 重写）：源 Markdown → 求值展开后的 Markdown + 诊断。
 // 设计与分期见 docs/superpowers/specs/2026-10-25-quarkdown-engine-design.md。
@@ -4826,11 +4827,14 @@ struct WindowVaults(std::sync::Mutex<HashMap<String, String>>);
 /// 新建一个窗口把 path 当知识库打开，返回窗口标签。
 /// 索引与文件监听是应用级单份（IndexState / FsWatcherState），两窗口开两个库时后 boot 的
 /// 那份接管：先开的窗口全文检索/反链会指到后开的库上，直到某个窗口重新扫描自己的库。
-#[tauri::command]
+// WebView2 创建新窗口时需要主事件循环继续处理消息，同步命令在 Windows 上会卡住。
+#[tauri::command(async)]
 fn open_vault_window(window: tauri::WebviewWindow, app: tauri::AppHandle, path: String) -> Result<String, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder};
     static SEQ: AtomicUsize = AtomicUsize::new(2); // 主窗口算第 1 个
+    let work = app.state::<desktop_update::UpdateWork>();
+    let _active = work.0.try_read().map_err(|_| ui_msg!("updateBusy"))?;
     if !Path::new(&path).is_dir() {
         return Err(ui_msg!("badPath"));
     }
@@ -4868,7 +4872,12 @@ fn open_vault_window(window: tauri::WebviewWindow, app: tauri::AppHandle, path: 
     // 拖放通道与主窗口同口径：留着 Tauri 的原生拦截，拖入经 tauri://drag-* 事件递到前端
     // （前端按平台用 probe_external_drop / drop_path_is_dir 补类型，再落 handleDropTargets）。
     // 这个窗口由 Rust 建、不读 tauri.conf.json，默认就是启用，无需显式设置。
-    let win = builder.build().map_err(|e| e.to_string())?;
+    let win = builder.build().map_err(|e| {
+        if let Ok(mut pending) = app.state::<WindowVaults>().0.lock() {
+            pending.remove(&label);
+        }
+        e.to_string()
+    })?;
     let _ = win.set_focus();
     Ok(label)
 }
@@ -4991,7 +5000,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
+        .manage(desktop_update::UpdateWork::default())
         // 应用多开（2026-11-06 起）：不挂 single-instance，第二次启动起独立实例、各开各的库。
         // 已关联文件的路径各实例自己消化（上面的 launch_targets 冷启动路径 + mac 的
         // RunEvent::Opened），不需要进程间转发。普通笔记与设置通过本机文件锁协调写入。
@@ -5015,6 +5024,12 @@ pub fn run() {
         .manage(webclip::ClipServerState::default())
         .manage(fs_watcher::FsWatcherState::default())
         .setup(|app| {
+            use tauri::Manager;
+            let updates = desktop_update::DesktopUpdate::register(app.handle());
+            let blocked = updates.blocked();
+            app.manage(updates);
+            // 安装期间新开的实例只显示提示，不启动剪藏服务或加载可编辑工作区。
+            if blocked { return Ok(()); }
             // 非 macOS：去掉原生标题栏，改由前端 .titlebar 顶替。
             // macOS 保留 Overlay（红黄绿按钮 + 透明标题条），不碰。
             #[cfg(not(target_os = "macos"))]
@@ -5058,6 +5073,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            desktop_update::desktop_update_blocked,
+            desktop_update::check_desktop_update,
+            desktop_update::download_desktop_update,
+            desktop_update::install_desktop_update,
             // P0
             qd_eval,
             md_to_pm_json,

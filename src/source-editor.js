@@ -274,6 +274,7 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
   }
 
   return {
+    isComposing() { return view.compositionStarted },
     setDoc(text) {
       applying = true
       try {

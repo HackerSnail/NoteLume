@@ -101,6 +101,13 @@ macro_rules! ui_err {
 // key 走 camelCase；分段注释仅给人看。占位符名与调用点一一对应。
 
 const TABLE: &[Entry] = &[
+    Entry { key: "updateBusy", texts: [
+        "正在安装更新，请在重启后再试。",
+        "正在安裝更新，請於重新啟動後再試。",
+        "An update is being installed. Try again after restart.",
+        "Une mise à jour est en cours. Réessayez après le redémarrage.",
+        "Ein Update wird installiert. Versuchen Sie es nach dem Neustart erneut.",
+    ]},
     // ---------- 路径与库根校验 ----------
     Entry { key: "pathResolveFailed", texts: [
         "路径解析失败 {path}：{err}",

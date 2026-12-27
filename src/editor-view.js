@@ -1089,6 +1089,7 @@ export function createEditor(opts) {
     },
     // 源码模式：整篇切换 WYSIWYG <-> Markdown 原文（CodeMirror，懒加载）
     isSourceMode() { return sourceMode },
+    isComposing() { return sourceMode ? !!src?.isComposing() : view.composing },
     // 当前块类型（mac「段落」菜单的勾）；源码态可见的是 CodeMirror，无块可言
     activeBlock() { return sourceMode ? null : activeBlockKey(view.state) },
     // 格式按钮条的按下态：有选区看选区内是否含该 mark，光标态看光标处生效 mark

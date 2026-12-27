@@ -115,6 +115,7 @@ export function createSettingsStore(normalizers = {}) {
 
   function flush() {
     clearTimeout(timer)
+    timer = null
     // 上次 drain 可能已经算完差异，但 finally 还没释放 Promise。
     // 本次调用取消了防抖，等待结束后必须再检查当前快照。
     if (inFlight) return inFlight.then((ok) => ok && flush())
@@ -137,5 +138,6 @@ export function createSettingsStore(normalizers = {}) {
     return () => listeners.delete(fn)
   }
 
-  return { load, get: () => doc, update, flush, onChange, getLastError: () => lastError }
+  const hasPendingChanges = () => !!inFlight || timer !== null || !!lastError
+  return { load, get: () => doc, update, flush, onChange, hasPendingChanges, getLastError: () => lastError }
 }
