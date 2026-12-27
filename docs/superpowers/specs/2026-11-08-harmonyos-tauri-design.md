@@ -1,357 +1,333 @@
 # 设计：NoteLume 鸿蒙手机端（HarmonyOS NEXT + 社区移植版 Tauri）
 
-- 状态：设计完成，待 Phase 0 闸口
-- 日期：2026-11-08
-- 范围：HarmonyOS NEXT 手机端首版；OpenHarmony 只作为构建验证目标，不做独立产品
-- 来源：`docs/ROADMAP.md` 移动端之后的鸿蒙分支；2026-11-08 用户指令「再写一个 spec 对于鸿蒙端的，用社区移植版的 tauri」
-- Tauri 基线：社区移植版 `tauri-apps/tauri` 的 `feat/open-harmony` 分支 + `ohrs`，固定 commit，不追浮动分支
-- 最低 API：**API 26.0.0**（原因见 §2.2；API 20 设备只保留降级模式）
-- 一句话：在 HarmonyOS 手机上复用 Android 端的单库锁定、单窗格与编辑内核；平台层换成社区移植版 Tauri + ArkTS/NAPI 文件桥，不把“桌面 Tauri 直接编到鸿蒙”当成既成事实。
+- 初稿 2026-11-08，修订 2026-12-27。关联[路线图 · 批次 H](../../ROADMAP.md)与 [Android 移动端设计](2026-11-08-android-mobile-design.md)。
+- **状态为待 Phase 0 验证**。当前仓库还没有鸿蒙工程，尚未签名安装 HAP，也未验证真机文件访问和市场权限。
+- **首版面向 HarmonyOS NEXT 手机，最低安装版本为 API 26.0.0**。使用独立的社区版 Tauri 工程，ArkWeb 承载现有 JavaScript 编辑器，Rust 负责业务和库访问校验，ArkTS 负责系统能力。
+- **进入移动界面开发的条件**是干净检出可构建、签名真机可完成异步调用、重启后可操作整库、写入失败可恢复。验证顺序与通过标准见第八章。
 
 ## 一、目标与边界
 
-### 1.1 首版必须成立的承诺
+### 1.1 首版目标
 
-1. 用户在手机上选一次笔记文件夹，之后启动直达同一个库；笔记仍是普通 md，系统文件管理器和其他编辑器能打开。
-2. 编辑器与桌面同源。ProseMirror schema、markdown 解析与序列化、GFM 往返规则不改。
-3. 文件树、`[[链接]]`、标签、大纲、全库搜索、反链、AI 问答可用。
-4. 鸿蒙的返回手势、前后台切换、软键盘、安全区按平台重做，不把 Android 的返回键与 inset 逻辑直接搬过来。
-5. 社区移植版 Tauri 只作为运行容器；不修改桌面端的 `tauri` 依赖，不要求官方 Tauri 支持鸿蒙。
+1. 用户选定一个本地文件夹作为笔记库。授权仍有效且目录可访问时，再次启动直接进入该库。锁定只决定应用当前打开哪个库，其他编辑器仍可修改其中的普通 Markdown 文件。
+2. 沿用桌面端的 ProseMirror schema、Markdown 解析与序列化、GFM 往返规则。文件树、双链、标签、大纲、搜索、反链、AI 问答与单篇导出适配单窗格。
+3. 写入失败时保护原文和已持久化的草稿。遇到外部修改、撤权或换库，用户能判断当前文档的归属并选择恢复方式。
+4. 按鸿蒙平台处理返回手势、前后台、软键盘与安全区。社区移植版 Tauri 只用于鸿蒙工程，桌面端保留原有构建方式。
 
 ### 1.2 首版验收判据
 
-- 在 API 26.0.0 手机上选 `Documents/NoteLume`，持久化授权成功；杀进程/重启设备后启动直达，不重新弹选择器。
-- 编辑一篇 1MB md（中文、列表、表格、代码块、图片），HAP 内保存后与桌面版逐字节一致。
-- 200 篇库的文件树、全库搜索、反链、AI 问答可用。
-- 返回手势不丢未保存内容；后台被系统回收后能恢复草稿。
-- `cargo tauri ohos build --ci --target aarch64` 能产出 HAP；签名后的 HAP 能装到真机。
-- 桌面端测试、`npm run build`、`cargo test --lib` 不受影响。
+- 在符合 §2.2 的手机上选择本地 `Documents/NoteLume`，杀进程和整机重启后分别验证无需重选、可遍历两层目录、可安全修改和恢复文件。
+- 对同一份 1 MB 样例执行相同编辑，覆盖中文、列表、表格、代码块与图片引用。与桌面序列化结果逐字节比对。故障、冲突和草稿恢复另按 §9.4 验收。
+- 200 篇库的树、搜索、反链与 AI 问答可用。500 篇库记录遍历与批量读耗时。返回、后台回收和换库不丢已持久化的编辑。
+- 固定工具链可复建 HAP 并在签名真机运行。桌面依赖来源及锁文件不变，前端测试、网页构建、桌面构建和 Rust 回归通过。发布还需通过 §4.8 的分发检查。
 
-### 1.3 明确不做
+### 1.3 首版范围之外
 
-- iOS、Android 的重复实现。Android 已有独立 spec，本文件只写鸿蒙差异与共用约束。
-- OpenHarmony 发行版适配、RK 开发板、车机、手表、TV。首版只验证手机。
-- 把知识库默认放进应用沙箱作为唯一存储。会破坏“零锁定”，只能作为 Phase 0 降级模式。
-- 申请 `MANAGE_EXTERNAL_STORAGE` 式的全盘权限，或依赖 `READ_WRITE_USER_FILE`。后者只面向 PC/2in1 的 IDE/调测工具。
-- 修改官方 Tauri 上游来“顺便支持鸿蒙”。社区移植版固定 fork，出问题在 fork 侧打补丁，不混入桌面依赖。
-- 首版做 Git、网页剪藏、打印、Canvas、知识图谱、插件、语音、模板、每日速记、Word 导入导出、分栏、多窗口。
+- Android 和 iOS 各有独立设计。OpenHarmony 仅供构建验证。平板和 2in1 可做兼容性观察，开发板、车机、手表、电视不列入首版。
+- 不申请全盘访问，不把用户的库自动搬入沙箱。单文件模式、低版本包和沙箱库另行评估，见 §3.2。
+- 不改官方 Tauri 上游，不为鸿蒙替换桌面依赖。首版不做 Git、剪藏、打印、Canvas、知识图谱、插件、语音、模板、每日速记、Word 导入导出、分栏或多窗口。
 
 ## 二、现状与硬约束
 
-### 2.1 可复用的部分
+### 2.1 现有实现与待建部分
 
-与 Android spec 共用：
+以仓库 `b9531fe` 为复审基准。下文描述的是目标行为，Android 设计中约定的移动组件仍需实现或合入。
 
-- `src/editor-view.js`、`src/editor-schema.js`、markdown 往返测试。
-- `src/commands.js`、`src/i18n.js`、`src/appearance-settings.js`、`src/settings-store.js`。
-- `src/tabs.js`、`src/split-pane.js` 的纯逻辑；手机端仍强制单窗格。
-- `src/ai-tasks.js`、`src/ai-agent.js`、`src/ai-panel.js`；Rust 侧 `ai.rs` 的请求与 SSE。
-- `src/site-export.js`、`src/slides-export.js`、`src/plain-export.js` 的生成逻辑。
-- Android spec 里的 `VaultFs` 抽象、单库锁定状态机、移动壳层与底部导航。
-- `src/index.html` 的 SVG 图标表与 `src/icons.js`。
-
-鸿蒙端不重复设计这些，只补平台层和构建链。
-
-### 2.2 鸿蒙文件访问的三个硬事实
-
-这些事实直接决定首版边界，不能按 Android SAF 的经验想当然：
-
-1. **手机选文件夹要 API 26.0.0。** 官方 `DocumentSelectOptions.selectMode` 文档写明：`DocumentSelectMode.FOLDER` 从 API 26.0.0 起才在 Phone 设备支持；此前只有 2in1 设备可用。API 20-25 手机只能选文件，不能选目录。
-2. **`READ_WRITE_DOCUMENTS_DIRECTORY` 不能救手机。** 该权限虽然从 API 12 起是 normal，但“支持设备”只有 PC/2in1 与 Tablet；`READ_WRITE_DOWNLOAD_DIRECTORY` 同样不含 Phone。普通手机应用不能靠它直接读写 `Documents`。
-3. **持久化授权要走 `FILE_ACCESS_PERSIST`。** Picker 返回的是临时授权，退到后台即失效；长期访问必须 `fileShare.persistPermission`，每次启动 `activatePermission`。该权限在 API 12 起级别为 normal，本地调试可直接声明；但**上架 AppGallery 仍需按受限权限 ACL 方式申请**（官方标注 AGC 审核“申请后立即通过”，不等于普通权限自动授予）。
-
-因此首版只有两条可行路线：
-
-- **路线 A（主线）**：API 26.0.0 手机 + `selectMode=FOLDER` + `persistPermission` + `activatePermission`，保留“用户自己的文件夹 + 单库锁定”。
-- **路线 B（降级）**：API 20-25 手机只做“单文件/多文件”模式，或应用沙箱库 + 导入导出。它不满足知识库产品承诺，只作为 Phase 0 兜底，不写成正式首版。
-
-### 2.3 社区移植版 Tauri 的现状
-
-已核实的两个参考：
-
-- `richerfu/tauri-demo`：面向 OpenHarmony/HarmonyOS NEXT 的 Tauri 原型。安装方式是 `cargo install tauri-cli --git https://github.com/tauri-apps/tauri --branch feat/open-harmony` 加 `cargo install ohrs`；构建用 `cargo tauri ohos build`，产物在 `src-tauri/gen/ohos`，未签名 HAP 在 `entry/build/default/outputs/default/entry-default-unsigned.hap`；插件用 `#[cfg(target_env = "ohos")]`，`RustAbility` 转发生命周期。
-- `LeenHawk/tauri-harmony`：Linux AMD64 的 Docker 构建镜像，固定 Tauri runtime 2.11.6、HarmonyOS SDK 6.0.0.858 / API 20、Rust 1.98、`aarch64-unknown-linux-ohos` 与 `x86_64-unknown-linux-ohos`，支持 `cargo tauri ohos build --ci --target aarch64`，自动加载 `tauri.ohos.conf.json`。镜像只保证交叉编译，不保证真机执行、HAP 签名或应用兼容。
-
-结论：
-
-- 社区移植版不是官方支持，版本与 API 组合由 fork/镜像决定；必须固定 commit 与镜像 digest，不能 `latest`。
-- 当前公开镜像停在 API 20，**不满足手机选文件夹**。Phase 0 必须先把 SDK 升到 API 26.0.0，验证 fork 仍能编译；升不上去就不能承诺路线 A。
-- 镜像在 Linux AMD64 上跑；Windows 本机需要 WSL2/Docker 或 Linux 构建机。HAP 签名与真机安装仍要 DevEco Studio。
-- 移植版的能力边界（插件、IPC、WebView、生命周期、文件桥）需要 Phase 0 逐项验收，不能按官方 Tauri 文档推断。
-
-### 2.4 与 Android 不同的平台阻断
-
-| 阻断 | 现状 | 后果 |
+| 范围 | 现有基础 | 鸿蒙端还要做的工作 |
 | --- | --- | --- |
-| Rust 无法直接读 `file://docs/...` | 库内文件是 HarmonyOS 用户文件 URI，不是普通路径；`std::fs` 不适用 | 必须新增 ArkTS/NAPI 文件桥，`VaultFs` 的鸿蒙实现不能复用 `std::fs` |
-| 没有 SAF 的持久化 tree 授权 | 持久化走 `fileShare`，且每次启动要激活 | 单库锁定状态机多一步 `checkPersistentPermission` + `activatePermission` |
-| 文件夹 Picker 版本门槛 | Phone 从 API 26.0.0 才支持 `FOLDER` | API 20 镜像无法直接做首版 |
-| `FILE_ACCESS_PERSIST` 上架要 ACL | 本地调试可声明，商店发布走受限权限审批 | 上架材料要写清文档编辑场景；被驳回就没有持久化锁定 |
-| 桌面依赖没有 OHOS 实现 | `trash`、`git2`、`notify`、`cpal`、Tauri tray/menu、`std::process` 命令 | 与 Android 一样按 `target_env = "ohos"` 收口，不能整套编译 |
-| WebView 是 ArkWeb | 不是 WebView2/Android WebView | CSS `dvh`、safe-area、选择手柄、IME 行为都要真机验证 |
-| 生命周期由 RustAbility 转发 | 社区移植版自己做了一层 Ability | 返回手势与前后台要以 ArkTS 事件为准，不能沿用 Tauri 桌面窗口事件 |
+| 编辑与界面 | `src/editor-view.js`、`editor-schema.js`、`commands.js`、`i18n.js`、外观与设置、标签页逻辑、SVG 图标表和往返测试 | 新增 `src/platform.js` 和 `src/mobile/` 下的单窗格壳层、导航、锁库流程与平台样式 |
+| 文件与索引 | [桌面命令和保存逻辑](../../../src-tauri/src/lib.rs)依赖本地路径 | Android 设计中的 `src-tauri/src/vault_fs.rs` 尚未落地。先验证最小文件桥，再抽取无桌面依赖的 `VaultFs`、路径校验和锁库状态机 |
+| AI 与导出 | `ai-tasks.js`、`ai-agent.js`、`ai-panel.js`、Rust `ai.rs` 的请求和 SSE 逻辑，现有单篇导出生成逻辑 | 适配移动端权限、密钥、TLS、流式取消和 Picker 目标。逐项验证可复用的代码 |
+| 运行容器 | [桌面 Cargo 清单](../../../src-tauri/Cargo.toml)包含托盘、更新、Git、音频和文件监听依赖 | 新建 `src-tauri-ohos/`，单独解析和锁定社区工具链，建立 ArkTS 异步桥 |
+
+### 2.2 手机版本和目录能力
+
+[华为 Picker 文档](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-file-picker)将手机上的 `DocumentSelectMode.FOLDER` 支持起点列为 API 26.0.0。依此设置首版安装下限。构建时和运行时分别检查以下条件。
+
+| 检查项 | 首版要求 |
+| --- | --- |
+| 编译 SDK | 使用包含手机选目录接口的 API 26.0.0 或更高 SDK，记录完整 SDK 版本和构建工具版本 |
+| 目标版本 | 首版按 API 26.0.0 验证 `targetSdkVersion`，记录构建配置与产物实际值。升级后重测授权和生命周期 |
+| 最低安装版本 | `compatibleSdkVersion` 设为对应 API 26.0.0 的版本，按所用 SDK 的合法格式写入并核对打包结果。API 20–25 手机只验证正式包不兼容安装 |
+| 设备能力 | 分别用 `canIUse` 检查 `SystemCapability.FileManagement.UserFileService.FolderSelection` 与 `SystemCapability.FileManagement.AppFileService.FolderAuthorization` |
+| 目录与授权 | 限本地可读写目录。逐项验证临时读写、持久化、激活和目录实际访问。权限声明、用户选择和上架审核分别记录 |
+
+不依赖 `READ_WRITE_DOCUMENTS_DIRECTORY`、`READ_WRITE_DOWNLOAD_DIRECTORY` 或 `READ_WRITE_USER_FILE` 取得手机文件夹访问权。Picker 返回的临时授权只用于本次选择流程，长期访问按 [fileShare 文档](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-fileshare)和 §3.1 处理。
+
+### 2.3 社区移植版的来源
+
+- [richerfu/tauri-demo](https://github.com/richerfu/tauri-demo) 展示了 `tauri-apps/tauri` 的 `feat/open-harmony` 分支、`ohrs`、`cargo tauri ohos` 和 `RustAbility` 的组合，可参考其插件与生命周期接线。
+- [LeenHawk/tauri-harmony](https://github.com/LeenHawk/tauri-harmony) 提供 Linux AMD64 构建环境。复审时的参考配置为 Tauri runtime 2.11.6、Rust 1.98、SDK 6.0.0.858 / API 20。[版本清单](https://github.com/LeenHawk/tauri-harmony/blob/main/tauri-pins.json)指向 `LeenHawk/tauri` 的 `44ae4230ab7ce2f7361a957f50e4fb1df580ce49`。该提交的[工程模板](https://github.com/LeenHawk/tauri/blob/44ae4230ab7ce2f7361a957f50e4fb1df580ce49/crates/tauri-cli/templates/mobile/open-harmony/build-profile.json5)默认 `compatibleSdkVersion` 为 `5.0.0(12)`，生成后须按 §2.2 调整。
+
+Phase 0 从后一套清单验证 API 26 SDK，记录实际可用的整套版本。两份参考工程的分支、CLI、运行时与 ArkTS 包不能按名称混用。目前没有经本项目验证的 API 26 镜像或签名 HAP。
+
+### 2.4 已复现的问题与验证边界
+
+| 本地复审 | 对设计的影响 |
+| --- | --- |
+| Cargo 1.99.0 在最小清单中对同名 `tauri` 按目标分别指定 crates.io 和 Git，`cargo metadata --offline --no-deps` 退出 101 | 清单解析阶段就会失败，改用 §3.3 的独立工程 |
+| 对 arm64 和 x86_64 OHOS 目标执行 `rustc --print cfg`，两者同时具有 `target_env = "ohos"` 和 `target_os = "linux"` | 共享代码的 Linux 桌面分支要显式排除 OHOS |
+| [桌面路径比较](../../../src/vault-path.js)会将 `NoteLume` 和 `notelume` 两个目录 URI 判为同库 | 保留 Picker 原始 URI，单独定义库标识和相对路径规则 |
+| Windows 故障注入将 4096 字节原文直接截断，写 1024 字节后报错，只剩 1024 字节。抽取的桌面 `atomic_write` 在同一实验中保留原文 | 鸿蒙必须另测安全替换、失败回滚与中断恢复，不能据此认定真机已通过 |
 
 ## 三、关键决策
 
-### 3.1 路线 A：API 26 手机 + 文件夹 Picker + 持久化授权
+### 3.1 单库锁定与授权顺序
 
-首版按路线 A 设计，原因是它唯一能同时保住“本地文件夹”和“单库锁定”。
+锁定记录只指向一个已提交的本地目录。`workspace.lockedVault` 保存系统返回的原始 URI，`workspace.lockedVaultName` 仅用于显示。Rust 根据该记录、当次授权状态及会话代次决定哪些库内命令可执行。
 
-- 选库：`DocumentViewPicker(context)`，`DocumentSelectOptions.selectMode = FOLDER`，`maxSelectNumber = 1`；用 `canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')` 先判能力。
-- 授权：选完立即 `fileShare.persistPermission([{uri, operationMode: READ_MODE | WRITE_MODE}])`，把 URI 与显示名存进 `settings.json` 的 `workspace.lockedVault` / `lockedVaultName`。
-- 启动：`fileShare.checkPersistentPermission` 校验；通过后 `activatePermission`，再 `fileIo` 打开目录；不通过就显示「重新授权」，选择器用 `defaultFilePathUri` 指回上次目录。
-- 换库/解除：先保存或关闭当前文档，再 `revokePermission` 旧 URI，切新锁或回引导页；不删文件。
-- 远端/云盘 URI 不支持持久化。用户选到云盘或远端目录时提示改用本地目录；不把“启动直达”写成对所有 provider 生效。
-- 最近打开：只收锁定库内文档，不跨库；与 Android spec 的单库锁定语义一致。
+**首次选择与再次启动**
 
-### 3.2 路线 B 只作为降级，不写成首版
+1. 检查 §2.2 中两项设备能力。使用带 UIAbility 上下文的 `DocumentViewPicker`，设置 `selectMode = DocumentSelectMode.FOLDER` 和 `maxSelectNumber = 1`，不开启多选。`select()` 返回 URI 数组，取消或空结果不改状态。只接受一个实际目录，用 `FileUri.isRemoteUri()` 排除远端 URI，并单独验证存储位置。云盘、来源不明、普通文件或只读目录均不得锁定。
+2. 在临时授权下按 §4.2 解析候选路径并验证读写，不从 URI 字符串推断权限。用原始 URI 和 `READ_MODE | WRITE_MODE` 组成授权策略，等待 `fileShare.persistPermission` 完成。其返回类型是 `Promise<void>`，失败时检查异常中的逐项原因。随后按相同策略调用 `checkPersistentPermission`，返回的布尔数组须非空、长度与请求数相等且每项均为 `true`。任一检查失败都不得继续。
+3. 等待 `activatePermission` 返回的 `Promise<void>` 完成，异常时检查失败策略并中止。激活后重新解析路径，实测列目录和读写。探测使用应用独占创建的临时文件，只清理本次创建的对象。通过后才提交锁定记录并启动扫描。
+4. 冷启动时读取锁定记录，重新检查能力、持久授权和激活结果，再验证根目录可访问。成功后显示该库缓存并后台刷新。未通过时保留记录与草稿，隐藏旧树、标签和索引，按 §5.2 引导恢复。正常启动不重复申请持久授权。
+5. 运行中遇到撤权立即停止相关读写、扫描和 AI 工具调用，作废当前会话。暂时不可用、目录已移走和授权失效分别提示，不能把访问失败当作空库。
 
-如果 Phase 0 发现 API 26 构建链不可用，或者 ACL 审批走不通，按以下顺序降级：
+**更换与解除目录**
 
-1. API 26 平板/2in1 先做文件夹库，手机端只做单文件模式。产品上明确“手机版暂不支持文件夹知识库”。
-2. 如果连单文件模式也要保知识库，退到应用沙箱库 + 手动导入/导出。此时 README 必须写清“笔记不在系统文件管理器可见”，不能宣传零锁定。
-3. 如果两条都不满足，停止鸿蒙首版，不把降级模式包装成完成。
+| 步骤 | 必须满足的条件 | 失败或中断时的处理 |
+| --- | --- | --- |
+| 1. 处理当前工作 | 暂停新编辑和自动保存入队，等待在途写入结束，逐一处理所有脏标签。可保存、保留持久草稿、明确放弃或取消 | 保存或草稿落盘失败时停留原库，取消时恢复原会话。不得强制关闭脏标签 |
+| 2. 验证候选库 | 保留旧库授权，在隔离的候选上下文内完成选择、持久化、检查、激活和读写探测。解除锁定跳过本步 | 取消、只读、远端或探测失败均保留旧锁。只清理本次新取得且不属于当前库的授权 |
+| 3. 提交设置 | 暂停旧库新任务，原子写入新锁或空锁，并将待释放的旧授权一并记入持久记录。以成功写入为切换点 | 提交前失败恢复旧库。进程重启以最后完整提交的记录为准，提交后沿用新锁或空锁 |
+| 4. 切换会话 | 递增会话代次，取消旧库索引、AI 流与工具循环，隔离缓存、历史、最近记录和标签。新库重新加载，解除则回引导页 | 迟到的结果不得更新界面、清草稿或写入新库。加载失败按已提交的库恢复 |
+| 5. 释放旧权限 | 确认旧库已无在途操作，`deactivatePermission` 停用本次访问，`revokePermission` 撤销旧持久授权 | 记录失败项并在下次启动重试。清理前重新核对当前库和授权范围，避免误撤仍在使用的授权 |
 
-降级决策只能由 Phase 0 的实测结果触发，不能在实现中途悄悄换路线。
+同一原始 URI 重新授权时只更新授权状态和会话，保留该库数据，不走撤销旧授权的流程。新旧 URI 不同却可能指向同一目录或父子范围时，先查明撤权影响，无法区分则暂缓清理。对提交前新取得的授权，记录候选状态以便崩溃后核对并清理。换库与解除均不删除用户文件。
 
-### 3.3 社区移植版固定，不混入桌面依赖
+### 3.2 能力不足时的处理
 
-- 在 `src-tauri` 的 `[target.'cfg(target_env = "ohos")'.dependencies]` 里指向固定的 fork commit；桌面目标继续用 crates.io 的 `tauri = "2"`。
-- fork 的 `tauri` / `wry` / `tao` / `cargo-mobile2` / `ability` 版本按 `tauri-pins.json` 的思路整套固定；不单独升某一个 crate。
-- 不使用 `[patch.crates-io]` 全局替换，避免桌面构建被鸿蒙 fork 污染；如果 cargo 无法按目标拆分，改为 `src-tauri-ohos` 独立 crate，复用 `src-tauri/src` 的模块而不是复制代码。
-- 移植版补丁放独立目录或 fork，文档记录来源 commit、镜像 digest、SDK 版本；升级时一次只动一个变量。
-- 构建命令固定为 `cargo tauri ohos build --ci --target aarch64`；开发用 `cargo tauri ohos dev`；HAP 签名在 DevEco Studio 完成。
+- API 20–25 手机无法安装首版正式包。若以后需要单文件、沙箱库或较低安装版本，单独确定包配置、文件可见性和验收矩阵。
+- 达到最低版本但缺少目录能力时，说明缺失项，保留已有锁和草稿。允许在沙箱中继续写草稿或用可用的 Picker 另存，不自动改用其他目录。
+- API 26 工具链、目录授权或安全替换未通过第八章的验证时，暂停整库移植，记录失败环境和复现步骤。市场授权未通过则暂停对应渠道发布。不得把临时访问或单篇打开计为整库通过。
+
+### 3.3 独立 Cargo 工程
+
+- 桌面 `src-tauri/` 保持现有 crates.io 依赖。新增 `src-tauri-ohos/`，拥有独立的 `Cargo.toml`、workspace、`Cargo.lock`、`build.rs`、`tauri-build`、Rust 入口、Tauri 配置、`capabilities/` 和 `gen/ohos/`。
+- 鸿蒙工程不依赖桌面应用整包，不在同一清单按目标切换同名 `tauri` 的来源，不在仓库根做全局 `[patch.crates-io]`。可共享的 Rust 逻辑提取为无桌面插件依赖的模块或独立库。
+- 固定同一套 CLI、`tauri-build`、Tauri runtime、`wry`、`tao`、`cargo-mobile2`、Ability/HAR、`ohrs`、Rust、SDK 和构建镜像 digest。记录实际仓库、提交、包锁和补丁。更新时在独立工程复跑 §9.2。
 
 ### 3.4 包名与签名
 
-- HarmonyOS `bundleName` 至少三段。首版用 `app.notelume.harmony`，与 Android 的 `app.notelume.desktop` 区分；上架前定死，发布后不可改。
-- `versionCode` / `versionName` 与仓库 `0.3.0` 对齐；HAP 版本号在 `AppScope/app.json5` 与 `build-profile.json5` 维护。
-- release 证书、Profile、`keystore` 不入库；CI 只做未签名 HAP，签名走 DevEco 或受控 secrets。
-- 首版不做自动更新；AppGallery 分发。
+首版拟用 `app.notelume.harmony`，发布前确认包名与签名、市场登记一致。`AppScope/app.json5` 的 `versionName` 随项目发布版本，`versionCode` 独立维护为单调递增整数。测试签名、发布签名和市场权限分别验收。首版计划通过 AppGallery 分发，不做应用内自动更新。
 
-### 3.5 UI 复用 Android 移动壳层
+### 3.5 移动界面
 
-- 平台标记新增 `harmony`；`platform.js` 的 `detectPlatform` 识别 ArkWeb UA 或 Tauri 注入的平台字段，写入 `data-tauri-platform="harmony"`。
-- 复用单窗格、顶部栏、底部导航、文件抽屉、检查器/AI 全屏面板、长按动作表、首次锁定引导页。
-- 鸿蒙差异单独放 `src/mobile/harmony.css` 或 `data-tauri-platform="harmony"` 分支，不把 ArkWeb 的补丁写进 Android 样式。
-- 不引入 ArkUI 原生页面重写编辑器；ArkWeb 承载现有前端，ArkTS 只做文件桥、生命周期、返回手势、安全区与签名/权限。
+按 Android 设计共用单窗格、顶部栏、底部导航、文件抽屉、检查器、AI 面板、长按动作表及锁库引导。以原生注入的 `harmony` 平台字段为准，ArkWeb UA 仅作辅助判断。鸿蒙差异放在 `src/mobile/harmony.css` 或平台选择器内。ArkWeb 运行编辑器，ArkTS 处理系统交互。
 
 ## 四、架构
 
-### 4.1 分层
+### 4.1 分层与命令契约
 
-```
-前端（现有模块 + Android 移动壳层）
-        │  Tauri invoke，vaultRoot 仍是字符串（file://docs/...）
-        ▼
-Rust 命令层（src-tauri/src/lib.rs）
-        │  parse_root → Local(PathBuf) | Ohos(uri)
-        ▼
-VaultFs（src-tauri/src/vault_fs.rs）
-   ├─ LocalVaultFs：桌面 std::fs
-   ├─ AndroidVaultFs：Android spec 的 Kotlin 插件
-   └─ OhosVaultFs：ArkTS/NAPI 文件桥
-            │  社区移植版 Tauri 的 OHOS 插件通道
-            ▼
-ArkTS 文件桥（entry/src/main/ets/...）
-   picker + fileIo + fileShare + preferences
+```text
+ArkWeb · 现有编辑器 + 待建移动壳层
+    │ 前端适配层通过 Tauri invoke 传递会话、相对路径和版本
+    ▼
+src-tauri-ohos · Rust 命令入口
+    │ 检查当前锁定库、授权状态、会话代次和路径
+    ▼
+共享 Rust 逻辑 · VaultFs 接口、扫描、索引和保存调度
+    │ OhosVaultFs 通过异步插件通道发起请求
+    ▼
+gen/ohos/entry · ArkTS / N-API
+    ├─ Picker、fileShare、fileUri、fileIo
+    └─ UIAbility 生命周期、窗口和系统交互
 ```
 
-关键点：`VaultFs` 接口与 Android 共用，`VaultRoot` 增加 `Ohos { uri, display_name }`。前端与命令签名不变，文件树、索引、AI 工具、导出继续走同一条链。
+沿用 `scan_vault`、`read_md_file`、`write_md_file` 等业务命令名。鸿蒙适配层扩展参数与返回值，桌面调用保持兼容。下表为拟定的最小契约。
 
-### 4.2 VaultFs 鸿蒙实现
+| 调用 | 输入与结果 |
+| --- | --- |
+| 获取当前库 | Rust 根据已验证的授权签发 `vaultId` 与 `generation`。前端不能用任意 URI 自行指定读写根 |
+| 读取正文 | 传 `vaultId`、`generation`、`rel`，返回同一次读取的正文和磁盘基准 `diskVersion` |
+| 保存正文 | 传上述标识、内容快照、`editVersion` 和 `expectedDiskVersion`，返回已提交的 `diskVersion` 和本次编辑序号，冲突单独返回 |
+| 扫描、索引、批量读、AI 工具、图片与重命名 | 每项操作均绑定库和代次。重命名校验源与目标。切库、撤权或重新激活后，旧请求不能继续提交或污染新状态 |
 
-接口沿用 Android spec 的 `list_all` / `stat` / `read_text` / `read_many` / `write_text` / `create_dir` / `delete` / `rename` / `read_bytes` / `write_bytes`。鸿蒙实现要点：
+Rust 在接收命令、执行排队任务和提交变更前校验当前会话，回调按请求号与代次匹配。选择候选目录和用户显式导出使用各自的短期授权，不提供任意 URI 读写命令。
 
-- 根是用户授权的目录 URI，rel 是相对根的子路径；`normalize_rel` 复用，拒绝 `..`、绝对路径、`file://` 混入。
-- 目录遍历先用 `fileIo.listFile(dirUri)`，再递归；若 ArkTS 的 `listFile` 不接受目录 URI，用 `fileIo.open` + `listFile` 的 fd/path 变体，Phase 0 定版。无论哪种，必须用实测 API，不猜。
-- 读文本：`fileIo.openSync(uri, READ_ONLY)` → `readSync` → UTF-8；写文本：`openSync(uri, WRITE_ONLY | CREATE | TRUNC)` 或 `write` 覆盖。
-- 新建：`fileIo.mkdir`、`fileIo.createStream` / `open` 创文件；重命名：`fileIo.rename`；删除：`fileIo.unlink`（文件）/ `rmdir`（目录）。
-- 二进制：图片走 `fileIo` 读写；插入图片从 `PhotoViewPicker` 或 `DocumentViewPicker` 选择后复制进 `assets/`。
-- 批量读 `read_many`：一次 NAPI 调用读多篇，索引重建用；不能每篇一次跨语言往返。
-- 错误码：`permission_lost` / `not_found` / `exists` / `escape` / `unsupported` / `io` / `too_large`，Rust 映射到 `ui_lang.rs`。
+### 4.2 VaultFs、路径与安全保存
+
+对齐 Android 设计的 `list_all`、`stat`、`read_text`、`read_many`、`write_text`、`create_dir`、`delete`、`rename`、`read_bytes` 和 `write_bytes`。鸿蒙按异步桥实现，读写契约需携带上表的版本信息。
+
+**从授权目录到库内路径**
+
+1. `root_key()` 以 Picker 返回的完整 URI 为依据，保留大小写、百分号编码和路径分隔信息。不套用桌面 `normVaultPath`，不手拼子 URI，也不将 URI 传给 `std::fs` 或 `canonicalize`。
+2. 在临时授权检查、持久授权激活和重启恢复时，按 [FileUri 文档](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-file-fileuri)用 `new fileUri.FileUri(uri).path` 取得本次候选沙箱路径。路径可能随系统变化，不持久化该路径。转换成功仍需实测可访问性。[fileIo.listFile](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-file-fs) 要求应用沙箱路径，没有文件描述符重载。只给它传验证过的路径，无法遍历时停止锁库。
+3. 在 ArkTS 侧把系统枚举结果转换成相对路径 `rel`。仅当递归结果的格式明确带前导 `/` 时在此处去掉该前缀。保留中文、空格、大小写和字面百分号，不重复解码。逐层验证目录、子项和目标父目录仍在授权根内。
+4. Rust 统一校验 `rel`，拒绝绝对路径、盘符、嵌入的 URI、`..`、越界和符号链接跳转。空路径仅允许列根和查询根属性。创建、重命名、恢复与写入前复核真实父目录，无法确认边界就拒绝操作。对用户输入不得先去掉前导斜杠再校验。
+
+**保存协议**
+
+1. **读入基准。** 用原始字节计算内容摘要，记录存在性、长度和可用的修改时间。`Stat.mtime` 精度为秒，`mtimeNs` 可用时保留其 `bigint` 精度，跨 JSON 时使用十进制字符串。时间和长度只用于快速发现变化，不能证明内容相同。新文件基准为“不存在”。
+2. **串行取快照。** 沿用[已有的保存队列与版本检查](../../../src/save-guard.js)思路，以库标识和相对路径为键，手动保存和自动保存共用队列。任务开始时取正文、磁盘基准和编辑序号。重命名、删除与同路径保存互斥。
+3. **准备完整副本。** 优先验证 API 15 起提供的 `fileIo.AtomicFile` 在该授权沙箱路径上是否可用。`startWrite()` 返回写入流，必须等流完成写入并检查错误，之后按结果调用 `finishWrite()` 或 `failWrite()`。备选方案在同目录独占创建唯一临时文件，用按字节写入的接口循环处理短写，零进展视为失败。完整刷新、关闭并检查错误后才能替换。禁止先截断、删除或原地覆盖原文。
+4. **提交前复核。** 再次核对会话和目标文件内容摘要，覆盖同秒等长修改、外部删除、重命名及新文件同名抢占。选择的写入方案须允许复核原文后才提交。遇到冲突暂停自动保存，供用户重载、明确覆盖或取消。要求覆盖时以用户刚确认的版本为新基准，若再次变化则重新询问。新建文件须保证不覆盖已有同名项。
+5. **提交和恢复。** 完整写入并复核通过后才调用 `finishWrite` 或执行已验证的原子替换。提交前失败则按 API 回滚或清理自己的临时文件。提交结果不确定时先重新读取并比对原文、待写内容与草稿，禁止盲目重试。无法证明可安全替换时仅提供只读、草稿和另存，Phase 0 写入项保持未通过。
+6. **确认结果。** 成功后更新同一文档的磁盘基准。只有库、代次、路径和编辑序号都仍匹配时才清除脏标记和对应草稿。写入期间又有编辑时，保留新草稿并更新它的基准，下一次保存使用新基准。
+
+外部应用可能在最后一次复核和文件替换之间写入。内容摘要可以发现复核前的变化，无法消除该时间窗口。记录实际文件系统的原子替换语义，保留备份与恢复入口，不宣称跨应用互斥。
 
 ### 4.3 ArkTS 文件桥
 
-ArkTS 侧只做平台能力，不复制业务：
+优先验证社区移植版的插件通道和 ArkTS / N-API 回调。前端只调用 Rust。Picker 与窗口操作在合适的 UI 上下文执行，目录扫描、批量读写和摘要计算不得阻塞 UI 线程。Rust 发起异步请求后释放回调所需的锁，避免在同一线程同步等待 ArkTS 返回。
 
-| 能力 | API | 说明 |
-| --- | --- | --- |
-| 选文件夹 | `picker.DocumentViewPicker(context)` + `DocumentSelectOptions.selectMode = FOLDER` | 需要 UIAbility context |
-| 能力检查 | `canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')` | 不支持就走降级提示 |
-| 持久化 | `fileShare.persistPermission` | `READ_MODE | WRITE_MODE` |
-| 启动激活 | `fileShare.checkPersistentPermission` / `activatePermission` | 每次启动都要做 |
-| 取消授权 | `fileShare.revokePermission` | 换库/解除时 |
-| 目录/文件 IO | `fileIo.openSync` / `readSync` / `write` / `mkdir` / `rename` / `unlink` / `stat` / `listFile` | 具体签名 Phase 0 实测 |
-| 导出 | `picker.DocumentViewPicker.save` + `fileIo.write` | 单篇 HTML / Markdown |
-| 图片 | PhotoViewPicker 或 DocumentViewPicker（image/*） | 复制进 `assets/` |
-| 打开链接 | `common.UIAbilityContext.startAbility` / `openLink` | 替换 `xdg-open` |
-| 退出 | `UIAbility.terminateSelf` | 返回手势确认后 |
+| 能力 | 系统接口与限制 |
+| --- | --- |
+| 选库与授权 | `DocumentViewPicker`、`canIUse`、`fileShare`，按 §3.1 区分取消、部分失败、停用和撤销 |
+| 目录与文件 | `fileUri` 与 `fileIo`。验证列目录、新建、读取、写入、换名、移动、恢复和清理。批量读按篇数及总字节分批，可取消，按项返回错误 |
+| 图片 | `PhotoViewPicker` 或 `DocumentViewPicker` 选图，验证类型与大小，复制到库内 `assets/`。复制成功后插入引用 |
+| 导出 | `DocumentViewPicker.save` 选择独立目标，传建议文件名、MIME 和内容。取消不修改笔记，也不替换锁定库 |
+| 外部链接 | 通过 `UIAbilityContext.startAbility` 或 `openLink` 交由系统处理，限制可用协议 |
+| 生命周期 | 由 `RustAbility` 和 ArkUI 页面转发，验证请求取消、异常、超时与页面销毁后的回调行为 |
 
-桥接方式按社区移植版的能力选：优先用移植版的 Tauri 插件 + ArkTS/N-API；如果移植版只支持命令级桥，就把文件桥做成一个 OHOS 插件，Rust 通过 `#[cfg(target_env = "ohos")]` 调用，前端仍只调 Rust 命令。不要在前端直接 `import` ArkTS 模块。
+区分 `cancelled`、`permission_lost`、`not_found`、`exists`、`conflict`、`escape`、`unsupported`、`io`、`too_large` 等结果，Rust 映射为可本地化提示。写请求超时或取消后，确认实际提交状态才能放行下一次写入。
 
-### 4.4 Rust 命令改造
+### 4.4 Rust 命令与存储边界
 
-与 Android spec 的改造表基本一致，差异是平台实现：
-
-- `scan_vault` / `read_md_file` / `write_md_file` / `create_*` / `rename_item` / `delete_file` / `backup_*` / `save_image_*` / `export_file` 全部走 `OhosVaultFs`。
-- `rebuild_index` 去掉 `fs::canonicalize`，`root_key()` 对鸿蒙返回 URI；正文 `read_many` 分批。
-- `delete_file` 不走桌面 `trash`；回收站放在库根 `.notelume-trash/`，用 `fileIo.rename` 移入；provider 不支持时回可读错误。
-- `start_vault_watcher` / `stop_vault_watcher` 鸿蒙回 `unsupported`；外部改动靠保存前 `stat` 与回前台刷新。
-- `git_*`、`webclip`、`voice`、`print`、`build_site_graph`、`copy_vault_assets`、`docx_*`、插件、托盘、原生菜单按 `cfg(target_env = "ohos")` 关掉或注册 stub。
-- `open_external_url` / `open_url` 走 ArkTS `startAbility` / `openLink`，不允许落到 `xdg-open`。
-- `save_image_from_data_uri` / `export_file` 改成“建议文件名 + MIME + 内容”，由 ArkTS `DocumentViewPicker.save` 选目标。
-- `qd_eval` 纯文本可用；`include` / `read` / `listfiles` 等文件类函数在鸿蒙降级；`qdDocDir` / `qdLibsDir` 不拼 URI。
+- `scan_vault`、`read_md_file`、`write_md_file`、`create_*`、`rename_item`、`delete_file`、双链解析、索引、AI 工具及库内图片读写统一经过 `OhosVaultFs`。`rebuild_index` 用 `root_key()` 与 `read_many`。
+- `delete_file` 只移入库内回收站。沙箱备份、设置与草稿由独立的应用存储管理。`export_file` 使用 Picker 返回的单次目标授权。
+- 文件监听、`reveal_in_folder` 及桌面专用命令不向移动界面开放。共享调用确需回退时返回 `unsupported`。`open_external_url` 和 `open_url` 走 ArkTS。
+- `qd_eval` 仅开放纯文本计算。禁用 `include`、`read`、`listfiles` 等文件函数，不用 `qdDocDir` 或 `qdLibsDir` 拼接 URI。
 
 ### 4.5 构建与依赖门控
 
-`src-tauri/Cargo.toml`：
+| 依赖或能力 | 鸿蒙工程的选择 |
+| --- | --- |
+| Tauri 及插件 | 使用 §3.3 的锁定清单。核对 CLI 与 runtime 各自的版本和源码提交。按需验证剪贴板、对话框和打开链接，缺少插件时使用 ArkTS 接口 |
+| 桌面专用依赖 | 不引入桌面托盘、原生菜单、更新、进程插件、`git2`、`trash`、`notify`、`cpal` 和 Windows 语音模块，不注册桌面窗口、拖放、剪藏与打印入口 |
+| Rust 共享模块 | 只引入实际需要的解析、序列化、摘要、索引等代码。核对其传递依赖和 feature，避免通过共享库带入桌面运行时 |
+| AI 传输 | 验证 `reqwest` 与 rustls + ring 的 OHOS 交叉编译、证书校验和 SSE。若需改用 OpenSSL，要验证目标架构库及信任根，不能关闭证书验证 |
 
-| 依赖 | 桌面 | 鸿蒙首版 | 动作 |
-| --- | --- | --- | --- |
-| `tauri` | crates.io 2.x | 社区 fork 固定 commit | 目标依赖拆开；不全局 patch |
-| `trash` | 用 | 不用 | 仅非 OHOS；鸿蒙走回收站 |
-| `git2` | 用 | 不用 | 仅桌面；鸿蒙 stub |
-| `notify` | 用 | 不用 | 监听命令回 unsupported |
-| `reqwest` | native-tls | 先验证 rustls+ring；不行用镜像里的 OpenSSL | Phase 0 定 |
-| `cpal` / `windows` | Windows 语音 | 不用 | 语音整块隐藏 |
-| `tray-icon` feature | 桌面 | 桌面内部才引入 | 鸿蒙不创建托盘 |
-| 纯 Rust 库（zip / roxmltree / sha2 / docx-rs） | 用 | 可留 | docx 首版隐藏 |
-
-编译收口：
-
-- `#[cfg(target_env = "ohos")]`，不是 `target_os = "ohos"`。社区移植版的插件示例用 `target_env`。
-- Rust 目标 `aarch64-unknown-linux-ohos` 与 `x86_64-unknown-linux-ohos`；发布至少 arm64，x86_64 供模拟器。
-- `set_decorations`、托盘、mac 菜单、`open_vault_window`、`take_launch_paths`、桌面拖放、剪藏 HTTP 服务全部按目标排除。
-- `reveal_in_folder` 鸿蒙回 unsupported；`delete_file` 不实例化 `trash`。
-- 如果 fork 的 Tauri 不兼容某个插件（dialog / clipboard / opener），先降级为 ArkTS 能力，不把插件强行塞进 HAP。
+真机目标为 `aarch64-unknown-linux-ohos`，模拟器可用 `x86_64-unknown-linux-ohos`。共享代码用 `cfg(target_env = "ohos")` 判断鸿蒙。Linux 桌面专有代码用 `cfg(all(target_os = "linux", not(target_env = "ohos")))` 或等价的桌面 feature 隔离。
 
 ### 4.6 构建链与签名
 
-- 构建机：Linux AMD64 Docker / WSL2。Windows 本机用 DevEco Studio 做签名与真机安装。
-- 镜像：固定 digest，记录 Tauri runtime 版本、SDK 版本、Rust 版本；不直接使用 `latest`。
-- 命令：`cargo tauri ohos init` 生成 `src-tauri/gen/ohos`；`cargo tauri ohos build --ci --target aarch64`；HAP 产物在 `entry/build/default/outputs/default/`。
-- 签名：`build-profile.json5` 的 `signingConfigs` 由 DevEco 生成；证书/Profile 不入库。CI 只出未签名 HAP，签名由发布机完成。
-- 版本：`AppScope/app.json5` 的 `versionCode` / `versionName` 与根 `package.json` / `Cargo.toml` 同步。
-- 产物检查：`unzip -l` 确认 `libnotelume_lib.so`、`module.json`、`ets/modules.abc` 在 HAP 内；安装前检查 ABI。
+1. 在 Linux AMD64 构建机或 WSL2 / Docker 中固定镜像 digest、SDK 和 §3.3 的版本清单。先用主机 Node 构建前端，再按工具链要求切换 Hvigor 使用的 Node。分别记录 Rust 目标及编译器、链接器和 SDK 路径。
+2. 在 `src-tauri-ohos/` 内使用固定版 CLI。首次初始化执行 `cargo tauri ohos init`，目标为 `src-tauri-ohos/gen/ohos/`。验证 CLI 发现本工程的 `tauri.conf.json`、`tauri.ohos.conf.json`、前端产物和权限配置。若误选桌面目录，先修正工程定位再继续。
+3. 按 §2.2 校验生成的 `build-profile.json5`。显式写入并检查 §3.4 的应用版本，不能依赖 CLI 自动同步。用 `cargo tauri ohos build --ci --target aarch64` 构建，开发调试另验 `cargo tauri ohos dev`。已入库的桥接源码不能依赖每次重新初始化来恢复。
+4. CI 保留未签名 HAP，核对 `gen/ohos/entry/build/default/outputs/default/` 下实际产物。解包检查 `module.json`、`ets/modules.abc` 和对应 ABI 下的 `.so`，按鸿蒙 `[lib].name`、ArkTS `moduleName` 及实际加载结果核对库名。
+5. 通过 DevEco Studio 或受控签名环境签名。在真机安装、冷启动并完成异步往返后才算通过运行验证。签名配置中的本机路径、口令、证书、Profile 和密钥不入库。
 
 ### 4.7 生命周期、返回手势与安全区
 
-- 社区移植版的 `RustAbility` 会转发生命周期；ArkTS 侧再补 `onBackPress`、`onForeground`、`onBackground`。
-- 返回手势优先级与 Android 相同：关闭最上层菜单/动作表 → 关闭抽屉/面板 → 停止 AI 流 → 脏文档询问 → `terminateSelf`。
-- 前后台：`onBackground` flush 自动保存、取消 AI 请求、持久化标签与滚动位置；`onForeground` 超过 30 秒重扫清单。
-- 安全区：ArkTS 用 `window.getWindowAvoidArea` 取状态栏/导航条/键盘高度，注入 CSS 变量 `--nl-safe-top` / `--nl-safe-bottom` / `--nl-kb-h`；不假设 ArkWeb 自动提供 `env(safe-area-inset-*)`。
-- 键盘：监听 `keyboardHeightChange`，同步 `--nl-kb-h`；编辑区底部 padding 与底部导航隐藏由该变量驱动。
-- 返回手势与系统侧滑冲突：只在应用内可关闭层存在时拦截；根页面不拦截，避免用户无法退出。
+- **编辑期间**按 §4.9 持续写入沙箱草稿。合并短时间内的重复写入，按编辑序号串行更新。草稿失败时显示未持久化状态并允许重试或另存。
+- **退到后台**时，[UIAbility](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-uiability) 的 `onBackground(): void` 是同步回调。只发起补写草稿、保存标签和滚动位置、取消 AI 的请求。不能依赖它等待异步保存完成，也不能因已发出请求而清脏。
+- **回到前台**时先验证当前库授权和目录。离开超过 30 秒再重扫清单。无论离开多久，写入前仍按 §4.2 检查冲突。进程重建时先按 §3.1 验证授权，再按 §4.9 恢复文档。
+- **返回手势**先由 ArkUI 页面 `onBackPress` 处理最上层动作表、抽屉或面板，再处理活动 AI 请求与需要确认的文档关闭。每次只处理一层，依据页面当前状态同步决定是否拦截。根页交还系统。UIAbility 的 `onBackPressed()` 返回 `true` 时退到后台，`false` 时销毁。首版目标版本的默认行为是退后台，需核对 `RustAbility` 转发顺序，避免重复消费或强制销毁。
+- **窗口与键盘**通过 `window.getWindowAvoidArea` 和 `keyboardHeightChange` 获取状态栏、导航条、键盘遮挡范围，转换为 CSS 像素后注入 `--nl-safe-top`、`--nl-safe-bottom` 和 `--nl-kb-h`。验证旋转、浮动键盘、编辑区滚动和导航隐藏，避免与 ArkWeb 已有的视口缩放重复补偿。
 
-### 4.8 权限与上架
+### 4.8 权限、发布与 AI 数据流
 
-`module.json5`：
+`module.json5` 只声明本期需要的 `ohos.permission.FILE_ACCESS_PERSIST` 和 `ohos.permission.INTERNET`，不申请录音或全盘访问。持久授权分三项留证。
 
-- `ohos.permission.INTERNET`：AI、联网资源。
-- `ohos.permission.FILE_ACCESS_PERSIST`：持久化授权。本地调试 API 12+ 可直接声明；AppGallery 发布按 ACL 受限权限申请，场景写“文档编辑类应用长期访问用户选择的笔记目录”。
-- 不申请 `READ_WRITE_DOCUMENTS_DIRECTORY`、`READ_WRITE_DOWNLOAD_DIRECTORY`、`READ_WRITE_USER_FILE`。前两者不含 Phone，后者仅 PC/2in1 调测工具。
-- 不申请 `RECORD_AUDIO`；首版不做语音。
-- 隐私声明写清：文件只在本机读写；AI 请求会把选中文本发给用户配置的服务商；API Key 存应用沙箱。
+| 检查 | 通过依据 |
+| --- | --- |
+| 工程声明 | 检查构建配置和打包后的权限清单，明确只访问用户选定的本地笔记目录 |
+| 签名真机 | Picker 实际授权、持久化结果、冷启动与整机重启后的重新激活和读写记录 |
+| 市场分发 | Phase 0 核对目标发行渠道的 AppGallery Connect（AGC）及 ACL 要求，准备长期编辑场景和权限用途说明。发布前按实际要求取得审批结果并用发布签名复验 |
 
-`FILE_ACCESS_PERSIST` 是本项目的上架闸口：如果 AGC 驳回，路线 A 的“启动直达”不成立，只能每次 Picker 重新授权或降级到单文件模式。Phase 0 必须把 ACL 申请材料准备好，不能等实现完再试。该权限是 system_grant，不是运行时弹窗授权；用户不会在应用内看到“允许访问文件”的授权框，能否持久化取决于声明与 ACL 审批。
+**AI 由用户配置并启用。** 首次启用和设置页显示服务商、实际目标主机、哪些内容会离开设备及相应的上下文开关。数据范围与截断上限沿用现有[数据流向说明与测试](../../../src/tests/ai-data-flow.test.mjs)，使用实际常量生成。
+
+- [Ask](../../../src/ai-panel.js) 会发送问题及所带历史和附图。按启用的功能还可能发送选区、当前文档片段和全库检索命中的相关笔记。无选区时仍可能有文档上下文。 若保留现有本机技能选择入口，Ask 和 Agent 还会携带用户勾选的 `SKILL.md` 全文，发送前须列出所选技能。
+- [Agent 工具](../../../src/main.js)可检索、列出和读取当前授权库中的其他笔记、标签与路径。[工具结果](../../../src/ai-agent.js)可能随下一轮请求发送。关闭库上下文时，同时禁用相关检索注入与工具，关闭文档上下文时也须限制读取当前文档的工具。
+- 收紧上下文范围或切换服务商时，避免旧历史和工具结果绕过新设置。停止、撤权、换库或退后台时取消流和后续工具调用，丢弃迟到的结果。旧库会话、附件与检索结果不得带入新库。已发出的数据无法通过取消请求收回。
+- 鸿蒙端计划用应用侧安全存储保管 API Key，由原生请求层取用。普通设置、草稿、日志和诊断记录不得含明文密钥。§9.4 用模拟服务核对实际请求范围。
 
 ### 4.9 数据与缓存
 
-- `settings.json`：应用沙箱 `filesDir`，由 Rust 读写；`workspace.lockedVault` 存目录 URI，`lockedVaultName` 存显示名。
-- 清单缓存：应用沙箱 `cache/manifest/<uri-hash>.json`；内容含 rel、name、isDir、size、mtime；启动先读缓存，再后台刷新。
-- 索引缓存：`cache/index/<uri-hash>.json`；只加速，不进入知识库。
-- 备份：`filesDir/backups/<uri-hash>/<sha256(rel)>/`，保留 20 份 / 7 天；不写库内隐藏目录，避免每次备份都走跨语言 IO。
-- 草稿：`filesDir/scratch`；未锁定库时可新建草稿，保存时要求先选库或导出。
-- 回收站：库内 `.notelume-trash/`；`scan_vault` 跳过 `.` 开头目录；恢复回原 rel，同名追加 `-2`。
+| 数据 | 位置与生命周期 |
+| --- | --- |
+| 设置与授权记录 | 应用沙箱 `filesDir/settings.json`，原子更新。原始 URI 仅用于授权与标识，缓存按该 URI 的摘要分库 |
+| 清单与索引 | `cache/manifest/<vaultId>.json` 和 `cache/index/<vaultId>.json`。清单含 `rel`、名称、目录标志、大小与时间。只在授权验证后读取，可清除重建 |
+| 备份 | `filesDir/backups/<vaultId>/<sha256(rel)>/`，每篇最多保留 20 份且不超过 7 天。独立于可清除缓存和草稿 |
+| 已锁库草稿 | `filesDir/drafts/<vaultId>/<sha256(rel)>/`，保存库标识、相对路径、原文基准、编辑序号、正文与时间。原子写入并拒绝旧序号覆盖新草稿 |
+| 未锁库草稿 | `filesDir/scratch/`，以独立文档 ID 保存。用户明确选库或另存后才能写到沙箱以外 |
+| 回收站 | 库内 `.notelume-trash/`。移动时保留原相对路径和删除时间，扫描与索引跳过隐藏目录和内部临时文件。恢复遇同名提示改名，如追加 `-2`。移入失败保留原件，不自动永久删除 |
+
+重启后比较草稿、原文基准和当前文件。若内容已相同，核实提交后清理对应草稿。若原文未变，提供恢复到编辑器的选项。原文已变、消失或提交结果未知时提供对比、另存或保留草稿。未获原库授权时只允许重新授权或由用户明确选择导出草稿，不自动覆盖原件。
 
 ## 五、界面与交互
 
 ### 5.1 平台标记与壳层
 
-- `platform.js` 识别 `harmony`，写 `data-tauri-platform="harmony"` 与 `data-form-factor`。
-- 手机沿用 Android 的单列壳层：顶部栏（☰、文件名、＋、⋯）、标签胶囊、格式条、编辑区、底部四入口（文件 / 大纲 / AI / 更多）。
-- 侧栏、检查器、AI 面板是覆盖层；文件抽屉顶部显示“库名 + 锁图标”。
-- 平板 640-1023dp 侧栏常驻；≥ 1024dp 按桌面断点，但首版仍不做分栏。
-- 桌面工具栏、窗口按钮、菜单条、字数统计、自动保存勾选在鸿蒙不显示。
+- 在待建的 `platform.js` 中识别 `harmony`，写入 `data-tauri-platform="harmony"` 与 `data-form-factor`。
+- 手机按单列布局，依次为顶部栏（菜单、文件名、新建、更多）、标签胶囊、格式条、编辑区、底部四入口（文件 / 大纲 / AI / 更多）。
+- 侧栏、检查器和 AI 面板作为覆盖层。文件抽屉顶部显示库名与锁图标。锁图标只表示当前固定目录。
+- 宽屏预留 640–1023 dp 的常驻侧栏和 1024 dp 以上的布局适配，平板不作为手机首版通过条件。
+- 隐藏桌面工具栏、窗口按钮、菜单条、字数统计和自动保存勾选。保留保存状态、冲突、草稿失败和重试入口。
 
 ### 5.2 首次启动与锁定目录
 
-复用 Android `5.13` 的引导页，文案改成鸿蒙说法：
-
-```
-选择一个文件夹作为笔记库
-笔记仍是普通 md，文件管理器和桌面版都能打开
-首次选一次，之后启动直接进入
+```text
+选择一个本地文件夹作为笔记库
+笔记仍是普通 Markdown 文件，其他编辑器也能打开
+只要授权有效且目录可用，下次启动就会直接进入
 [ 选择笔记文件夹 ]   [ 稍后再说 ]
 ```
 
-- API 26 以下设备显示“此设备不支持文件夹知识库”，给“单文件模式 / 稍后再说”，不假装能选目录。
-- 授权失败页显示库名 + 「重新授权」；`defaultFilePathUri` 指回原 URI。
-- 设置页「知识库目录」：显示库名、URI 截断、锁定时间；更换 / 解除都要先保存当前文档。
-- 锁图标用 SVG sprite 的 `i-lock` / `i-unlock`；不引入 emoji。
+- 「稍后再说」允许新建沙箱草稿。支持安装但缺少文件夹选择或授权能力时，说明原因，提供保留草稿和可用的另存入口。低于安装下限的设备见 §3.2。
+- 授权失效页显示库名和「重新授权」。在系统支持时以 `defaultFilePathUri` 提示上次位置。选回原目录后重新验证，若改选其他目录则要求确认换库。目录暂时不可用时提供重试。
+- 设置页「知识库目录」显示库名、截断 URI 和锁定时间。更换与解除均按 §3.1 处理全部脏标签与在途写入。提示解除只取消应用关联，用户文件仍在原处。
+- 使用 SVG 图标 `i-lock` 与 `i-unlock`，补充无障碍名称。
 
 ### 5.3 文件树与编辑器
 
-- 文件树行高 44dp，单击打开，长按动作表；顶部固定“库名 + 锁图标”与搜索框。
-- 文件树底部只留「刷新」；更换目录在设置页，不在文件树里误触。
-- 编辑器左右 padding 16px，字号 16px，行高 1.75；代码块/表格横向滚动；行号在手机上隐藏。
-- 格式条 44dp，左侧 `＋` 插入块；图片从系统 Picker 选择后复制进 `assets/`。
-- 选区工具条保留加粗 / 斜体 / 链接 / 高亮 / AI；其余进“更多”。
-- 源码模式保留，入口在“更多”；软键盘下不自动切换。
+- 文件树行高 44 dp，轻触打开，长按弹出动作表。顶部固定库名、锁图标和搜索框，底部只留「刷新」，换库入口放在设置页。
+- 编辑器左右内边距 16 px，字号 16 px，行高 1.75。代码块、表格可横向滚动，手机隐藏行号。
+- 格式条高 44 dp，左侧「＋」插入块。图片经系统 Picker 选择后复制进 `assets/`。
+- 选区工具条保留加粗、斜体、链接、高亮与 AI，其余放入「更多」。源码模式也在「更多」，软键盘弹出时不自动切换。
 
-### 5.4 菜单、长按、AI
+### 5.4 菜单、长按与 AI
 
-- 现有 `.cv-menu` 在手机上改底部动作表；长按文件、标签、图片、表格触发；编辑器正文保留系统文本选择菜单，不挂长按。
-- 悬浮预览关闭；点 `[[链接]]` 直接跳转，长按出“打开 / 复制链接 / 新建”动作表。
-- AI 面板全屏，输入卡固定在键盘上方；麦克风隐藏；停止、清空、设置保留。
-- AI 流式回答在 `onBackground` 取消，半截回答按现有规则保留。
-- 导出单篇 HTML / Markdown / 幻灯片 HTML；保存用 `DocumentViewPicker.save`。
+- 将 `.cv-menu` 适配为底部动作表，长按文件、标签、图片或表格可触发。正文保留系统文本选择菜单。
+- 关闭悬浮预览。点 `[[链接]]` 直接跳转，长按可打开、复制链接或新建。
+- AI 面板全屏，输入卡固定在键盘上方。隐藏麦克风，保留停止、清空与设置。后台取消时，已收到的回答仅留在原会话。
+- 支持单篇 HTML、Markdown 和幻灯片 HTML 导出，由 `DocumentViewPicker.save` 选择目标。
 
 ### 5.5 鸿蒙视觉差异
 
-- 字体栈优先 `HarmonyOS Sans`，回退系统无衬线；不强制下载字体。
-- 圆角、阴影、动效按 ArkWeb 实际渲染调，不照搬桌面 Windows 的 1px 边框。
-- 暗色主题用现有 CSS 变量；状态栏图标颜色由 ArkTS 窗口配置，不用 CSS 伪造。
-- 安全区与键盘高度由 ArkTS 注入 CSS 变量；ArkWeb 的 `env()` 只在真机验证通过后作为增强。
+- 字体栈优先 `HarmonyOS Sans`，回退系统无衬线，不强制下载字体。
+- 圆角、阴影、动效按 ArkWeb 实际渲染调整。暗色主题沿用现有 CSS 变量，状态栏图标颜色由 ArkTS 窗口配置。
+- 安全区与键盘高度按 §4.7 注入，ArkWeb 的 `env()` 在真机验证后再作为增强。
 
 ## 六、文件与数据语义
 
 | 操作 | 鸿蒙首版语义 |
 | --- | --- |
-| 首次锁定 | 引导页 → `DocumentViewPicker` FOLDER → `persistPermission` → 写 `lockedVault` → `scan_vault` / 索引 / 恢复标签 |
-| 启动直达 | `checkPersistentPermission` → `activatePermission` → 读清单缓存 → 后台刷新；不弹选择器 |
-| 授权失效 | 保留锁 URI；显示重新授权；选回同一目录恢复；选别的目录先确认换锁 |
-| 更换目录 | 设置页入口；保存/关闭当前文档 → `revokePermission` 旧 URI → 切新锁 → 重建索引与标签 |
-| 解除锁定 | 保存/关闭当前文档 → `revokePermission` → 清空标签与索引缓存 → 回引导页；不删文件 |
-| 最近打开 | 只收锁定库内文档；不跨库 |
-| 外部修改 | 无监听；保存前 `stat` 比 mtime；冲突三选一；回前台超 30 秒重扫 |
-| 删除 | 移入库内 `.notelume-trash/`；失败弹永久删除确认 |
-| 备份 | 应用沙箱，20 份 / 7 天；不写库内 |
-| 草稿 | 未锁定库时落 `filesDir/scratch`；保存时要求选库或导出 |
-| 导出 | 单篇 HTML / Markdown / 幻灯片 HTML；用户选目标位置 |
-| 图片 | Picker → `assets/`；显示仍用 data URI |
-| 分享 | 首版不做；Phase 5 接系统分享 |
+| 首次锁定 | 检查两项能力 → 选本地目录 → 核对临时读写 → 持久化、逐项检查、激活 → 验证目录读写 → 提交设置 → 扫描 |
+| 启动直达 | 检查持久授权和激活结果，确认目录可用后再读本库缓存并刷新 |
+| 授权失效 | 停止库操作，隐藏旧缓存，保留锁记录与草稿。重授权时先核对目录身份 |
+| 更换目录 | 处理所有脏标签与在途写入 → 保留旧授权，验证新库 → 原子提交 → 切换会话 → 释放旧授权 |
+| 解除锁定 | 完成同样的保存确认，提交空锁并隔离旧会话，再释放旧授权。回到引导页，保留文件 |
+| 最近打开 | 只展示当前已授权库内的记录。换库后隔离标签、索引、历史和 AI 会话 |
+| 保存与外部修改 | 无文件监听。按 §4.2 逐文件排队、复核磁盘基准并安全替换。冲突时重载、确认覆盖或取消 |
+| 删除与恢复 | 移入库内回收站，失败时原件留在原处。恢复同名项先确认新名称。清空回收站须单独确认 |
+| 备份与草稿 | 按 §4.9 分库存放，已锁库的编辑和未锁库的新稿都在编辑期间持久化 |
+| 导出与图片 | 用户另选单篇导出目标。插图复制进 `assets/`，展示时可用 data URI |
+| 分享 | 首版不做系统分享接收，后续单独验证 Want 与单文件授权 |
 
 ## 七、能力矩阵
 
+Android 和 HarmonyOS 两列为设计目标，移动端的实现与真机状态以各自验收记录为准。
+
 | 能力 | 桌面 | Android | HarmonyOS 首版 |
 | --- | --- | --- | --- |
-| 知识库文件夹 | 原生目录 | SAF tree | API 26 手机 Picker FOLDER + 持久化授权 |
-| 单库锁定 | 无 | 有 | 有，且每次启动要激活持久化权限 |
+| 知识库文件夹 | 原生目录 | SAF tree | API 26.0.0 起，本地目录须通过选择、授权与读写验证 |
+| 单库锁定 | 无 | 有 | 每次启动检查并激活，失效后重新授权 |
 | 文件监听 | `notify` | 无 | 无 |
-| 单文件打开 | 有 | Phase 5 | Phase 5 / 降级模式 |
+| 单文件打开 | 有 | Phase 5 | 首版不提供独立单文件模式 |
 | 标签页 | 多窗格 | 单窗格 | 单窗格 |
 | 分栏 | 有 | 无 | 无 |
 | WYSIWYG / 源码 | 有 | 有 | 有 |
 | 大纲 / 标签 / 属性 / 反链 | 有 | 有 | 有 |
 | 全库搜索 | 有 | 有 | 有 |
-| 双链 / 悬停预览 | 有 | 跳转保留，预览关闭 | 同 Android |
+| 双链 / 悬停预览 | 有 | 跳转保留，预览关闭 | 保留跳转，关闭悬停预览 |
 | 右键 / 长按 | 右键 | 长按动作表 | 长按动作表 |
 | 快捷键 | 有 | 外接键盘 | 外接键盘 |
-| 拖放打开 | 有 | 无 | 无；用系统分享/Intent |
+| 拖放打开 | 有 | 无 | 无，系统分享另行评估 |
 | 多窗口 | 有 | 无 | 无 |
-| AI Ask / Agent | 有 | 有 | 有；TLS Phase 0 定 |
+| AI Ask / Agent | 有 | 有 | 按 §4.8 限制上下文，Phase 0 验证 TLS |
 | 语音 | Windows/浏览器 | 无 | 无 |
 | 图片插入/查看 | 有 | 有 | 有 |
 | 单篇导出 | 有 | 有 | 有 |
@@ -365,133 +341,118 @@ ArkTS 侧只做平台能力，不复制业务：
 
 ## 八、实施阶段
 
-### Phase 0：工具链与权限闸口（必须先做）
+### Phase 0　工具链、目录与数据安全验证
 
-1. 用固定 digest 的 Linux AMD64 镜像起构建环境；确认 `cargo tauri ohos init` 生成 `src-tauri/gen/ohos`。
-2. 把 SDK 从镜像默认的 API 20 升到 API 26.0.0；验证 Tauri fork、`ohrs`、`cargo tauri ohos build` 仍能编译。升不上去就触发 §3.2 降级决策。
-3. 最小 HAP 跑通：Rust IPC → 前端按钮 → 返回；`RustAbility` 生命周期能到前端。
-4. ArkTS 文件桥跑通：`canIUse` → FOLDER Picker → `persistPermission` → 杀进程 → `checkPersistentPermission` + `activatePermission` → `fileIo.listFile` 遍历 → 读写一个文件。
-5. 验证 `FILE_ACCESS_PERSIST` 本地声明与 ACL 申请材料；确认 AGC 场景描述。
-6. AI：Android 端的 `reqwest` 在 OHOS 目标上编译；先试 rustls+ring，不行再用镜像 OpenSSL；发一次 HTTPS 请求。
-7. 量一次 500 篇库的 `listFile` 递归与批量读耗时；记录目录 URI 的 `listFile` 是否可用。
-8. 退出判据：真机安装 HAP，能选 `Documents/NoteLume`、持久化、重启直达、读写一篇 md；否则停在这里，不进入 UI 改造。
+用最小页面和测试库验证下表，不要求先实现 Android 移动壳层。所有项目初始状态均为**待验证**。每次记录代码提交、工具链清单、机型、系统版本、签名类型、测试数据规模、实测结果及可复现的失败步骤，日志隐去私人目录、正文和密钥。
 
-### Phase 1：可打开的壳
+| 顺序 | 验证内容 | 通过证据 |
+| --- | --- | --- |
+| 1. 独立构建 | 按 §4.6 初始化，确认 API 26 SDK 与锁定的 fork、CLI、`ohrs` 和 HAR 可配合工作，再从干净检出复建 | 两套 Cargo 清单能分别解析，桌面锁文件及生成目录不变。记录镜像 digest、版本、ABI、HAP 内容与实际最低安装版本 |
+| 2. 签名真机 | 调试签名后安装，前端按钮 → Rust 命令 → ArkTS 异步调用 → Rust → 前端。覆盖成功、失败、取消和生命周期事件 | 真机能启动并正确匹配请求，UI 无阻塞，迟到结果不会重复提交 |
+| 3. 整库访问 | 检查两项能力，选择本地目录、持久化、检查并激活。首次选择后、杀进程冷启动后、整机重启后各执行同一组目录操作 | 无需重选即可遍历两层、建子目录、读写特殊文件名、重命名、移入回收站和恢复。撤权、只读及云盘选择不会替换已提交的锁 |
+| 4. 可靠写入 | 在该目录验证 §4.2 的安全提交与冲突检测，模拟换库中断、草稿落盘、写入失败和进程回收 | 原件或完整新件可读，外部变化不会被自动覆盖。重启能定位最后已提交的库并恢复已持久化的草稿 |
+| 5. 其余兼容性 | 验证 OHOS 上的 HTTPS、证书校验与流式取消。用 500 篇测试库实测递归遍历、批量读取与跨桥调用次数。运行 §9.2 的桌面回归 | 保存 TLS 结果、性能基线与回归记录，写明测试机型、冷热缓存和文档体量 |
+| 6. 发布准备 | 核对 `FILE_ACCESS_PERSIST` 声明和目标渠道要求，准备 AGC / ACL 场景材料 | 单独记录调试签名实测、申请要求和办理状态。最终批准和发布签名复验属于 Phase 5 |
 
-- `platform.js` 加 `harmony`；隐藏桌面工具栏/窗口按钮/菜单条。
-- 复用 Android 移动壳层、底部导航、抽屉、AI 面板；单窗格归一。
-- 首次引导页、授权丢失页、设置页「知识库目录」。
-- 文件树与只读 WYSIWYG；返回手势关闭抽屉。
-- 退出判据：360dp 宽真机能打开库、点文件、阅读、返回；杀进程重开直达。
+**进入 Phase 1 的条件**是前五项验证通过并完成第六项材料核对。若只能编译、只能读一篇笔记、重启需重新选库、不能安全替换或无法恢复草稿，按 §3.2 记录阻断项，继续验证原型。市场审核未完成时不标记为可发布。
 
-### Phase 2：可编辑
+### Phase 1　单窗格与只读文件树
 
-- `OhosVaultFs` 写路径；保存、自动保存、冲突检测、草稿恢复。
-- 新建 / 重命名 / 删除 / 回收站；图片插入与查看。
-- `onBackground` flush；中文输入法；键盘高度 CSS 变量。
-- 退出判据：1MB 文档编辑保存后与桌面逐字节一致；后台杀进程恢复草稿。
+- 实现或合入 `VaultFs`、锁库状态机、`platform.js` 和 `src/mobile/` 壳层，接入已验证的文件桥。隐藏桌面窗口控件，提供引导、重授权、目录设置和错误恢复。
+- 在 360 dp 宽手机上验证开库、浏览、抽屉、只读 WYSIWYG、返回手势与重启直达。换库前后标签和最近记录隔离。
 
-### Phase 3：知识库能力
+### Phase 2　编辑与文件操作
 
-- 索引重建改 `OhosVaultFs`；全库搜索、反链、大纲、标签、属性。
-- 清单缓存、索引缓存、回前台刷新、授权失效恢复。
-- 设置页、外观、五语言在 ArkWeb 下的排版。
-- 退出判据：200 篇库搜索命中正确；反链与桌面一致；授权失效能重新授权。
+- 将安全提交、自动保存、冲突处理和草稿恢复接入编辑器。支持新建、重命名、回收站、图片插入与查看，适配中文输入法、键盘和安全区。
+- 1 MB 文档与桌面同输入、同操作的序列化结果逐字节一致。通过 §9.4 的并发编辑、换库、撤权、后台回收与故障恢复场景。
 
-### Phase 4：AI 与导出
+### Phase 3　知识库能力
 
-- AI 面板移动布局；Ask / Agent；TLS 与后台取消。
-- 单篇 HTML / Markdown / 幻灯片导出到 Picker 目标位置。
-- 退出判据：HTTPS 服务商跑通 Ask 与 Agent；导出文件能在系统浏览器打开。
+- 通过 `OhosVaultFs` 接入索引、搜索、反链、大纲、属性和标签。接入清单与索引缓存、回前台刷新、设置、外观和五种语言。
+- 200 篇库检索命中和反链与桌面一致，重授权后能刷新。撤权期间不可看见旧索引，换库后迟到结果不串库。
 
-### Phase 5：上架与打磨
+### Phase 4　AI 与导出
 
-- HAP 签名、AppGallery 材料、`FILE_ACCESS_PERSIST` ACL 审批结果。
-- 平板断点、横屏、安全区、暗色状态栏、TalkBack / 无障碍。
-- `ACTION_VIEW` / 系统分享接收（文件管理器点 md 打开）。
-- 性能优化：清单缓存、批量读、图片懒加载、长列表。
-- 退出判据：§9 真机清单全过；桌面端回归不受影响。
+- 实现 Ask / Agent 移动布局、服务商与上下文设置、安全存储、停止与后台取消。导出单篇 HTML、Markdown 和幻灯片 HTML。
+- 用本地模拟端验证真实请求范围，再用测试数据验证 HTTPS 流式问答。验证导出文件可打开，取消导出不影响当前文档。
+
+### Phase 5　发布与打磨
+
+- 核对发布签名、AppGallery 材料与适用的权限审批结果，用发布签名复验授权和升级安装。完成横竖屏、安全区、暗色状态栏、系统读屏和触控无障碍测试。
+- 优化清单缓存、批量读取、图片懒加载和长列表。首版发布前通过 §9 的必测项和桌面回归。宽屏适配与系统 Want 打开单文件单独评估。
 
 ## 九、测试与验收
 
-### 9.1 共用单测
+### 9.1 自动化测试计划
 
-- `src/tests/platform.test.mjs`：新增 `harmony` 判定，Android / 桌面不回归；`formFactorFor` 边界。
-- `src/tests/vault-path.test.mjs`：`file://docs` URI 不做 lowercase、尾斜杠归一、`rootChanged`。
-- `src/tests/mobile-locked-vault.test.mjs`：首次锁定、启动直达、授权失效、换库确认、非锁定 root 拒绝；鸿蒙状态机复用。
-- `src/tests/mobile-shell.test.mjs`：单窗格、抽屉、AI 全屏、键盘 inset。
-- Rust `vault_fs::tests`：`normalize_rel`；`MemoryVaultFs` 驱动扫描/索引/备份/回收站；`OhosVaultFs` 的 URI 拼接与错误码映射（纯逻辑部分）。
-- `cargo test --lib` 在桌面跑；OHOS 分支用 `cfg` 隔离，不因为本机跑不了就删测试。
+| 层次 | 用例与预期 |
+| --- | --- |
+| 平台与壳层 | 新增 `platform.test.mjs`、`mobile-shell.test.mjs`。覆盖原生平台字段、布局断点、单窗格、抽屉、AI 全屏、键盘遮挡、返回手势及桌面与 Android 回归 |
+| 库身份 | 扩展 `vault-path.test.mjs`。`file://docs/NoteLume` 与 `file://docs/notelume` 分库，保留尾斜杠和编码差异，大小写处理不改变桌面现有约定 |
+| 授权与锁库 | 新增 `mobile-locked-vault.test.mjs`。覆盖能力缺失、选择取消、误选单文件、多项返回、授权数组为空或长度不符、数组含 `false`、激活失败、同库重授权、切换中断、旧授权清理重试与过期回调 |
+| Rust 文件接口 | 用 `MemoryVaultFs` 和桥接替身覆盖路径越界、链接跳转、目录枚举、批量读取、索引、备份、回收站、错误映射、过期会话及非锁定根拒绝。纯逻辑在主机运行 |
+| 保存与草稿 | 扩展 `save-guard.test.mjs`，模拟同路径串行、写入中继续编辑、回调乱序、同秒等长冲突、新文件同名、短写、回滚、保存成功但回执丢失以及草稿恢复 |
+| AI 数据范围 | 扩展 `ai-agent.test.mjs` 和 `ai-data-flow.test.mjs`，校验五语言说明、实际限制、上下文开关、工具权限、请求取消和跨库隔离 |
 
 ### 9.2 构建与回归
 
-- `npm run build:web` 无错。
-- `npm run build` 桌面包正常。
-- 前端 `src/tests/*.test.mjs` 全量通过。
-- `cargo test --lib` 全量通过。
-- `cargo tauri ohos build --ci --target aarch64` 出未签名 HAP；DevEco 签名后装真机。
-- HAP 内容检查：`libnotelume_lib.so`、`module.json`、`ets/modules.abc` 存在；ABI 与设备匹配。
+1. 从干净检出按锁文件安装依赖，在仓库根执行 `npm run build:web`、前端 `src/tests/*.test.mjs` 全量测试、`cargo test --locked --manifest-path src-tauri/Cargo.toml --lib` 和 `npm run build`。记录桌面平台、结果和失败日志。
+2. 分别对 `src-tauri/Cargo.toml` 与 `src-tauri-ohos/Cargo.toml` 执行 `cargo metadata --locked --format-version 1 --manifest-path <清单>`。按目标检查 `cargo tree`，核对 Tauri 来源、插件、构建依赖与 feature。确认桌面清单与锁文件没有被改写。
+3. 在独立鸿蒙目录按 §4.6 复建未签名 HAP，验证跟踪的 ArkTS 源码、配置及锁文件足以重现构建，未依赖未跟踪的本地生成物。保存包名、版本、最低安装版本、ABI、动态库和模块检查结果。
+4. 实际安装签名包，验收冷启动、前端与 Rust / ArkTS 的异步往返、退出重启和升级安装。发布前另记发布签名和权限审批结果。
 
-### 9.3 真机矩阵
+### 9.3 设备矩阵
 
-| 设备 | 系统 | 用途 |
+| 设备 | 验收项目 | 用途 |
 | --- | --- | --- |
-| Mate 60 / Pura 70 或同级 | HarmonyOS API 26.0.0+ | 主验收，文件夹库 + 持久化 |
-| API 20 手机 | HarmonyOS 早期 NEXT | 验证“不支持文件夹”的降级提示，不承诺知识库 |
-| 平板 / 2in1 | API 26 | 文件夹 Picker + 侧栏常驻 |
-| 模拟器 | API 26 x86_64 | 构建与布局冒烟 |
+| API 26.0.0 及以上、两项能力齐备的 arm64 手机 | §9.4 的完整流程，至少在最低支持版本实测一次 | 主验收，必须有签名真机记录 |
+| 达到安装下限但缺任一能力的手机 | 提示缺失能力，保留锁和草稿，可另存时提供入口 | 设备不足时可先用替身覆盖，明确记录实测缺口 |
+| API 20–25 手机 | 用正式包配置验证最低版本限制及不兼容安装，核对拒绝原因为版本 | 不执行应用内降级界面测试 |
+| API 26 x86_64 模拟器 | 构建、布局与错误分支冒烟 | 不能替代真机授权、存储与后台测试 |
+| 平板 / 2in1 | 宽屏、横屏与文件夹行为观察 | 可选，不计入手机通过条件 |
 
-### 9.4 验收场景
+### 9.4 真机验收场景
 
-1. 首次锁定：API 26 手机选 `Documents/NoteLume` → 持久化成功 → 文件树出现；重启设备后启动直达，不弹 Picker。
-2. 授权失效：系统撤销/清理授权后重开 → 显示「重新授权」并预置上次目录 → 选回同一目录恢复；选别的目录先确认换锁。
-3. 编辑：中文输入法、加粗、列表、任务、表格、代码块、图片；保存；桌面逐字节比对。
-4. 文件操作：新建、重命名、删除进回收站、恢复、清空；同名冲突提示。
-5. 冲突：桌面改同一篇后手机保存，三条分支（重载 / 覆盖 / 取消）都走一遍。
-6. 搜索：200 篇库中文/英文关键词；反链目标正确；大纲跳转。
-7. AI：HTTPS 流式问答、停止、插入；后台切换时请求取消。
-8. 导出：HTML 用系统浏览器打开；Markdown 落盘。
-9. 布局：360×640、412×915、800×1280；横竖屏；暗色；五语言；字号调大。
-10. 返回手势：动作表 → 抽屉 → AI → 脏文档 → 退出，逐层验证；根页面不拦截。
-11. 生命周期：后台 10 分钟回来刷新文件树；低内存杀进程后草稿恢复。
-12. 性能：冷启动 ≤ 3s；500 篇库打开 ≤ 2s（有缓存）；切文件 ≤ 300ms；5MB 文档内存峰值 ≤ 400MB。
-13. 降级：API 20 手机不显示文件夹入口，只给单文件/稍后再说；不出现“能选目录”的假象。
+使用可重建的本地测试库和模拟服务。涉及撤权、空间不足、进程终止和回收站清空的测试只操作测试数据。
+
+| 场景 | 操作与通过标准 |
+| --- | --- |
+| 1. 首次锁定与重启 | 选择 `Documents/NoteLume`，记录读写持久化与激活结果。首次进入、杀进程后冷启动、整机重启后分别执行场景 2，无需重选 |
+| 2. 目录与文件 | 建两层子目录，递归与逐层枚举结果一致。读写 `中文 笔记 100%.md`，验证大小写和百分号往返，执行同目录改名、移入回收站、恢复、同名处理及确认清空。移动失败保留原件 |
+| 3. 授权失效 | 启动前及在途读写时分别撤权，确认旧缓存、索引和 AI 工具不可用，草稿仍在。选回同库恢复，改选其他库要求确认 |
+| 4. 换库与解除 | A 库打开多个脏标签并发起写入，尝试取消、只读、云盘、B 库授权失败及设置写入失败。提交前保留 A，提交后进入 B 或引导页。各阶段杀进程，按最后一次提交恢复。旧权限释放失败可重试，不能误撤当前库 |
+| 5. 编辑与保存 | 中文输入法、加粗、列表、任务、表格、代码块、图片和源码切换。1 MB 样例与桌面比对。长文改短文无旧尾部，保存期间继续输入仍标为未保存 |
+| 6. 故障恢复 | 分别注入短写、零进展、写入中断、空间不足、刷新或关闭失败、撤权、替换失败及提交前后杀进程。恢复访问后原件或完整新件可读，草稿与磁盘内容可核对，不能出现残缺文件或误报成功 |
+| 7. 外部冲突 | 其他应用在同一秒写入等长不同内容，或删除、改名原件。自动保存停止，分别验证重载、明确覆盖和取消。覆盖确认后再改一次须重新检测 |
+| 8. 返回与回收 | 验证菜单、面板、AI、关闭脏文档和根页逐层返回。后台 10 分钟后刷新。锁库和未锁库分别模拟进程回收，不等后台回调完成，重启核对最近一次持久草稿。外部修改时可对比，未获授权时不自动覆盖 |
+| 9. 知识库 | 200 篇库验证中英文检索、反链、双链、大纲、标签和属性。扫描中切库，旧任务不得更新新树或索引 |
+| 10. AI | 用本地模拟端捕获测试请求体。对照无选区、关闭文档或库上下文、附图、可选技能、历史、多轮工具读取其他笔记等情况。停止、退后台、换库和撤权后不得继续工具调用或串入旧内容，再验 HTTPS 流式回答与插入 |
+| 11. 导出与布局 | HTML 和幻灯片能用系统浏览器打开，Markdown 可重新读取。取消导出无副作用。覆盖 360×640、412×915、横竖屏、暗色、五语言、大字号、键盘和系统读屏。800×1280 作为宽屏观察 |
+| 12. 性能目标 | 记录设备、构建类型、样本规模与缓存状态。冷启动到可交互 ≤ 3 秒，500 篇库有缓存时到文件树可用 ≤ 2 秒，切换文档 ≤ 300 毫秒，5 MB 文档内存峰值 ≤ 400 MB。另报无缓存遍历与批量读耗时 |
 
 ## 十、风险与未决
 
-| 风险 | 影响 | 处理 |
+| 风险 | 可能后果 | 处理与决策点 |
 | --- | --- | --- |
-| 社区移植版非官方、可能停止维护 | 构建链断裂、无法升级 | 固定 commit + 镜像 digest；Phase 0 先验；保留桌面与 Android 独立 |
-| 镜像 SDK 停在 API 20 | 手机文件夹 Picker 不可用 | Phase 0 升 API 26；升不上去就按 §3.2 降级，不硬做 |
-| `FILE_ACCESS_PERSIST` 上架要 ACL | 持久化锁定被驳回 | 提前准备文档编辑场景材料；AGC 标注“申请后立即通过”但仍需审批 |
-| 远端/云盘 URI 不支持持久化 | 选到网盘目录时启动直达失效 | 首次选择时提示改用本地目录；不承诺远端 provider 的持久化 |
-| `listFile` 对目录 URI 的行为未实测 | 文件树/索引不可用 | Phase 0 用真机验证 URI 遍历；不行改 `open` + fd/path 方案 |
-| `fileIo` 跨语言往返慢 | 大库首开、搜索慢 | 批量读、清单缓存、索引缓存；500 篇实测 |
-| ArkWeb 与 Chromium 差异 | CSS/选择/IME 异常 | 真机验收；只用渐进增强；鸿蒙差异进 `harmony.css` |
-| HAP 签名/上架流程陌生 | 无法分发 | Phase 5 专门做；CI 只出未签名 HAP |
-| 桌面依赖无 OHOS 实现 | 编译失败或功能误暴露 | `target_env = "ohos"` 收口；stub 命令；能力表过滤 |
-| TLS 在 OHOS 上不通 | AI 不可用 | rustls+ring 先验；不行用镜像 OpenSSL |
-| “锁定”被理解成文件锁 | 用户以为外部不能改 | 文案只写“锁定目录”，注明不阻止其他编辑器 |
-| API 20 设备体验落差 | 用户期待文件夹库 | 首次页明确“不支持文件夹”，只给单文件/稍后再说 |
-| 包名 `app.notelume.harmony` 上架后不可改 | 改名成本高 | 首次发布前定死 |
+| 社区 fork 停止维护或 API 20 参考镜像升级失败 | 无法生成满足手机最低版本的 HAP | 独立锁定工具链，在 Phase 0 复建。记录不可用的具体组合，保留桌面与其他移动端独立构建能力 |
+| CLI 找错工程或引入 Linux 桌面分支 | 误改桌面工程、链接失败 | 分开清单、锁文件和配置，核查生成目录、依赖树与目标条件 |
+| 获得目录 URI 后仍无法遍历、改名或安全替换 | 只能操作单个文件，整库不可用或原文有损坏风险 | 在实际授权路径走完 §9.4 场景 1、2、6、7。任一基础能力缺失就停在原型验证 |
+| 授权失效或发布权限未获批准 | 无法启动直达或无法分发 | 分离设备授权与渠道审批。保留原库记录和草稿，按 §3.2 处理，不能扩大访问范围 |
+| 换库或外部编辑与保存并发 | 串库、误覆盖、撤错授权 | 按会话隔离、按文件排队、提交前复核、保留备份。记录无法消除的外部并发窗口 |
+| ArkWeb 输入、手势或后台行为与预期不同 | 光标遮挡、重复返回、草稿缺失 | 真机验证 §4.7 和 §9.4，草稿在编辑时持久化。区分已落盘与尚未持久化的最新输入 |
+| 跨桥读取耗时较长 | 大库启动和检索慢 | 对比 500 篇库分批读取、缓存和全量扫描，记录数据量与调用次数 |
+| TLS 或上下文控制不符合预期 | AI 不可用或发送超出预期的内容 | 验证证书、停止行为和实际请求范围，未通过前不启用相关能力 |
 
-未决问题：
+**尚待实测或发布前确认的事项**
 
-1. 社区移植版是否支持 API 26.0.0 的 SDK。当前公开镜像只到 API 20，Phase 0 必须先回答。
-2. `FILE_ACCESS_PERSIST` 的 ACL 审批是否接受“文档编辑器长期访问用户选择目录”。需要实际提交材料验证。
-3. `fileIo.listFile` 是否直接接受目录 URI；不接受时用哪种等价方案。
-4. 手机端是否接受 API 26 最低门槛；如果不接受，是否做单文件模式，还是暂缓鸿蒙首版。
-5. 是否在首版支持“文件管理器点 md 打开 NoteLume”；涉及 `Want` / `ACTION_VIEW` 与单文件授权。
-6. 是否复用 Android 的 `src/mobile/*` 目录，还是抽成 `src/mobile/common` + `src/mobile/harmony`；在实现前按代码量定。
+1. 哪套 SDK、CLI、运行时和 ArkTS 依赖能在独立目录完成 API 26 构建、签名启动和异步调用。
+2. 目标手机上，哪些本地目录可在重启后继续访问，哪种安全替换方案能通过文件管理器和其他编辑器的交叉验证。
+3. `FILE_ACCESS_PERSIST` 在拟用发布渠道的具体申请要求、实际审核结果，以及发布包名与签名配置。
+4. 哪套 TLS 与应用侧密钥存储方案能通过真机验证。系统 Want 接收单文件与低版本方案留待独立立项。
 
 ## 十一、交付与文档
 
-- 实现分支 `feat/harmonyos`，从最新 `origin/master` 拉出；不合并 `web`，不把 Android 分支的生成工程直接搬过来。
-- 生成并入库 `src-tauri/gen/ohos`；签名证书、Profile、密钥不入库。
-- 固定版本记录：`docs/superpowers/specs` 本文件、`tauri-pins` 或等价锁文件、镜像 digest、SDK 版本。
-- 实现完成后同步更新：
-  - `CHANGELOG.md` 的 `Added`：鸿蒙首版能力、社区移植版基线、构建命令。
-  - `docs/ROADMAP.md` 的鸿蒙条目与状态。
-  - `README.md` 中英两版：平台徽标、安装表、鸿蒙首版能力与限制（API 26、文件夹锁定、无 Git/剪藏/打印/插件）。
-  - `docs/CLAUDE.MD` 的技术栈与架构设计：增加 HarmonyOS 目标、`OhosVaultFs`、社区移植版口径。
-- 本文件只定设计与 Phase 0 闸口；闸口不过，不进入 UI 改造，不把降级模式写成完成。
+- 实现阶段计划在 `feat/harmonyos` 独立推进，不合并 `web` 或直接搬用 Android 生成工程。当前修订仅确定设计和验证标准。
+- 鸿蒙工程按 §3.3 独立入库。仓库[忽略规则](../../../.gitignore)已排除 `src-tauri/gen/`。新增工程应明确跟踪 `src-tauri-ohos/gen/ohos/` 下必需的 ArkTS 桥接源码、工程描述、非敏感配置、资源和依赖锁文件。忽略 `target/`、构建输出、缓存、签名材料、本机配置和密钥。
+- 随实现交付工具链清单、镜像 digest、SDK 完整版本、构建与签名说明、干净检出复建结果、Phase 0 记录和 §9 验收结果。分清实测通过、失败、未测与仅替身验证。
+- 实现并验证后更新 `CHANGELOG.md`、[路线图](../../ROADMAP.md)、`README.md` 中英文安装与能力说明，以及 [架构说明](../../CLAUDE.MD)。对外标注最低版本、可用目录范围、重授权条件、数据流向和功能限制。

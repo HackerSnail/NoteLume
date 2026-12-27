@@ -4,7 +4,8 @@
 - 日期：2026-11-08
 - 范围：云端 Web 应用，多用户、浏览器访问；不替代桌面端
 - 来源：2026-11-08 用户指令「写一个云端的 spec，功能和桌面端等价，另起一章；如果当前技术选型达不到要求，可另找技术选型」
-- 技术基线：Rust + Axum + PostgreSQL + S3 兼容对象存储；前端继续用 Vanilla JS + ProseMirror
+- 云端后端采用 Rust + Axum + Tokio，使用 PostgreSQL 和 S3 兼容对象存储，构建、测试和运行均不依赖 Java。
+- 浏览器前端保留现有的原生 JavaScript（Vanilla JS）和 ProseMirror 编辑器。
 - 一句话：云端不是 Tauri 套壳，也不是 `web` 沙盒的升级；把桌面端拆成可复用的 `note-core`、浏览器前端与多租户服务三部分。
 
 ## 一、目标与“等价”的定义
@@ -74,6 +75,8 @@
 
 ### 3.1 结论
 
+云端 API 和索引、Git、导出等后台任务统一用 Rust 开发，通过 Cargo 构建和测试。开发环境、CI 和生产部署均无需 JDK 或 JRE，也不引入依赖 JVM 的服务。
+
 | 层 | 选型 | 理由 |
 | --- | --- | --- |
 | 后端 | Rust + Axum 0.8+ + Tokio | 复用现有 Rust 内核；Axum 的 Tower 中间件、SSE、WebSocket 与类型化 extractor 适合多租户 API |
@@ -81,7 +84,7 @@
 | 文件存储 | S3 兼容对象存储（生产 S3 / R2 / MinIO；开发 MinIO） | 多副本、版本、生命周期、按 key 前缀隔离工作区；不自建文件服务器 |
 | 本地开发存储 | `FsVaultStore`（本地卷） | 与 S3 同一 `VaultStore` 接口，开发不用起 MinIO 也能跑 |
 | 搜索 | Tantivy + `jieba-rs` | 中文分词与倒排索引在进程内；不依赖外部搜索集群；单节点首版 |
-| 前端 | 现有 Vanilla JS + ProseMirror，构建期替身接 HTTP/SSE | 不重写编辑器；`web` 分支已验证 alias 方案 |
+| 前端 | 现有 JavaScript + ProseMirror，构建期替身接 HTTP/SSE | 复用桌面编辑器和 UI，保留现有 Vite 构建流程 |
 | 认证 | 本地邮箱密码（Argon2）+ OIDC（GitHub / Gitee / Google） | 兼顾自托管与 SaaS；不把账号体系绑死在某一家 |
 | 会话 | PostgreSQL session 表 + HttpOnly Cookie + CSRF token | 多实例可共享；不引 Redis 作为首版硬依赖 |
 | 实时 | SSE（AI 流、索引进度、变更通知）；WebSocket 留给后续协同 | SSE 简单、可过反代；协同不是首版 |
@@ -205,7 +208,7 @@ pub trait VaultStore: Send + Sync {
 - 写文档后插入 `index_jobs`（Postgres），索引 worker 用 `FOR UPDATE SKIP LOCKED` 取任务；支持全量重建与增量更新。
 - 中文用 `jieba-rs` 分词；英文按空白与标点；保留文件名、标题、标签、正文四个字段，返回结构与桌面 `search_vault` 一致。
 - 索引状态通过 `GET /api/invoke` 的 `get_index_status` 与 SSE `nl:index-status` 双通道给前端；索引未就绪时搜索回空并显示进度，不阻塞编辑。
-- 多实例扩展：首版单索引 worker；后续把索引换成 OpenSearch / Meilisearch 或每实例本地索引 + 广播失效。
+- 首版使用单个索引 worker。多实例部署时可评估 Meilisearch，或由各实例维护本地 Tantivy 索引并广播失效通知。
 
 ### 4.6 AI
 
@@ -442,6 +445,7 @@ docker compose up
 ### Phase 0：内核抽取与最小闭环
 
 - 抽 `note-core` crate；桌面 `src-tauri` 改为 adapter，`cargo test --lib` 全绿。
+- 在未安装 JDK / JRE 的 CI 环境中构建并测试云端后端，检查服务镜像未内置 JVM，再用 Docker Compose 验证下述流程。
 - 起 Axum + Postgres + MinIO + Caddy；`/api/invoke` 只实现登录、工作区、`scan_vault`、`read_md_file`、`write_md_file`。
 - 前端 cloud shim 跑通登录、工作区、文件树、打开、编辑、保存。
 - 量 1000 篇库的导入、扫描、索引、搜索；确认对象存储延迟可接受。
