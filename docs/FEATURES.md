@@ -57,6 +57,7 @@
 
 ### 界面与桌面集成
 
+* 更新包验签后需再次确认安装。安装前检查所有窗格、今日速记和设置，等待在途请求结束。其他窗口或共享同一应用数据目录的已登记进程仍在运行时会暂停安装。Linux 非 AppImage 安装使用原渠道。详见 [M02 设计](superpowers/specs/2026-12-27-desktop-update-design.md)和[Windows 复核](测试交付物/2026-12-27-关窗与更新前保护复核.md)。
 * 侧栏「文件 / 大纲」两 tab 共用一块区域 + 栏外常驻图标（文件 / 大纲 / 检查器）
 * 右侧检查器栏：文档属性 / 标签 / 双向链接 / 历史版本 / Git / 插件集中于此，左栏只留文件与大纲（`Ctrl+Shift+B`）
 * 左右栏按住分隔条拖拽调宽：`180–520px`、记忆宽度、拖到边整栏收起（反向再拖回来）、双击回默认
@@ -114,6 +115,7 @@ NoteLume/
 │       ├── note_storage.rs # 普通 Markdown 条件保存和写后核对
 │       ├── note_recovery.rs# 本机草稿、操作记录和跨窗口占用
 │       ├── note_history.rs # 写前副本与按完整路径分组的历史快照
+│       ├── desktop_update.rs # 实例登记、更新下载与安装前互斥
 │       ├── git_builtin.rs  # 远程 Git 双后端（系统 git shell-out / 内置 git2）
 │       └── docx_import.rs  # OOXML 直读转 Markdown + 图片提取去重
 ├── src/                    # 前端 Web 工程（Vite 根）
@@ -122,6 +124,8 @@ NoteLume/
 │   ├── note-session.js     # 编辑会话、格式保留与草稿队列
 │   ├── note-workflow.js    # 保存、冲突复核与重载
 │   ├── note-dialogs.js     # 纯文本比较、草稿恢复与另存副本
+│   ├── update-manager.js   # 桌面更新提示、下载与确认安装
+│   ├── update-review.js    # 安装前检查窗格、速记和设置
 │   ├── icons.js            # 内联 SVG 图标 sprite（界面零表情包）
 │   ├── app-menu.js         # macOS 原生菜单栏装配
 │   ├── editor-schema.js    # ProseMirror 扩展 schema + MD 双向转换（含 KaTeX，纯逻辑可 Node 单测）

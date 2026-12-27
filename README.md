@@ -186,6 +186,12 @@ node scripts/wrap-mac-dmg.mjs                                           # 补 ad
 
 即使关闭自动保存，编辑器也会在本机应用数据目录保存**未加密的草稿**。最后一次草稿写入之后的输入仍可能丢失。库内的 `.notelume-backup/` 另存写前副本和历史快照，跟随库目录复制时请留意其中的旧内容。详见[保存设计与验证范围](docs/superpowers/specs/2026-12-27-vault-save-design.md)。
 
+### 桌面更新
+
+当前源码把「下载更新」和「立即安装并重启」分开。下载期间可以继续编辑。验签通过后，先保存并关闭其他文溯窗口，再点安装。若提示有未保存内容，可以保存后继续，也可以取消。冲突、写入失败或确认后又有改动时，请处理提示后重试。选「稍后再说」会关闭本次更新提示。
+
+Linux 非 AppImage 安装请通过原渠道更新。旧版本可能无法被检测到，安装前请一并退出。Windows 的[安装前复核](docs/测试交付物/2026-12-27-关窗与更新前保护复核.md)使用隔离测试源，完整升级仍需发布包实测。
+
 ### 进阶：用 Quarkdown 让笔记可编程
 
 这是 NoteLume 区别于 Typora / Obsidian 的一张王牌：md 里可以直接写 `.var` / `.foreach` / `.if` 这类指令，编辑器出求值结果——快照式预览，光标移出指令区即渲染，源文件一个字节不动；导出 HTML / 幻灯片 / 整站 / PDF 时同样展开。
@@ -405,6 +411,12 @@ These features are in the desktop Markdown editor on the current branch. Older r
 3. After an interruption, open **File → Recover local drafts…**. You can export a draft while the original folder is offline. Delete it when you no longer need it.
 
 Even with autosave off, the app keeps **unencrypted local drafts** in its application data folder. Edits since the last successful draft write may be lost. The vault’s `.notelume-backup/` folder contains previous versions, so check its contents before sharing the folder.
+
+### Desktop updates
+
+On the current branch, you can keep editing while an update downloads. Once the signature is verified, save your work and close other NoteLume windows, including older versions that the app may not detect. Choose **Install and restart now** when ready. You can cancel the save prompt or choose **Later**. If a conflict, failed write or recent edit pauses installation, resolve it and try again.
+
+On Linux, use your original installation channel unless you run the AppImage. The Windows checks covered the steps leading up to installation using an isolated update source. A full upgrade with a release installer still needs testing.
 
 ### Advanced: Programmable Notes with Quarkdown
 
