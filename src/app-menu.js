@@ -260,6 +260,7 @@ export function buildMacMenuSpec(ctx = {}) {
       'app.typewriterMode',
       'sep',
       'app.toggleSidebar',
+      'app.toggleTabbar',
       'app.toggleInspector',
       'app.aiPanel',
       'sep',

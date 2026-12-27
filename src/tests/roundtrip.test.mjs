@@ -95,8 +95,14 @@ for (const [name, md] of Object.entries(SAMPLES)) {
   assert.ok(marksOf('~~提示：~~如下').includes('strike'), '全角冒号邻接的 ~~ 应构成删除线')
   // 列表项续行（软换行后的第二行）同样生效
   assert.ok(marksOf('- 数字图像\n  **总结：**大段说明\n').includes('strong'), '列表项续行里的 ** 应构成加粗')
-  // 边界：ASCII 标点仍按 CommonMark 不渲染；_ 的词内限制不动
-  assert.ok(!marksOf('**foo:**bar').includes('strong'), 'ASCII 冒号邻接仍按 CommonMark 不渲染')
+  // 半角标点紧贴：按用户口径「打了重点就要加粗」，不再对齐 GitHub 的 ASCII flanking
+  assert.ok(marksOf('**foo:**bar').includes('strong'), 'ASCII 冒号邻接也应构成加粗')
+  assert.strictEqual(serializeMarkdown(parseMarkdown('**foo:**bar')), '**foo:**bar', '半角冒号加粗段序列化不应转义 **')
+  assert.ok(marksOf('**详见(附录)**第 3 节').includes('strong'), 'ASCII 括号邻接也应构成加粗')
+  assert.ok(marksOf('**注意!**后面').includes('strong'), 'ASCII 叹号邻接也应构成加粗')
+  // 反斜杠转义仍按字面：`\*\*` 不能被当成强调
+  assert.ok(!marksOf('\\*\\*重点\\*\\*').includes('strong'), '转义后的 ** 仍是字面量')
+  // 边界：_ 的词内限制不动
   assert.strictEqual(marksOf('文件_备份').length, 0, '汉字之间的 _ 不构成斜体')
   console.log('✅ 中文标点邻接的强调')
   pass++

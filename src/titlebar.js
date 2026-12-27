@@ -1,6 +1,6 @@
-// titlebar.js —— Windows / Linux 单栏标题：平台标记 + 窗口按钮 + 双击拖拽区最大化
-// 工具条即标题栏：.appbar-lead（左端应用名）与 .spacer（中部空白）是拖拽区，
-// .win-btns（右端）是最小化/最大化/关闭。mac 走原生 Overlay，这套默认隐藏、仅 win/linux 显示。
+// titlebar.js —— Windows / Linux 单栏标题：平台标记 + 窗口按钮
+// 工具条即标题栏：.win-btns（右端）是最小化/最大化/关闭。mac 走原生 Overlay，这套默认隐藏。
+// 窗口拖动（顶栏留白 / 四角垫块 / 双击最大化）统一在 window-drag.js，这里不再重复挂事件。
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { t } from './i18n.js'
 
@@ -45,9 +45,4 @@ export function initTitlebar() {
   }
   refreshMax()
   appWindow.onResized(refreshMax)
-
-  // 双击拖拽区（应用名 / 中部空白）最大化/还原；这两个区没有按钮，直接挂不用排除
-  for (const sel of ['.appbar-lead', '.toolbar .spacer']) {
-    document.querySelector(sel)?.addEventListener('dblclick', () => appWindow.toggleMaximize())
-  }
 }

@@ -55,6 +55,7 @@ export default {
   'cmd.app.focusMode': 'Fokusmodus',
   'cmd.app.typewriterMode': 'Schreibmaschinenmodus',
   'cmd.app.toggleSidebar': 'Seitenleiste anzeigen',
+  'cmd.app.toggleTabbar': 'Tableiste anzeigen',
   'cmd.app.toggleInspector': 'Inspektor anzeigen',
   'cmd.app.outlineRail': 'Gliederungsleiste: links / rechts / aus',
   'cmd.app.shortcuts': 'Tastenkürzel…',
@@ -227,6 +228,7 @@ export default {
   'ui.tipReplace': 'Suchen & ersetzen (Ctrl+H)',
   'ui.dark': 'Dunkel',
   'ui.tipTheme': 'Thema wechseln',
+  'ui.moreTools': 'Weitere Werkzeuge (Suchen / Ersetzen / Auto-Speichern / Thema)',
   'ui.winMin': 'Minimieren',
   'ui.winMax': 'Maximieren',
   'ui.winRestore': 'Wiederherstellen',
@@ -347,6 +349,8 @@ export default {
   'hl.teal': 'Türkise Markierung',
   'hl.violet': 'Violette Markierung',
   'hl.custom': 'Eigene Markierungsfarbe',
+  'hl.palette': 'Markierungsfarben',
+  'hl.customPick': 'Eigene Farbe…',
   'hl.clear': 'Markierung entfernen',
 
   // —— Kette zum Öffnen von Dateien (p5plan §6.6: Startargumente / Einzelinstanz / Drag-and-Drop / Arbeitsbereich) ——
@@ -422,6 +426,7 @@ export default {
   // —— Charge 2: main.js (Spaltenbreite / Öffnen & Speichern / Dateibaum / Suche / Tags / Links / Export / Import) ——
   'stats.goal': ' · Ziel {goal} ({pct}%)',
   'col.sidebar': 'Seitenleiste',
+  'col.tabbar': 'Tableiste',
   'col.inspector': 'Inspektor',
   'col.aiPanel': 'KI-Panel',
   'status.colHidden': '{label} eingeklappt',
@@ -478,6 +483,7 @@ export default {
   'msg.trashConfirm': '„{name}“ in den System-Papierkorb legen? (Aus dem Papierkorb wiederherstellbar)',
   'msg.trashTitle': 'In den Papierkorb legen',
   'status.trashed': 'In den Papierkorb gelegt: {rel}',
+  'msg.diskRemovedNoSave': 'Datei wurde von der Festplatte gelöscht; Autospeichern ist pausiert',
   'msg.deleteFailed': 'Löschen fehlgeschlagen: {err}',
   'status.createdScratch': 'Erstellt (Temp-Datei; Speicherort bei Ctrl+S oder beim Schließen wählen)',
   'status.oneTab': 'Nur ein Tab offen',
@@ -1016,6 +1022,7 @@ export default {
   'bib.count': 'Literatur · {n}',
   'graph.stats': '{n} Dokumente · {m} Links · Scrollrad zoomt / Ziehen verschiebt / Knoten ziehen verschiebt sie / Klick öffnet',
   'tab.scratchSuffix': ' (kein Speicherort gewählt)',
+  'tab.diskRemovedSuffix': ' (von der Festplatte gelöscht)',
   'stats.zero': '0 Wörter',
   'stats.under1min': '{n} Wörter · unter 1 Minute',
   'stats.minutes': '{n} Wörter · etwa {min} Minuten',

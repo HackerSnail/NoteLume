@@ -23,6 +23,9 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
   const items = [] // [{ id, root, rel, canvas, scratch, preview }]
   let activeId = null
   const dirtyIds = new Set() // 脏标记按标签记（各窗格独立，不再是「只有活动页可能脏」）
+  // 磁盘文件已被删除的标签（左栏删了，标签页照旧留着内容）：只做提示与自动保存护栏的镜像，
+  // 不落盘（重启后按「打开时读不到文件」走既有报错链路）
+  const orphanIds = new Set()
 
   function render() {
     if (!mountEl) return
@@ -37,6 +40,7 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
         'tab' +
         (tab.id === activeId ? ' active' : '') +
         (dirtyIds.has(tab.id) ? ' dirty' : '') +
+        (orphanIds.has(tab.id) ? ' orphan' : '') +
         (tab.scratch ? ' scratch' : '') +
         (tab.preview ? ' preview' : '')
       el.dataset.id = tab.id
@@ -80,7 +84,8 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
 
   // 形参名用 tab 不用 t：避开与 i18n 的 t 撞名
   function joinTitle(tab) {
-    const suffix = tab.scratch ? t('tab.scratchSuffix') : ''
+    const suffix = (tab.scratch ? t('tab.scratchSuffix') : '') +
+      (orphanIds.has(tab.id) ? t('tab.diskRemovedSuffix') : '')
     if (!tab.root) return tab.rel + suffix
     const s = /[\\/]$/.test(tab.root) ? '' : '/'
     return tab.root + s + tab.rel + suffix
@@ -141,6 +146,7 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
     const [gone] = items.splice(i, 1)
     if (activeId === id) activeId = null
     dirtyIds.delete(id)
+    orphanIds.delete(id)
     render()
     return gone
   }
@@ -200,6 +206,7 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
       t.id = newId
       if (activeId === id) activeId = newId
       if (dirtyIds.delete(id) && newId !== id) dirtyIds.add(newId)
+      if (orphanIds.delete(id) && newId !== id) orphanIds.add(newId)
       render()
       return newId
     },
@@ -211,6 +218,7 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
       items.length = 0
       activeId = null
       dirtyIds.clear()
+      orphanIds.clear()
       render()
     },
     /** 关闭一页后该激活谁：先右后左；在 remove 之前调用，没有则 null（调用方走空态） */
@@ -226,6 +234,16 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
       else dirtyIds.delete(id)
       render()
     },
+    /** 磁盘文件已被删除的标记（左栏删了文件 / 文件夹后由 main.js 打上，写回或重开时撤掉） */
+    setOrphan(id, on) {
+      if (!items.some((x) => x.id === id)) return
+      if (on) orphanIds.add(id)
+      else orphanIds.delete(id)
+      render()
+    },
+    isOrphan(id) {
+      return orphanIds.has(id)
+    },
     isDirty(id) {
       return dirtyIds.has(id)
     },
@@ -240,6 +258,7 @@ export function createTabs({ paneId, mountEl, onSwitch, onClose }) {
     restore(data) {
       items.length = 0
       dirtyIds.clear()
+      orphanIds.clear()
       activeId = null
       const list = data && Array.isArray(data.items) ? data.items : []
       for (const raw of list) {

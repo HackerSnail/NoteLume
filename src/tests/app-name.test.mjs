@@ -27,13 +27,13 @@ const { MESSAGES } = await import('../locales/index.js')
   console.log('ok 五语言产品名词条')
 }
 
-// 2. 标题栏与关于框都走词条，不写死
+// 2. 关于框走词条，不写死（顶栏应用名已在「顶栏简化」里让位给拖拽垫块，只留关于框与系统标题）
 {
   const html = read('index.html')
-  assert.match(html, /class="appbar-lead" data-i18n="ui\.appName"/)
+  assert.ok(!html.includes('appbar-lead'), '顶栏应用名已随拖拽垫块退场')
   const about = read('about-dialog.js')
   assert.match(about, /name\.textContent = t\('ui\.appName'\)/)
-  console.log('ok 标题栏与关于框接线')
+  console.log('ok 关于框产品名接线')
 }
 
 // 3. OS 窗口标题跟界面语言走（mac 仍写文档名，不在此列）

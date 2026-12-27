@@ -55,6 +55,7 @@ export default {
   'cmd.app.focusMode': 'Focus Mode',
   'cmd.app.typewriterMode': 'Typewriter Mode',
   'cmd.app.toggleSidebar': 'Show Sidebar',
+  'cmd.app.toggleTabbar': 'Show Tab Bar',
   'cmd.app.toggleInspector': 'Show Inspector',
   'cmd.app.outlineRail': 'Outline rail: left / right / off',
   'cmd.app.shortcuts': 'Keyboard Shortcuts…',
@@ -228,6 +229,7 @@ export default {
   'ui.tipReplace': 'Find & replace (Ctrl+H)',
   'ui.dark': 'Dark',
   'ui.tipTheme': 'Switch theme',
+  'ui.moreTools': 'More tools (Find / Replace / Auto Save / Theme)',
   'ui.winMin': 'Minimize',
   'ui.winMax': 'Maximize',
   'ui.winRestore': 'Restore Down',
@@ -348,6 +350,8 @@ export default {
   'hl.teal': 'Teal highlight',
   'hl.violet': 'Violet highlight',
   'hl.custom': 'Custom highlight color',
+  'hl.palette': 'Highlight palette',
+  'hl.customPick': 'Custom color…',
   'hl.clear': 'Clear highlight',
 
   // —— File opening chain (p5plan §6.6: launch args / single instance / drag-in / workspace restore) ——
@@ -423,6 +427,7 @@ export default {
   // —— Batch 2: main.js (column resize / open & save / file tree / search / tags / links / export / import) ——
   'stats.goal': ' · goal {goal} ({pct}%)',
   'col.sidebar': 'sidebar',
+  'col.tabbar': 'tab bar',
   'col.inspector': 'inspector',
   'col.aiPanel': 'AI panel',
   'status.colHidden': '{label} collapsed',
@@ -479,6 +484,7 @@ export default {
   'msg.trashConfirm': 'Move "{name}" to the system trash? (Recoverable from the trash)',
   'msg.trashTitle': 'Move to Trash',
   'status.trashed': 'Moved to trash: {rel}',
+  'msg.diskRemovedNoSave': 'File was deleted from disk; autosave is paused',
   'msg.deleteFailed': 'Delete failed: {err}',
   'status.createdScratch': 'Created (temp file; pick a location on Ctrl+S or close)',
   'status.oneTab': 'Only one tab open',
@@ -1018,6 +1024,7 @@ export default {
   'bib.count': 'References · {n}',
   'graph.stats': '{n} documents · {m} links · scroll to zoom / drag to pan / drag a node to reposition / click a node to open',
   'tab.scratchSuffix': ' (no save location chosen)',
+  'tab.diskRemovedSuffix': ' (deleted from disk)',
   'stats.zero': '0 words',
   'stats.under1min': '{n} words · under 1 minute',
   'stats.minutes': '{n} words · about {min} minutes',
