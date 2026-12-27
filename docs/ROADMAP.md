@@ -25,7 +25,7 @@
 | 8 | 鸿蒙端（HarmonyOS NEXT，社区移植版 Tauri） | 中 | 大 | 高 | ✅ | H（单独立项） |
 | 9 | 云端版（与桌面功能等价） | 高 | 特大 | 高 | ✅ | K（单独立项） |
 | 10 | 苹果移动端（iOS / iPadOS，Tauri v2） | 中 | 大 | 高 | ✅ | L（单独立项） |
-| 11 | [平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md) | 高 | 按专题拆分 | 中–高 | 本地优先 | M01–M18（按依赖推进） |
+| 11 | [平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md) | 高 | 按专题拆分 | 中–高 | 本地优先 | M01–M26（按依赖推进） |
 
 ## 三、各方向细化
 
@@ -73,7 +73,7 @@
 ### 6. 插件系统 v2
 - 现状（P2 v1）：钩子与主线程**同权、无沙箱**；schema 创建后不可变，故不支持运行时扩展节点。
 - 按依赖链拆为 **F1~F4**，逐块独立立项（每块各自 spec → plan → 实现）：
-  - ✅ **F1（已完成）**：**文件夹化插件包 + 声明式清单 + 权限同意软闸门**——`.notelume-plugins/<id>/{manifest.json,main.js}`（目录名===`manifest.id`，**破坏性**：不再识别平铺 `.js`、仅面板提示迁移）；Rust `list_plugins` 只当文件系统枚举器（读 `manifestRaw`+探 `mainExists`、**不解析 JSON/不校 id·scope**，唯一真源移到前端 `src/plugin-manifest.js`）；首载**一律弹**同意（含空权限），consent 存 localStorage `nl-plugin-consent`，权限变更重弹；面板显权限 chip/版本·作者/旧版提示 + 授予/重设。**纯声明+知情同意，不改 ctx、不做技术拦截**。见 [`docs/superpowers/specs/2026-10-15-plugin-manifest-permission-design.md`](superpowers/specs/2026-10-15-plugin-manifest-permission-design.md)。**含 Rust，须重启 `tauri dev` 重编生效**。
+  - ✅ **F1（已完成）** [文件夹化插件包与声明式清单](superpowers/specs/2026-10-15-plugin-manifest-permission-design.md)要求首次加载征得同意，包含空权限包。[M22](superpowers/specs/2026-12-27-plugin-trust-design.md) 将授权按库和包分别保存，清单或入口源码变化时重新询问。旧的按 ID 记录不再复用。主线程插件仍与应用同权。
   - ⏳ **F2（待做）**：**`registerNodeSpec` 支持**（消费 F1 预留的 `schema` scope）——受 ProseMirror「schema 不可变」约束，需设计「装配前收集插件 spec、统一构建 schema」的加载时机（热加载需重建 state/视图），是扩展语法的唯一入口。
   - ⏳ **F3（待做）**：**权限技术拦截 + 可选隔离**——把 F1 的 scope 契约落成 ctx 能力包装 / `fetch`·fs·git 运行时拦截；混合隔离路线（默认 Obsidian 式信任 + 非编辑器类插件可选 Worker）。深度 PM 集成与硬沙箱互斥，故隔离只对放弃编辑器钩子的插件开放。
   - ⏳ **F4（待做）**：**插件市场**——在线发现/安装/更新/策展，依赖 F1 文件夹包作分发单元。四块齐备才谈得上生态。
@@ -100,11 +100,13 @@
 
 ### 11. 平台与使用场景适配
 
-2026-12-27 新增[平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md)及 18 份独立设计。以下优先级只用于批次 M，所有新专题均待验证。G、H、K、L 各自的首版范围保持不变。
+2026-12-27 新增[平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md)及 26 份独立设计。M19–M22 已实现部分桌面保护，[本轮复核](测试交付物/2026-12-27-桌面保护与依赖复核.md)列出自动化结果和待测范围。以下优先级只用于批次 M。G、H、K、L 各自的首版范围保持不变。
 
-- **P0（M01–M04）** 先让[跨端保存与冲突恢复](superpowers/specs/2026-12-27-vault-save-design.md)和[桌面更新](superpowers/specs/2026-12-27-desktop-update-design.md)覆盖多开、外部修改与未保存标签，同时验证[输入法和无障碍](superpowers/specs/2026-12-27-input-accessibility-design.md)、[系统凭据与 AI 数据范围](superpowers/specs/2026-12-27-credentials-ai-design.md)。
-- **P1（M05–M13）** 扩展 Windows ARM64、Linux ARM64 与国产发行版、浏览器和 ChromeOS，再按宿主能力推进 WebDAV、Firefox / Safari 剪藏、移动分享、大屏、迁移和低内存适配。
-- **P2（M14–M18）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。设备与渠道按实际测试结果单独开放。
+- **P0（M01–M04、M19–M22）** 先让[跨端保存与冲突恢复](superpowers/specs/2026-12-27-vault-save-design.md)和[桌面更新](superpowers/specs/2026-12-27-desktop-update-design.md)覆盖多开、外部修改与未保存标签，同时验证[输入法和无障碍](superpowers/specs/2026-12-27-input-accessibility-design.md)、[系统凭据与 AI 数据范围](superpowers/specs/2026-12-27-credentials-ai-design.md)。
+  本轮补充[今日速记](superpowers/specs/2026-12-27-daily-protection-design.md)、[附件清理](superpowers/specs/2026-12-27-attachment-cleanup-safety-design.md)、[多实例设置](superpowers/specs/2026-12-27-settings-concurrency-design.md)和[插件信任](superpowers/specs/2026-12-27-plugin-trust-design.md)。普通文档冲突恢复和插件沙箱仍待实施。
+- **P1（M05–M13、M23–M25）** 扩展 Windows ARM64、Linux ARM64 与国产发行版、浏览器和 ChromeOS，再按宿主能力推进 WebDAV、Firefox / Safari 剪藏、移动分享、大屏、迁移和低内存适配。
+  本地资料整理与换机单列[移动修链](superpowers/specs/2026-12-27-rename-links-design.md)、[整库备份恢复](superpowers/specs/2026-12-27-vault-restore-design.md)、[跨端偏好迁移](superpowers/specs/2026-12-27-settings-transfer-design.md)。
+- **P2（M14–M18、M26）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。另评估[语音输入与录音清理](superpowers/specs/2026-12-27-voice-input-design.md)。设备与渠道按实际测试结果单独开放。
 
 ## 四、建议执行批次（顺序）
 
@@ -131,4 +133,4 @@
 - **知识图谱大图 / 复杂 3D**：维持"可选附加、不默认渲染"的既定取舍。
 
 ---
-_本文档为规划草案，随每批次落地后回填状态（未开始 / 进行中 / 已完成）。当前：批次 A/B/C/D 已完成；批次 E（Git 集成 L + R1 + R1-B + R2 + R3，R4 经评估不做 LFS）已闭环；批次 F（插件 v2）已拆 F1~F4，**F1（文件夹化清单 + 权限同意软闸门）已完成**、F2/F3/F4 待做；批次 G（移动端）Android 首版设计完成、待实现，iOS 走批次 L；批次 H（鸿蒙端）设计已修订、待 Phase 0 独立构建、真机授权与安全保存验证；批次 K（云端版）设计完成、待 Phase 0（`note-core` 抽取 + 全栈闭环）；批次 L（苹果端）设计完成、待 Phase 0（macOS 构建 + bookmark 闸口）；功能项 I（docx 导入）及其前置 **功能项 J（编辑器无损扩展：脚注 + 合并表）均已完成**。批次 M 已形成 18 份适配设计提案，待验证。_
+_本文档为规划草案，随每批次落地后回填状态（未开始 / 进行中 / 已完成）。当前：批次 A/B/C/D 已完成；批次 E（Git 集成 L + R1 + R1-B + R2 + R3，R4 经评估不做 LFS）已闭环；批次 F（插件 v2）已拆 F1~F4，**F1（文件夹化清单 + 权限同意软闸门）已完成**、F2/F3/F4 待做；批次 G（移动端）Android 首版设计完成、待实现，iOS 走批次 L；批次 H（鸿蒙端）设计已修订、待 Phase 0 独立构建、真机授权与安全保存验证；批次 K（云端版）设计完成、待 Phase 0（`note-core` 抽取 + 全栈闭环）；批次 L（苹果端）设计完成、待 Phase 0（macOS 构建 + bookmark 闸口）；功能项 I（docx 导入）及其前置 **功能项 J（编辑器无损扩展：脚注 + 合并表）均已完成**。批次 M 已形成 26 份独立设计，M19–M22 的桌面保护部分实现，其余按专题验证。_
