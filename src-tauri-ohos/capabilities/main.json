@@ -1,0 +1,6 @@
+{
+  "identifier": "main-window",
+  "description": "Local NoteLume editor. Files are only available through the selected vault.",
+  "windows": ["main"],
+  "permissions": []
+}

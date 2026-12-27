@@ -1,0 +1,5 @@
+{
+  "name": "libnotelume_ohos.so",
+  "version": "0.3.4",
+  "types": "./Index.d.ts"
+}

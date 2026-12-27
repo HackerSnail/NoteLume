@@ -1,0 +1,20 @@
+{
+  "productName": "NoteLume",
+  "version": "0.3.4",
+  "identifier": "app.notelume.harmony",
+  "build": {
+    "frontendDist": "./dist"
+  },
+  "app": {
+    "windows": [
+      { "label": "main", "title": "NoteLume", "devtools": false }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../src-tauri/icons/icon.png"]
+  }
+}

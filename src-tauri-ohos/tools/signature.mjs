@@ -1,0 +1,107 @@
+import { execFileSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID, X509Certificate } from 'node:crypto'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { kaihongBundle } from './kaihong.mjs'
+
+function certificates(path) {
+  return readFileSync(path, 'utf8').match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)
+    .map(pem => new X509Certificate(pem))
+}
+
+// Never echo a subprocess command, the device ID, or the key store password.
+function javaTool(env, cwd, name, args) {
+  try {
+    return execFileSync(join(env.JAVA_HOME, 'bin', process.platform === 'win32' ? name + '.exe' : name), args, {
+      cwd, encoding: 'utf8', env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+    })
+  } catch (error) {
+    const operation = name === 'java' ? args[2] : 'list'
+    const code = error.code || error.status
+    const sdk = [error.stdout, error.stderr].join('\n').match(/ERROR: (\d+)/)?.[1]
+    if (sdk) console.warn('SDK error ' + sdk)
+    throw new Error(name + ' ' + operation + ' 执行失败 (' + code + ')。请检查调试证书和签名工具配置。')
+  }
+}
+
+function signer(env, cwd, operation, ...args) {
+  const jar = join(env.OHOS_HOME, 'toolchains/lib/hap-sign-tool.jar')
+  const result = javaTool(env, cwd, 'java', ['-jar', jar, operation, ...args])
+  if (!result.toLowerCase().includes(operation + ' success')) throw new Error('HAP ' + operation + ' 失败')
+}
+
+export function verifySignature(env, hap) {
+  const dir = mkdtempSync(join(tmpdir(), 'notelume-verify-'))
+  try {
+    signer(env, dir, 'verify-app', '-inFile', hap, '-outCertChain', 'chain.cer', '-outProfile', 'profile.p7b')
+    const cert = certificates(join(dir, 'chain.cer')).find(cert => !cert.ca)
+    if (!cert || Date.parse(cert.validFrom) > Date.now() || Date.parse(cert.validTo) < Date.now()) {
+      throw new Error('应用签名证书无效或已过期。')
+    }
+    return cert.fingerprint256.replaceAll(':', '').toLowerCase()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+// OpenHarmony SDK demo signer, exclusively for an authorized KaiHong test VM.
+// This never edits the SDK key store and cannot sign the main app or release builds.
+export function signKaihong({ env, dir, unsigned, signed, metadata, udid }) {
+  if (!metadata.debug || metadata.bundle !== kaihongBundle || metadata.minApi !== 23 ||
+      !/^[a-f0-9]{64}$/i.test(udid)) throw new Error('只允许为已授权的开鸿虚拟机签名调试包。')
+  const password = env.OHOS_SDK_TEST_PASSWORD
+  if (!password) throw new Error('请为当前进程设置 OpenHarmony 示例密钥库的 OHOS_SDK_TEST_PASSWORD。')
+  const lib = join(env.OHOS_HOME, 'toolchains/lib')
+  const profileCert = join(lib, 'OpenHarmonyProfileDebug.pem')
+  const store = join(dir, 'dev.p12')
+  const appCert = join(dir, 'app.pem')
+  const key = 'notelume-kaihong-dev'
+  mkdirSync(dir, { recursive: true })
+  if (!existsSync(store)) copyFileSync(join(lib, 'OpenHarmony.p12'), store)
+  const options = ['-keyPwd', password, '-keystorePwd', password, '-keystoreFile', store]
+  const algorithm = ['-signAlg', 'SHA256withECDSA']
+  const sign = ['-mode', 'localSign', ...algorithm, ...options]
+  if (!existsSync(appCert)) {
+    const chain = certificates(profileCert)
+    const root = chain.find(cert => cert.ca && cert.issuer === cert.subject)
+    const sub = chain.find(cert => cert.ca && cert.issuer === root.subject && cert.subject !== root.subject)
+    writeFileSync(join(dir, 'root.cer'), root.toString())
+    writeFileSync(join(dir, 'sub.cer'), sub.toString())
+    const keys = javaTool(env, dir, 'keytool', ['-list', '-keystore', store, '-storepass', password])
+    if (!keys.includes(key)) signer(env, dir, 'generate-keypair', '-keyAlias', key,
+      '-keyAlg', 'ECC', '-keySize', 'NIST-P-256', ...options)
+    signer(env, dir, 'generate-app-cert', '-keyAlias', key, ...algorithm,
+      '-issuer', 'C=CN,O=OpenHarmony,OU=OpenHarmony Team,CN=OpenHarmony Application CA',
+      '-issuerKeyAlias', 'openharmony application ca', '-issuerKeyPwd', password,
+      '-subject', 'C=CN,O=OpenHarmony,OU=NoteLume,CN=NoteLume KaiHong Debug',
+      '-subCaCertFile', 'sub.cer', '-rootCaCertFile', 'root.cer', '-outForm', 'certChain',
+      '-outFile', appCert, '-validity', '365', ...options)
+  }
+
+  const cert = certificates(appCert).find(cert => !cert.ca)
+  const template = JSON.parse(readFileSync(join(lib, 'UnsgnedDebugProfileTemplate.json'), 'utf8'))
+  const now = Math.floor(Date.now() / 1000)
+  template.uuid = randomUUID()
+  template.validity = { 'not-before': now - 3600, 'not-after': Math.min(now + 30 * 86400, Date.parse(cert.validTo) / 1000) }
+  template['bundle-info']['bundle-name'] = kaihongBundle
+  template['bundle-info']['development-certificate'] = cert.toString().trim() + '\n'
+  template['debug-info']['device-ids'] = [udid]
+  template.acls['allowed-acls'] = []
+  template.permissions['restricted-permissions'] = []
+  const profile = join(dir, 'debug.json')
+  const signedProfile = join(dir, 'debug.p7b')
+  writeFileSync(profile, JSON.stringify(template, null, 2))
+  try {
+    signer(env, dir, 'sign-profile', '-keyAlias', 'openharmony application profile debug',
+      '-profileCertFile', profileCert, '-inFile', profile, '-outFile', signedProfile, ...sign)
+    signer(env, dir, 'sign-app', '-keyAlias', key, '-appCertFile', appCert,
+      '-profileFile', signedProfile, '-inFile', unsigned, '-outFile', signed, '-compatibleVersion', '23', ...sign)
+  } finally {
+    rmSync(profile, { force: true })
+    rmSync(signedProfile, { force: true })
+  }
+  if (verifySignature(env, signed) !== cert.fingerprint256.replaceAll(':', '').toLowerCase()) {
+    throw new Error('应用签名和本机调试证书不一致。')
+  }
+}

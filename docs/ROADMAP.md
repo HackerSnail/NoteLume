@@ -84,8 +84,9 @@
 
 ### 8. 鸿蒙端（HarmonyOS NEXT，社区移植版 Tauri）
 - [鸿蒙手机端设计](superpowers/specs/2026-11-08-harmonyos-tauri-design.md)于 2026-12-27 修订。首版最低安装版本为 API 26.0.0，只支持经验证的本地文件夹。API 20–25 不提供同包降级，单文件模式另议。
-- 鸿蒙使用独立的 `src-tauri-ohos/` 工程，固定社区版 Tauri 工具链，复用现有 JavaScript 编辑器，Rust 通过 ArkTS 文件桥访问用户授权目录。`VaultFs`、单库锁定与移动壳层待实现或合入。
-- Phase 0 先验证 API 26 干净构建、签名真机异步调用、持久授权、冷启动及整机重启后的目录操作、安全替换与草稿恢复。通过后再移植界面。参考镜像使用 API 20，`FILE_ACCESS_PERSIST` 的市场审批单独核验。
+- 鸿蒙使用独立的 `src-tauri-ohos/` 工程，固定社区版 Tauri 工具链，复用现有 JavaScript 编辑器，Rust 通过 ArkTS 文件桥访问用户授权目录。`src/harmony/` 在构建期替换 Tauri API 与平台钩子，桌面构建不含这一层。
+- 2026-12-28：API 26 主包（arm64-v8a 与 x86_64，手机与二合一）已在本机构建并通过包内容校验，未做发布签名，未装到 HarmonyOS 设备。开鸿 API 23 测试电脑已验证启动、恢复知识库、强杀后不写入未保存内容并出现草稿入口。保存落盘、整机重启、撤权与升级安装未验证，见[鸿蒙平板与电脑复核](测试交付物/2026-12-28-鸿蒙平板与电脑复核.md)。
+- Phase 0 仍需在 API 26 设备上验证签名安装、持久授权、冷启动及整机重启后的目录操作、安全替换与草稿恢复。参考镜像使用 API 20，`FILE_ACCESS_PERSIST` 的市场审批单独核验。
 
 ### 9. 云端版（与桌面功能等价）
 - 批号用 K，避开已被功能项占用的 I / J。Tauri 是桌面壳，不能直接跑多租户服务；`web` 分支是单用户沙盒（Node、无鉴权、内存索引、无 Git/docx/导出），不能当云端后端。
@@ -106,7 +107,7 @@
   本轮补充[今日速记](superpowers/specs/2026-12-27-daily-protection-design.md)、[附件清理](superpowers/specs/2026-12-27-attachment-cleanup-safety-design.md)、[多实例设置](superpowers/specs/2026-12-27-settings-concurrency-design.md)和[插件信任](superpowers/specs/2026-12-27-plugin-trust-design.md)。普通文档的跨平台文件提供方、速记重启恢复和插件沙箱仍待实施。
 - **P1（M05–M13、M23–M25）** 扩展 Windows ARM64、Linux ARM64 与国产发行版、浏览器和 ChromeOS，再按宿主能力推进 WebDAV、Firefox / Safari 剪藏、移动分享、大屏、迁移和低内存适配。
   本地资料整理与换机单列[移动修链](superpowers/specs/2026-12-27-rename-links-design.md)、[整库备份恢复](superpowers/specs/2026-12-27-vault-restore-design.md)、[跨端偏好迁移](superpowers/specs/2026-12-27-settings-transfer-design.md)。
-- **P2（M14–M18、M26）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。另评估[语音输入与录音清理](superpowers/specs/2026-12-27-voice-input-design.md)。设备与渠道按实际测试结果单独开放。
+- **P2（M14–M18、M26）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。[M16 已构建出 API 26 主包并在开鸿测试电脑上完成首轮真机检查](测试交付物/2026-12-28-鸿蒙平板与电脑复核.md)，Phase 0 未通过。另评估[语音输入与录音清理](superpowers/specs/2026-12-27-voice-input-design.md)。设备与渠道按实际测试结果单独开放。
 
 ## 四、建议执行批次（顺序）
 

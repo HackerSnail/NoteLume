@@ -1,0 +1,122 @@
+/* Only the Harmony entry loads these rules. The editor, inspector, menus,
+   icons, settings and color variables all come from the desktop app. */
+html[data-tauri-platform=harmony] .win-btns,
+.nl-drag-corner, #oh-phone, #oh-library, #oh-shade, #oh-tools:empty,
+#app .toolbar [hidden], .panel:has(> #plugins),
+html[data-device=preview] .panel:has(> #git),
+html[data-device=preview] #nl-menubar [data-group=git] { display: none !important; }
+#app .toolbar { padding: 7px 12px; }
+#app #oh-brand { font-size: 14px; font-weight: 700; letter-spacing: .1em; flex: none; }
+#oh-tools { display: flex; align-items: center; gap: 4px; }
+#oh-tools label { cursor: pointer; display: inline-flex; align-items: center; padding: 6px; color: var(--muted); }
+#oh-tools label:has(:checked) { color: var(--accent); }
+#oh-tools .autosave-toggle input, #oh-tools .autosave-toggle span, #oh-tools #btn-find span,
+#oh-tools #btn-replace span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+#app .toolbar #btn-theme { display: inline-flex; gap: 6px; align-items: center; }
+#app #nl-menubar { flex-shrink: 0; }
+#app .sidebar { max-width: 35vw; }
+#app .inspector { max-width: 29vw; }
+#app .filename { text-overflow: ellipsis; }
+#app .toolbar .side-corner { flex: none; }
+#harmony-start-error { position: fixed; z-index: 10000; padding: 1em; bottom: 12px; left: 12px; right: 12px; color: var(--fg); background: var(--bg-panel); border: 1px solid var(--accent); border-radius: 8px; }
+dialog.oh-question { margin: auto; width: min(420px, 90vw); padding: 20px; background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border); border-radius: 12px; }
+dialog.oh-question::backdrop { background: #0007; }
+dialog.oh-question p { overflow-wrap: anywhere; white-space: pre-wrap; }
+dialog.oh-question .nl-prompt-row { flex-wrap: wrap; }
+html[data-access-lost] :is(#filetree,#search-results,#backlinks,#outgoing,#snapshots) { visibility: hidden; }
+@media (min-width: 1130px) {
+  #btn-tools { display: none; }
+}
+@media (min-width: 800px) and (max-width: 1100px) {
+  #app .sidebar, #app .inspector { max-width: 24vw; }
+  #app .toolbar { gap: 4px; }
+  #docstats { max-width: 11vw; }
+  #app .editor { padding-right: 22px; }
+}
+html[data-form-factor=phone] { --oh-bar: 48px; }
+html[data-form-factor=phone] #app {
+  position: fixed;
+  top: var(--oh-top, 0);
+  left: 0;
+  width: 100%;
+  height: var(--oh-viewport, 100dvh);
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+html[data-form-factor=phone] #app .toolbar { gap: 0; padding: 2px 6px; min-width: 0; flex-wrap: nowrap; }
+html[data-form-factor=phone] #app :is(#docstats,#filename,#oh-brand,.nl-gutter,.nl-resizer,.nl-pane-strip-btns,.nl-outline-rail),
+html[data-form-factor=phone] #nl-menubar button:not([data-group=file]) { display: none !important; }
+html[data-form-factor=phone] #app .toolbar button { min-width: 36px; min-height: 40px; padding: 6px; flex: none; }
+html[data-form-factor=phone] #app .toolbar button .nl-ico { width: 17px; height: 17px; }
+html[data-form-factor=phone] #app #oh-phone { display: flex !important; align-items: center; }
+html[data-form-factor=phone] #app .toolbar .side-corner { display: flex; gap: 0; order: -1; }
+html[data-form-factor=phone] #app .toolbar .side-corner-btn { border: 0; color: var(--fg); background: none; opacity: .86; }
+html[data-form-factor=phone] #app .toolbar .side-corner-btn[aria-expanded=true] { color: var(--accent); background: var(--hover); }
+html[data-form-factor=phone] #app .toolbar .side-corner-btn[data-tab=outline] { display: none; }
+html[data-form-factor=phone] #app #note-warning:not([hidden]) {
+  position: absolute;
+  z-index: 9;
+  right: 8px;
+  bottom: 12px;
+  background: var(--bg-panel);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 9px;
+  max-width: 90vw;
+}
+html[data-form-factor=phone] #app :is(.sidebar,.inspector) {
+  display: none !important;
+  position: absolute;
+  inset-block: 0;
+  width: min(88vw, 380px);
+  max-width: none;
+  z-index: 45;
+  box-sizing: border-box;
+  padding: 12px;
+  box-shadow: 0 6px 28px #0003;
+}
+html[data-form-factor=phone] #app .sidebar { left: 0; }
+html[data-form-factor=phone] #app .inspector { right: 0; }
+html[data-form-factor=phone]:is([data-drawer=files],[data-drawer=outline]) #app #sidebar,
+html[data-form-factor=phone]:is([data-drawer=inspector],[data-drawer=ai]) #app #inspector { display: flex !important; }
+html[data-form-factor=phone][data-drawer=inspector] #ai-panel,
+html[data-form-factor=phone][data-drawer=ai] #insp-body { display: none !important; }
+html[data-form-factor=phone][data-drawer=ai] #app #ai-panel { flex: 1; border-top: 0; }
+html[data-form-factor=phone][data-drawer] #app #oh-shade { display: block !important; position: absolute; inset: 0; z-index: 40; background: #0006; }
+html[data-form-factor=phone] #app #oh-library { display: flex !important; align-items: center; margin: 0 0 9px; }
+#oh-library span { flex: 1; font-weight: bold; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+#oh-library button { width: 42px; height: 40px; background: transparent; border: 0; color: var(--fg); }
+#oh-library .nl-ico { width: 18px; height: 18px; }
+html[data-form-factor=phone] #app :is(.side-tab,.tree-file,.outline-item,.search-input) { min-height: 38px; font-size: 15px; }
+html[data-form-factor=phone] #app .tree-file { display: flex; align-items: center; }
+html[data-form-factor=phone] #app .nl-pane-strip { height: 38px; }
+html[data-form-factor=phone] #app .tab { font-size: 14px; height: 37px; min-width: 0; max-width: 75vw; }
+html[data-form-factor=phone] #app .tab-x { width: 28px; height: 30px; }
+html[data-form-factor=phone] #app .nl-fmt-bar { overflow-x: auto; min-height: 36px; }
+html[data-form-factor=phone] #app .nl-fmt-bar button { width: 38px; height: 34px; flex: none; }
+html[data-form-factor=phone] #app .nl-split { display: contents; }
+html[data-form-factor=phone] #app .nl-split .nl-pane:not(.focused) { display: none; }
+html[data-form-factor=phone] #app .nl-pane { flex: 1 1 auto !important; width: 100% !important; }
+html[data-form-factor=phone] #app .editor { padding: 24px 18px 84px; }
+html[data-form-factor=phone] #app .editor.nl-has-gutter { padding-left: 32px; }
+html[data-form-factor=phone] #app .nl-ln-gutter { width: 28px; }
+html[data-form-factor=phone] #app .nl-ln-num { right: 7px; font-size: 10px; }
+html[data-form-factor=phone] #app .ProseMirror h1 { font-size: 1.65em; }
+html[data-form-factor=phone] #app .ProseMirror h2 { font-size: 1.32em; }
+html[data-form-factor=phone] #app .ProseMirror { overflow-wrap: anywhere; }
+html[data-form-factor=phone] :is(.nl-prompt,.nl-note-dialog,.nl-palette,.nl-menu-pop,.cv-menu,.snapshot-dialog) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: calc(100vw - 20px);
+  max-height: calc(var(--oh-viewport, 100dvh) - 28px);
+  overflow-y: auto;
+}
+html[data-form-factor=phone] .nl-prompt-row { flex-wrap: wrap; }
+@media (max-width: 367px) {
+  html[data-form-factor=phone] #app .toolbar button { min-width: 33px; padding: 4px; }
+  html[data-form-factor=phone] #app #oh-commands { display: none; }
+}
+@media (max-height: 480px) {
+  html[data-form-factor=phone] #app .toolbar button { min-height: 32px; }
+  html[data-form-factor=phone] #app .editor { padding-top: 14px; }
+}

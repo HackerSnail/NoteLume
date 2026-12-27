@@ -1,0 +1,53 @@
+[package]
+name = "notelume-harmony"
+version = "0.3.4"
+description = "NoteLume for HarmonyOS phones and PCs"
+authors = ["NoteLume"]
+license = "Apache-2.0"
+edition = "2021"
+
+[workspace]
+resolver = "2"
+exclude = [".deps", "gen"]
+
+[lib]
+name = "notelume_ohos"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+cap-std = "4"
+cap-fs-ext = "4"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+pulldown-cmark = "0.13"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+roxmltree = "0.20"
+docx-rs = "0.4"
+git2 = { version = "0.19", default-features = false, features = ["vendored-libgit2"] }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+tauri = { path = ".deps/tauri/crates/tauri", version = "=2.11.6", default-features = false, features = ["wry", "compression"] }
+napi-ohos = { version = "=1.2.0", features = ["napi8"] }
+napi-derive-ohos = "=1.2.0"
+tokio = { version = "1", features = ["sync"] }
+rustix = { version = "1", features = ["fs"] }
+
+[build-dependencies]
+tauri-build = { path = ".deps/tauri/crates/tauri-build", version = "=2.6.3" }
+napi-build-ohos = "=1.2.0"
+
+[patch.crates-io]
+libz-sys = { path = ".deps/libz-sys" }
+tao = { path = ".deps/tao" }
+wry = { path = ".deps/wry" }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+opt-level = "s"
+strip = true
