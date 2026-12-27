@@ -176,6 +176,16 @@ node scripts/wrap-mac-dmg.mjs                                           # 补 ad
 
 卷宗名里的架构段由收尾脚本读二进制得出，Apple Silicon 落 `_aarch64`、Intel 落 `_x64`。Intel 包默认由 CI 在 Intel runner 上原生打；要在 Apple Silicon 上交叉打，先 `rustup target add x86_64-apple-darwin`，构建加 `--target x86_64-apple-darwin`，产物落在 `src-tauri/target/x86_64-apple-darwin/release/bundle`，收尾脚本把该目录整体作为参数传进去。补签后的包仍未公证，`spctl -a -t exec` 照旧 rejected，收件人侧的处理办法见上面的「打开说明」。
 
+### 多窗口保存与草稿恢复
+
+以下功能适用于当前源码中的桌面 Markdown 编辑器。已安装的旧版本可能没有这些入口。
+
+1. 两个窗口编辑同一篇笔记时，先保存的版本留在磁盘。另一窗口发现改动后会暂停自动保存。点击顶栏的「保存冲突」或按 `Ctrl+S`，并排查看自己的内容和磁盘原文。
+2. 想两份都保留，选「另存副本…」并指定新文件名。选「保留草稿并重载」会把当前稿留在本机，再读入核对过的磁盘版。选「使用我的版本…」需要再次确认。确认期间原件又变了，需重新核对。
+3. 异常退出后，打开「文件 → 恢复本地草稿…」查看已落盘的草稿。可以先导出副本，确认无误后再手动删除。原目录离线时也可以导出。
+
+即使关闭自动保存，编辑器也会在本机应用数据目录保存**未加密的草稿**。最后一次草稿写入之后的输入仍可能丢失。库内的 `.notelume-backup/` 另存写前副本和历史快照，跟随库目录复制时请留意其中的旧内容。详见[保存设计与验证范围](docs/superpowers/specs/2026-12-27-vault-save-design.md)。
+
 ### 进阶：用 Quarkdown 让笔记可编程
 
 这是 NoteLume 区别于 Typora / Obsidian 的一张王牌：md 里可以直接写 `.var` / `.foreach` / `.if` 这类指令，编辑器出求值结果——快照式预览，光标移出指令区即渲染，源文件一个字节不动；导出 HTML / 幻灯片 / 整站 / PDF 时同样展开。
@@ -385,6 +395,16 @@ node scripts/wrap-mac-dmg.mjs                                           # ad-hoc
 `打开说明.txt` inside the DMG comes from `docs/macOS打开说明.txt`: the wrap script stages it after signing, so it is outside signature verification — edit that file to change what recipients see, then rerun `node scripts/wrap-mac-dmg.mjs` to re-roll. The volume root also holds `NoteLume.app` and an `Applications` symlink, and any `.DS_Store` is stripped before rolling.
 
 The architecture suffix in the DMG name (`_aarch64` for Apple Silicon, `_x64` for Intel) comes from reading the binary itself. Intel builds are produced natively on an Intel CI runner; to cross-build one on Apple Silicon, run `rustup target add x86_64-apple-darwin` first, add `--target x86_64-apple-darwin` to the build, and pass `src-tauri/target/x86_64-apple-darwin/release/bundle` to the wrap script. Re-signing does not mean notarization, so `spctl -a -t exec` still rejects the bundle — recipients follow the steps listed above.
+
+### Save conflicts and local recovery
+
+These features are in the desktop Markdown editor on the current branch. Older releases may lack these controls.
+
+1. When two windows edit the same note, the first save stays on disk. The other window pauses autosave when it detects the change. Click **Save conflict** or press `Ctrl+S` to compare both versions.
+2. Choose **Save a copy…** and pick a new name to keep both files. **Keep draft and reload** keeps your edits locally and opens the version you reviewed. **Use my version…** requires confirmation and checks the file again before replacing it.
+3. After an interruption, open **File → Recover local drafts…**. You can export a draft while the original folder is offline. Delete it when you no longer need it.
+
+Even with autosave off, the app keeps **unencrypted local drafts** in its application data folder. Edits since the last successful draft write may be lost. The vault’s `.notelume-backup/` folder contains previous versions, so check its contents before sharing the folder.
 
 ### Advanced: Programmable Notes with Quarkdown
 
