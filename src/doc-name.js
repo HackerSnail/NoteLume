@@ -15,6 +15,16 @@
 
 import { splitFrontmatter } from './frontmatter.js'
 
+const MARKDOWN_EXT = /\.(?:md|markdown)$/i
+
+export function isMdDocName(name) {
+  return MARKDOWN_EXT.test(name || '')
+}
+
+export function stripMarkdownExtension(name) {
+  return String(name ?? '').replace(MARKDOWN_EXT, '')
+}
+
 // Windows / macOS / Linux 三家的交集里最保险的长度；再长还有路径总长限制，宁短勿长
 const MAX_NAME_LEN = 80
 // Windows 设备名（不区分大小写，带扩展名也不行）——叫 con.md 的目录在某些系统上打不开
@@ -92,7 +102,7 @@ export function suggestFileName(md, fallback = '') {
  * @param {string} untitledWord 当前语言的「未命名」（t('doc.untitled')）
  */
 export function isDefaultDocName(name, untitledWord = '') {
-  const base = String(name == null ? '' : name).replace(/\.md$/i, '')
+  const base = stripMarkdownExtension(name)
   const word = String(untitledWord || '').trim()
   if (word) {
     const esc = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

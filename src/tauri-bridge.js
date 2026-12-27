@@ -7,6 +7,7 @@ import { listen } from '@tauri-apps/api/event'
 import { t } from './i18n.js'
 import { attachmentLink, base64ToBytes, pastedImageName } from './attachments.js'
 import { IMG_EXTS, isImageRel } from './image-exts.js'
+import { isMdDocName } from './doc-name.js'
 
 /** 打开文件夹选择器，返回选中的知识库根目录（取消返回 null） */
 export async function pickFolder() {
@@ -82,6 +83,14 @@ export function scanVault(vaultRoot) {
   return invoke('scan_vault', { vaultRoot })
 }
 
+export function scanAttachmentFiles(vaultRoot) {
+  return invoke('scan_attachment_files', { vaultRoot })
+}
+
+export function trashAttachment(vaultRoot, path, stamp) {
+  return invoke('trash_attachment', { vaultRoot, path, stamp })
+}
+
 /** 双击 md 时一次取回「单文档 / 知识库」判定与同次扫描出的文件树 */
 export function inspectMdOpenTarget(path) {
   return invoke('inspect_md_open_target', { path })
@@ -100,6 +109,14 @@ export function readMdFile(vaultRoot, path) {
 /** 写回库内 md 内容 */
 export function writeMdFile(vaultRoot, path, content) {
   return invoke('write_md_file', { vaultRoot, path, content })
+}
+
+export function openDailyNote(vaultRoot, path, seed) {
+  return invoke('open_daily_note', { vaultRoot, path, seed })
+}
+
+export function saveDailyNote(vaultRoot, path, expected, content) {
+  return invoke('save_daily_note', { vaultRoot, path, expected, content })
 }
 
 /** 按界面语言修正桌面 / 开始菜单快捷方式名（中文 文溯，其它 NoteLume）。 */
@@ -216,10 +233,10 @@ export function probeExternalDrop(path) {
 // 跨语言没法共享，改动要手工同步）。这里保留 isImagePath 这个名字，既有调用点不动。
 export { IMG_EXTS, isImageRel as isImagePath }
 
-/** 判断一个外部拖入的文件是否可导入（与文件树一致的 .md/.canvas + 图片白名单） */
+/** 判断一个外部拖入的文件是否可导入（Markdown、Canvas 和图片白名单）。 */
 export function isImportableFileName(name) {
   const n = (name || '').toLowerCase()
-  if (n.endsWith('.md') || n.endsWith('.canvas')) return true
+  if (isMdDocName(n) || n.endsWith('.canvas')) return true
   return isImageRel(n) // 白名单判定同样走 image-exts.js 的唯一真源
 }
 
@@ -361,14 +378,14 @@ export function readBackup(vaultRoot, backupRel) {
   return invoke('read_backup', { vaultRoot, backupRel })
 }
 
-/** P2：列出 <vault>/.notelume-plugins/ 下的插件文件 [{name, path}] */
+/** 列出当前库的插件包清单和旧式平铺文件。 */
 export function listPlugins(vaultRoot) {
   return invoke('list_plugins', { vaultRoot })
 }
 
-/** P2：读取一个插件源码（pluginRel 必须位于 .notelume-plugins/ 下） */
-export function readPlugin(vaultRoot, pluginRel) {
-  return invoke('read_plugin', { vaultRoot, pluginRel })
+/** 校验包路径与清单，返回待确认的源码、授权范围和内容指纹。 */
+export function readPlugin(vaultRoot, pluginRel, manifestRaw) {
+  return invoke('read_plugin', { vaultRoot, pluginRel, manifestRaw })
 }
 
 /** 读图片字节返回 data: URL（src 相对当前 md 或绝对，限库内） */
@@ -517,14 +534,14 @@ export function traySetRecent(paths) {
   return invoke('tray_set_recent', { paths })
 }
 
-/** 读取应用设置（<app_config_dir>/settings.json）：文件不存在 / 损坏时后端返回 null，前端回落默认值 */
+/** 读取应用设置，缺失返回 null。损坏的文件不能被默认值覆盖。 */
 export function readSettingsJson() {
   return invoke('read_settings_json', {})
 }
 
-/** 写入应用设置（Rust 侧临时文件 + rename 原子替换，参数为整个设置文档） */
-export function writeSettingsJson(settings) {
-  return invoke('write_settings_json', { settings })
+/** Rust 在同一把锁下读取最新文档并按路径更新。 */
+export function patchSettingsJson(changes) {
+  return invoke('patch_settings_json', { changes })
 }
 
 /** 剪藏设置保存后停旧起新本地 HTTP 服务，返回 { running, port } */

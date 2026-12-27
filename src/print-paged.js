@@ -5,6 +5,7 @@
 //  前半可离线单测；预分页本体依赖真实布局引擎，归真机验收。
 
 import { anchorSlug } from './heading-anchor.js'
+import { stripMarkdownExtension } from './doc-name.js'
 import { getLocale, t } from './i18n.js'
 import { numberingCss } from './heading-numbering.js'
 import { listNumberingCss } from './list-numbering.js'
@@ -43,7 +44,7 @@ export function loadPrintOptions() {
  */
 export function pdfPrintBaseName(currentFile = '') {
   const rel = String(currentFile || '').replace(/\\/g, '/')
-  const base = rel.slice(rel.lastIndexOf('/') + 1).trim().replace(/\.md$/i, '')
+  const base = stripMarkdownExtension(rel.slice(rel.lastIndexOf('/') + 1).trim())
   const cleaned = base.replace(/[\\/:*?"<>|]/g, '_').replace(/[. ]+$/g, '').trim()
   return cleaned || t('print.untitled')
 }

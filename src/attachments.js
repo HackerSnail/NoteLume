@@ -55,11 +55,7 @@ export { IMG_EXTS, isImageRel } from './image-exts.js'
 export const extOf = extOfPath
 
 /**
- * 是不是附件。范围就是图片白名单——**这不是偷懒，是上游决定的**：
- * scan_vault → scan_dir 只把 .md / .canvas / IMG_EXTS 三类文件放进树（lib.rs:361），
- * 树里根本不存在 pdf / mp3 这类条目，做一个「自定义附件类型」的设置只会是空头支票。
- * 要把范围扩到别的格式，得先放宽 Rust 的 scan_dir（那属另一项改动，见扫描面板的说明）。
- * exts 留作形参是为了那一天：调用方换一份清单即可，扫描口径不用动。
+ * 清理附件的范围限于图片白名单。Rust 的专用清单和删除命令也检查扩展名。
  */
 export function isAttachmentRel(rel, exts = IMG_EXTS) {
   const e = extOf(rel)
@@ -68,8 +64,7 @@ export function isAttachmentRel(rel, exts = IMG_EXTS) {
 }
 
 /**
- * 从库树（scan_vault 的 TreeNode 数组，或单测里合成的根节点）扁平化出附件清单。
- * scan_vault 返回的是库根下各子项的**数组**，单节点形状也要容忍（与 site-export 的 collectImages 同口径）。
+ * 接受清理所用的扁平清单，也兼容旧版的文件树和单节点输入。
  * @returns {{ list: Array<{rel,name,dir,ext}>, set: Set<string>, byBase: Map<string,string> }}
  */
 export function collectAttachments(tree, exts) {
@@ -89,7 +84,9 @@ export function collectAttachments(tree, exts) {
       if (set.has(rel)) return
       const name = baseName(rel)
       set.add(rel)
-      list.push({ rel, name, dir: dirname(rel), ext: extOf(rel) })
+      const file = { rel, name, dir: dirname(rel), ext: extOf(rel) }
+      if (node.stamp != null) file.stamp = node.stamp
+      list.push(file)
       const b = name.toLowerCase()
       if (!byBase.has(b)) byBase.set(b, rel)
     }
@@ -180,9 +177,9 @@ function squeeze(s) {
  * 未引用附件 = 附件清单里「相对路径与文件名都没在正文出现过」且不在忽略名单里的那些。
  * 强匹配（collectMentions）之后再过一道弱匹配兜底（filterBySqueeze）。
  * @param {object} p
- * @param {any} p.tree        scan_vault 结果
+ * @param {any} p.tree        scan_attachment_files 结果或文件树
  * @param {Array<{rel:string,text:string}>} p.docs 全库文档正文（md / markdown / canvas）
- * @param {string[]} p.exts   附件扩展名清单（默认 IMG_EXTS；上游 scan_dir 只放图片进树，见 isAttachmentRel）
+ * @param {string[]} p.exts   附件扩展名清单（默认 IMG_EXTS）
  * @param {string[]} p.ignored 用户点过「忽略此文件」的库内相对路径
  * @returns {{ candidates: Array<object>, scanned: number, attachments: number }}
  */
@@ -233,8 +230,7 @@ export async function scanUnusedAttachments({ vaultRoot, io, exts, ignored, onPr
     try {
       texts.push({ rel: docs[i], text: await io.readMd(vaultRoot, docs[i]) })
     } catch (e) {
-      // 读不回来的文档按「可能引用一切」处理更安全，但那样整库都不报候选了。
-      // 取中间：跳过这一篇（它就可能是某附件的唯一引用者，故在返回值里报出 failed 供界面提示）
+      // 仍可展示参考清单，但面板必须禁止删除，直到全部文档可读。
       texts.push({ rel: docs[i], text: '', failed: true })
     }
   }

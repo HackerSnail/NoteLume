@@ -279,7 +279,10 @@ checkAsync('有文档读不出来时不预勾候选（不可逆动作的门槛�
   await flush()
   const rows = bodyRows()
   assert.equal(rows.length, 1, 'orphan.png 是候选：' + labels().join('|'))
-  assert.equal(rows[0].querySelector('input[type=checkbox]').checked, false, '不预勾')
+  const checkbox = rows[0].querySelector('input[type=checkbox]')
+  assert.equal(checkbox.checked, false, '不预勾')
+  assert.equal(checkbox.disabled, true, '清单不全时不能手动勾选')
+  assert.equal(deleteBtn(null), undefined, '无删除入口')
   assert.ok(bodyText().includes(t('att.failedDocs', { n: 1 })), '并说明原因：' + bodyText())
   assert.equal(deleteBtn(1), undefined, '一个都没勾时按钮回到无条数形态')
   panel.close()
@@ -295,6 +298,87 @@ checkAsync('扫描前先刷盘：beforeScan 在 scanTree 之前被调', async ()
   panel.open()
   await flush()
   assert.deepEqual(order, ['flush', 'scanTree'], '刷盘必须发生在读盘之前')
+  panel.close()
+})
+
+checkAsync('保存失败时不扫描、不提供删除入口', async () => {
+  let scans = 0
+  const { panel } = makePanel({
+    beforeScan: async () => { throw new Error('save failed') },
+    scanTree: async () => { scans++; return ASSET_TREE },
+  })
+  panel.open()
+  await flush()
+  assert.equal(scans, 0)
+  assert.match(statusText(), /save failed/)
+  assert.equal(bodyRows().length, 0)
+  panel.close()
+})
+
+checkAsync('确认后再读一次，新增引用或读盘失败均阻止整批删除', async () => {
+  for (const fail of [false, true]) {
+    let changed = false
+    const { panel, calls } = makePanel({
+      confirm: async () => { changed = true; return true },
+      readMd: async () => {
+        if (changed && fail) throw new Error('read failed')
+        return changed ? '![](orphan1.png) ![](used.png)' : '![](used.png)'
+      },
+    })
+    panel.open()
+    await flush()
+    deleteBtn(2).click()
+    await flush()
+    assert.deepEqual(calls.deleted, [])
+    assert.ok(document.querySelector('.nl-panel-status.err'))
+    panel.close()
+  }
+})
+
+checkAsync('确认框期间切库或关面板不删除', async () => {
+  for (const close of [false, true]) {
+    const over = { vault: '/A', confirm: async () => {
+      if (close) panel.close()
+      else over.vault = '/B'
+      return true
+    } }
+    const { panel, calls } = makePanel(over)
+    panel.open()
+    await flush()
+    deleteBtn(2).click()
+    await flush()
+    assert.deepEqual(calls.deleted, [])
+    panel.close()
+  }
+})
+
+checkAsync('仅 .MARKDOWN 包含引用时不出候选', async () => {
+  const { panel } = makePanel({
+    scanTree: async () => [
+      { type: 'file', path: 'chapter.MARKDOWN' }, { type: 'file', path: 'used.png', stamp: 's1' },
+    ],
+  })
+  panel.open()
+  await flush()
+  assert.deepEqual(labels(), [])
+  panel.close()
+})
+
+checkAsync('同路径图片被替换后不删除，连续点击只确认一次', async () => {
+  let stamp = 'first'
+  const { panel, calls } = makePanel({
+    scanTree: async () => [{ type: 'file', path: 'orphan.png', stamp }],
+    confirm: async () => { calls.confirmed.push(true); stamp = 'second'; return true },
+  })
+  panel.open()
+  await flush()
+  const del = deleteBtn(1)
+  del.click()
+  del.click()
+  await flush()
+  assert.equal(calls.confirmed.length, 1)
+  assert.deepEqual(calls.deleted, [])
+  assert.ok(statusText().includes(t('att.changed')))
   panel.close()
 })
 

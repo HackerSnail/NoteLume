@@ -30,6 +30,8 @@ mod webclip;
 
 // 文件系统监听：检测外部对库文件的增删改，自动刷新树。
 mod fs_watcher;
+mod attachment_inventory;
+mod storage_guard;
 
 // Quarkdown 引擎（JS + Rust 重写）：源 Markdown → 求值展开后的 Markdown + 诊断。
 // 设计与分期见 docs/superpowers/specs/2026-10-25-quarkdown-engine-design.md。
@@ -261,7 +263,8 @@ const SKIP_DIRS: &[&str] = &[
 const IMG_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "svg", "webp", "bmp", "ico", "avif"];
 
 fn is_md(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".md")
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
 /// 画布文件（JSON Canvas 规范，与 Obsidian .canvas 兼容）：进文件树但不进索引
@@ -726,16 +729,46 @@ pub struct CreateDocArgs {
     pub content: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_md_file(vault_root: String, args: CreateDocArgs) -> Result<String, String> {
+    use std::io::{ErrorKind, Write};
     let mut rel = args.path.trim().replace('\\', "/");
     if rel.is_empty() {
         return Err(ui_msg!("emptyFileName"));
     }
-    if !rel.to_ascii_lowercase().ends_with(".md") {
+    if rel.contains(':') || rel.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return Err(ui_msg!("badFilePath"));
+    }
+    if !is_md(&rel) {
         rel.push_str(".md");
     }
-    write_md_file(vault_root, rel.clone(), args.content)?;
+    // 先检查所有分段，再逐级建目录并确认仍在库内。模板和双链也走此处。
+    let root = fs::canonicalize(&vault_root).map_err(|e| e.to_string())?;
+    let mut dir = root.clone();
+    let mut parts = rel.split('/');
+    let name = parts.next_back().ok_or_else(|| ui_msg!("emptyFileName"))?;
+    for part in parts {
+        let next = dir.join(part);
+        match fs::create_dir(&next) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(ui_msg!("createDirFailed", "err" => e)),
+        }
+        dir = ensure_inside_root(&root, &next)?;
+        if !dir.is_dir() {
+            return Err(ui_msg!("badFilePath"));
+        }
+    }
+    let mut file = fs::File::create_new(dir.join(name)).map_err(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            ui_msg!("targetExists")
+        } else {
+            ui_msg!("writeFailed", "path" => rel, "err" => e)
+        }
+    })?;
+    file.write_all(args.content.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| ui_msg!("writeFailed", "path" => rel, "err" => e))?;
     Ok(rel)
 }
 
@@ -757,12 +790,16 @@ fn trash_err(e: trash::Error) -> String {
 #[tauri::command]
 fn delete_file(vault_root: String, path: String) -> Result<(), String> {
     let abs = abs_in_vault(&vault_root, &path)?;
+    move_to_trash(&abs)
+}
+
+fn move_to_trash(abs: &Path) -> Result<(), String> {
     // 目录也走回收站（trash crate 全平台支持目录）；此前拒删目录，界面上连删除入口都没有
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))] // 非 mac 没有可选的通道
     let mut ctx = trash::TrashContext::new();
     #[cfg(target_os = "macos")]
     ctx.set_delete_method(trash::macos::DeleteMethod::NsFileManager);
-    ctx.delete(&abs)
+    ctx.delete(abs)
         .map_err(|e| ui_msg!("trashFailed", "err" => trash_err(e)))?;
     Ok(())
 }
@@ -1666,9 +1703,9 @@ fn resolve_one(root: &Path, ref_rel: &str, link: &str) -> Option<String> {
     if link.is_empty() {
         return None;
     }
-    if link.contains('/') || link.starts_with("..") || link.to_ascii_lowercase().ends_with(".md") {
+    if link.contains('/') || link.starts_with("..") || is_md(link) {
         let rel = normalize_target(ref_rel, link);
-        let cand = if rel.to_ascii_lowercase().ends_with(".md") {
+        let cand = if is_md(&rel) {
             rel
         } else {
             format!("{}.md", rel)
@@ -2204,6 +2241,29 @@ pub struct PluginList {
     pub legacy_flat: Vec<String>,
 }
 
+/// 清单、入口和它们的上级目录都必须来自当前包，不能跟随链接跳到其他位置。
+fn plugin_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut path = root.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', ':']) {
+            return Err(ui_msg!("pluginOnly"));
+        }
+        path.push(part);
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.is_symlink() {
+            return Err(ui_msg!("pluginOnly"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(ui_msg!("pluginOnly"));
+            }
+        }
+    }
+    ensure_inside_root(root, &path)
+}
+
 /// 枚举 <vault>/.notelume-plugins/ 下的一级子目录（每个是一个插件包），只读
 /// manifest.json 原文交前端校验。顶层游离 *.js/*.mjs 收集进 legacyFlat（旧版
 /// 平铺插件，前端提示需文件夹化迁移）。
@@ -2217,24 +2277,33 @@ fn list_plugins(vault_root: String) -> Result<PluginList, String> {
     // 最常见就是漏了开头那个点，旧实现只扫点目录，面板静默显示「未检测到插件」。
     // 同名目录两个位置都在时以点目录为准。
     for base_name in [".notelume-plugins", "notelume-plugins"] {
-        let base = root.join(base_name);
-        if !base.exists() {
+        if !root.join(base_name).exists() {
             continue;
         }
+        let base = plugin_path(&root, base_name)?;
         for e in fs::read_dir(&base).map_err(|e| e.to_string())?.flatten() {
             let p = e.path();
             let file_name = e.file_name().to_string_lossy().to_string();
             if p.is_file() {
-                if base_name == ".notelume-plugins" && (file_name.ends_with(".js") || file_name.ends_with(".mjs")) {
+                if base_name == ".notelume-plugins"
+                    && (file_name.ends_with(".js") || file_name.ends_with(".mjs"))
+                {
                     legacy_flat.push(file_name);
                 }
                 continue;
             }
-            if !p.is_dir() || !seen.insert(file_name.clone()) {
+            let package = format!("{base_name}/{file_name}");
+            if !p.is_dir()
+                || plugin_path(&root, &package).is_err()
+                || !seen.insert(file_name.clone())
+            {
                 continue;
             }
             let manifest = p.join("manifest.json");
-            let manifest_raw = fs::read_to_string(&manifest).unwrap_or_default();
+            let manifest_raw = plugin_path(&root, &format!("{package}/manifest.json"))
+                .ok()
+                .and_then(|file| fs::read_to_string(file).ok())
+                .unwrap_or_default();
             // 入口按 manifest.main 探测，缺省 main.js：旧实现硬编码 main.js/main.mjs，
             // 清单里写 index.js 的合法插件被误判「入口文件不存在」。
             let entry = serde_json::from_str::<serde_json::Value>(&manifest_raw)
@@ -2242,9 +2311,9 @@ fn list_plugins(vault_root: String) -> Result<PluginList, String> {
                 .and_then(|v| v.get("main").and_then(|m| m.as_str()).map(str::to_string))
                 .unwrap_or_else(|| "main.js".to_string())
                 .replace('\\', "/");
-            let entry = entry.trim_start_matches("./");
-            let safe_entry = !entry.is_empty() && entry.split('/').all(|s| !s.is_empty() && s != ".." && s != ".");
-            let main_exists = safe_entry && p.join(entry).is_file();
+            let entry = entry.strip_prefix("./").unwrap_or(&entry);
+            let main_exists =
+                plugin_path(&root, &format!("{package}/{entry}")).is_ok_and(|p| p.is_file());
             let manifest_path = manifest
                 .strip_prefix(&root)
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -2260,19 +2329,59 @@ fn list_plugins(vault_root: String) -> Result<PluginList, String> {
     }
     packages.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
     legacy_flat.sort();
-    Ok(PluginList { packages, legacy_flat })
+    Ok(PluginList {
+        packages,
+        legacy_flat,
+    })
 }
 
-/// 读取一个插件源码（前端用 Blob URL + 动态 import 加载）。
-/// 前缀白名单 .notelume-plugins/ 或 notelume-plugins/ + abs_in_vault 双重防路径穿越。
+#[derive(Serialize)]
+pub struct PluginSource {
+    source: String,
+    scope: String,
+    fingerprint: String,
+}
+
+/// 授权范围由真实库路径和插件包共同确定。把清单、入口和实际交给前端的源码绑定在一起。
 #[tauri::command]
-fn read_plugin(vault_root: String, plugin_rel: String) -> Result<String, String> {
-    let norm = plugin_rel.replace('\\', "/");
-    if !norm.starts_with(".notelume-plugins/") && !norm.starts_with("notelume-plugins/") {
+fn read_plugin(
+    vault_root: String,
+    plugin_rel: String,
+    manifest_raw: String,
+) -> Result<PluginSource, String> {
+    use sha2::{Digest, Sha256};
+    let root = fs::canonicalize(vault_root).map_err(|e| e.to_string())?;
+    let mut parts = plugin_rel.splitn(3, '/');
+    let base = parts.next().unwrap_or_default();
+    let id = parts.next().unwrap_or_default();
+    let entry = parts.next().unwrap_or_default();
+    if !matches!(base, ".notelume-plugins" | "notelume-plugins")
+        || id.is_empty()
+        || !(entry.ends_with(".js") || entry.ends_with(".mjs"))
+    {
         return Err(ui_msg!("pluginOnly"));
     }
-    let abs = abs_in_vault(&vault_root, &norm)?;
-    fs::read_to_string(&abs).map_err(|e| ui_msg!("readPluginFailed", "err" => e))
+    let manifest = plugin_path(&root, &format!("{base}/{id}/manifest.json"))?;
+    if fs::read_to_string(manifest).map_err(|e| e.to_string())? != manifest_raw {
+        return Err(ui_msg!("pluginManifestChanged"));
+    }
+    let abs = plugin_path(&root, &plugin_rel)?;
+    let source = fs::read_to_string(abs).map_err(|e| ui_msg!("readPluginFailed", "err" => e))?;
+    let hash = |fields: &[&str]| {
+        let mut h = Sha256::new();
+        for s in fields {
+            h.update((s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+        format!("{:x}", h.finalize())
+    };
+    let scope = hash(&[root.to_str().ok_or_else(|| ui_msg!("badPath"))?, base, id]);
+    let fingerprint = hash(&[&manifest_raw, entry, &source]);
+    Ok(PluginSource {
+        source,
+        scope,
+        fingerprint,
+    })
 }
 
 /// 导出 HTML 到库外任意路径；仅接受由原生保存对话框返回的绝对路径
@@ -3473,7 +3582,7 @@ fn open_url(url: String) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn temp_case(tag: &str) -> PathBuf {
+    pub(crate) fn temp_case(tag: &str) -> PathBuf {
         use std::time::{SystemTime, UNIX_EPOCH};
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("notelume-{}-{}", tag, stamp));
@@ -4025,6 +4134,38 @@ mod tests {
     }
 
     #[test]
+    fn new_markdown_never_replaces_existing_documents() {
+        let tmp = temp_case("new-markdown");
+        let create = |path: &str, content: &str| {
+            create_md_file(
+                tmp.display().to_string(),
+                CreateDocArgs {
+                    path: path.into(),
+                    content: content.into(),
+                },
+            )
+        };
+        assert_eq!(create("drafts/new", "first").unwrap(), "drafts/new.md");
+        assert!(create("drafts/new.md", "second").is_err());
+        assert_eq!(
+            fs::read_to_string(tmp.join("drafts/new.md")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            create("docs/notes.MARKDOWN", "source").unwrap(),
+            "docs/notes.MARKDOWN"
+        );
+        assert!(create("docs/notes.MARKDOWN", "replacement").is_err());
+        assert_eq!(
+            fs::read_to_string(tmp.join("docs/notes.MARKDOWN")).unwrap(),
+            "source"
+        );
+        assert!(create("unused/../outside", "bad").is_err());
+        assert!(!tmp.join("unused").exists());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn create_dir_makes_dir_and_rejects_escape_and_exists() {
         let tmp = std::env::temp_dir().join(format!("notelume-mkdir-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -4142,7 +4283,11 @@ mod tests {
         let dir = tmp.join(".notelume-plugins");
         let hello = dir.join("hello");
         fs::create_dir_all(&hello).unwrap();
-        fs::write(hello.join("manifest.json"), "{\"id\":\"hello\",\"name\":\"Hello\"}").unwrap();
+        fs::write(
+            hello.join("manifest.json"),
+            "{\"id\":\"hello\",\"name\":\"Hello\"}",
+        )
+        .unwrap();
         fs::write(hello.join("main.js"), "export default { id: 'hello' }").unwrap();
         // 顶层游离 .js → legacyFlat；非 js 忽略
         fs::write(dir.join("stale.js"), "// old").unwrap();
@@ -4161,14 +4306,41 @@ mod tests {
         assert_eq!(list.legacy_flat, vec!["stale.js".to_string()]);
 
         // <id>/<相对> 内可读
-        let src =
-            read_plugin(root_str.clone(), ".notelume-plugins/hello/main.js".to_string()).unwrap();
-        assert!(src.contains("hello"));
-        // 库外 / 穿越被拒
-        assert!(read_plugin(root_str.clone(), "secret.js".to_string()).is_err());
+        let raw = list.packages[0].manifest_raw.clone();
+        let read = |root: &str| {
+            read_plugin(
+                root.to_owned(),
+                ".notelume-plugins/hello/main.js".into(),
+                raw.clone(),
+            )
+            .unwrap()
+        };
+        let src = read(&root_str);
+        assert!(src.source.contains("hello"));
+        let other = tmp.join("second-vault");
+        let other_pkg = other.join(".notelume-plugins/hello");
+        fs::create_dir_all(&other_pkg).unwrap();
+        fs::write(other_pkg.join("manifest.json"), &raw).unwrap();
+        fs::write(other_pkg.join("main.js"), &src.source).unwrap();
+        let other_source = read(&other.to_string_lossy());
+        assert_ne!(src.scope, other_source.scope);
+        assert_eq!(src.fingerprint, other_source.fingerprint);
+        fs::write(hello.join("main.js"), "export default {}").unwrap();
+        let changed = read(&root_str);
+        assert_eq!(src.scope, changed.scope);
+        assert_ne!(src.fingerprint, changed.fingerprint);
         assert!(read_plugin(
             root_str.clone(),
-            ".notelume-plugins/../../escape.js".to_string()
+            ".notelume-plugins/hello/main.js".into(),
+            "{}".into()
+        )
+        .is_err());
+        // 库外 / 穿越被拒
+        assert!(read_plugin(root_str.clone(), "secret.js".to_string(), raw.clone()).is_err());
+        assert!(read_plugin(
+            root_str.clone(),
+            ".notelume-plugins/../../escape.js".to_string(),
+            raw,
         )
         .is_err());
 
@@ -4328,6 +4500,7 @@ mod tests {
     fn scan_dir_vault_keeps_canvas_and_skips_hidden_dirs() {
         let tmp = temp_case("scan-vault-original");
         fs::write(tmp.join("a.md"), "# A").unwrap();
+        fs::write(tmp.join("source.MARKDOWN"), "![](real.png)").unwrap();
         fs::write(tmp.join("board.canvas"), r#"{"nodes":[],"edges":[]}"#).unwrap();
         fs::write(tmp.join("notes.txt"), "ignored").unwrap();
         fs::write(tmp.join("real.png"), png_bytes()).unwrap();
@@ -4341,6 +4514,7 @@ mod tests {
         let mut paths = Vec::new();
         collect_paths(&tree, &mut paths);
         assert!(paths.contains(&"a.md".to_string()));
+        assert!(paths.contains(&"source.MARKDOWN".to_string()));
         assert!(paths.contains(&"board.canvas".to_string()), "手动开库照旧显示 canvas");
         assert!(paths.contains(&"real.png".to_string()), "手动开库照旧按扩展名识别图片");
         assert!(!paths.contains(&"notes.txt".to_string()));
@@ -4852,38 +5026,10 @@ fn settings_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
-/// 读取 settings.json。文件不存在返回 Null（前端用代码里的默认值）；
-/// 内容损坏也返回 Null 并打日志——启动链路不能因为一份坏设置就起不来，
-/// 用户改回来的任何一次保存都会把坏内容覆盖掉。
+/// 文件缺失返回 Null，读取或解析失败上报。写入走带文件锁的 patch_settings_json。
 #[tauri::command]
 fn read_settings_json(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
-    let p = settings_path(&app)?;
-    match fs::read_to_string(&p) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(v) => Ok(v),
-            Err(e) => {
-                eprintln!("NoteLume settings.json 解析失败，按默认值启动：{e}");
-                Ok(serde_json::Value::Null)
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
-        Err(e) => Err(format!("读取 settings.json 失败：{e}")),
-    }
-}
-
-/// 写入 settings.json。先写同目录临时文件再 rename：写一半崩溃不会留下
-/// 半截 JSON（下次启动 read 到坏内容只能整体回落默认值）。
-#[tauri::command]
-fn write_settings_json(app: tauri::AppHandle, settings: serde_json::Value) -> Result<(), String> {
-    let p = settings_path(&app)?;
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
-    }
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(|e| format!("写入 settings.json 失败：{e}"))?;
-    fs::rename(&tmp, &p).map_err(|e| format!("替换 settings.json 失败：{e}"))?;
-    Ok(())
+    storage_guard::read_settings(&settings_path(&app)?)
 }
 
 /// 剪藏设置保存后调用：按新的 clip 段停旧起新本地 HTTP 服务。返回运行态
@@ -4999,9 +5145,13 @@ pub fn run() {
             open_external_url,
             reveal_in_folder,
             scan_vault,
+            attachment_inventory::scan_attachment_files,
+            attachment_inventory::trash_attachment,
             inspect_md_open_target,
             read_md_file,
             write_md_file,
+            storage_guard::open_daily_note,
+            storage_guard::save_daily_note,
             sync_shortcut_name,
             resolve_wiki_link,
             create_md_file,
@@ -5090,7 +5240,7 @@ pub fn run() {
             set_ui_lang,
             // 应用设置（settings.json）：外观等跨会话状态，启动时前端先读回再装配界面
             read_settings_json,
-            write_settings_json,
+            storage_guard::patch_settings_json,
             // 网页剪藏：本地 HTTP 服务（只绑 127.0.0.1，令牌闸门）
             clip_server_apply,
             clip_server_status,

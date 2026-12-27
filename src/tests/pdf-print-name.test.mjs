@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { pdfPrintBaseName } from '../print-paged.js'
+import { isMdDocName, stripMarkdownExtension } from '../doc-name.js'
 import { setLocale } from '../i18n.js'
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -24,6 +25,7 @@ check('取路径最后一段并去掉 .md 后缀（大小写不敏感）', () =>
   assert.strictEqual(pdfPrintBaseName('验收文档.md'), '验收文档')
   assert.strictEqual(pdfPrintBaseName('docs/验收文档.md'), '验收文档')
   assert.strictEqual(pdfPrintBaseName('docs\\验收文档.MD'), '验收文档')
+  assert.strictEqual(pdfPrintBaseName('docs/验收文档.Markdown'), '验收文档')
 })
 
 check('清理 Windows 非法字符与尾部空格/点', () => {
@@ -55,10 +57,16 @@ check('main.js 打印前设置 document.title，结束后在 finally 恢复', ()
   assert.match(main, /finally\s*\{\s*document\.title\s*=\s*originalPdfPrintTitle\s*\}/)
 })
 
-check('其它导出的默认名未被改动', () => {
+check('两种 Markdown 扩展名均导出为 HTML / 幻灯片，保留原路径', () => {
   const main = read('main.js')
-  assert.ok(main.includes("const defaultName = state.currentFile.replace(/\\.md$/i, '.html')"))
-  assert.ok(main.includes("const defaultName = state.currentFile.replace(/\\.md$/i, '.slides.html')"))
+  for (const ext of ['.md', '.MD', '.markdown', '.MarkDown']) {
+    const rel = 'notes.md/第一份笔记' + ext
+    assert.ok(isMdDocName(rel))
+    assert.strictEqual(stripMarkdownExtension(rel), 'notes.md/第一份笔记')
+  }
+  assert.ok(!isMdDocName('photo.md.png'))
+  assert.ok(main.includes("const defaultName = stripMarkdownExtension(state.currentFile) + '.html'"))
+  assert.ok(main.includes("const defaultName = stripMarkdownExtension(state.currentFile) + '.slides.html'"))
 })
 
 console.log(`\n${pass} passed, ${fail} failed`)

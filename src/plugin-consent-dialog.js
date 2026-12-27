@@ -5,7 +5,8 @@
 import { scopeMeta } from './plugin-manifest.js'
 import { t } from './i18n.js'
 
-export function pluginConsentDialog({ items = [] } = {}) {
+export function pluginConsentDialog({ items = [], vaultRoot, signal } = {}) {
+  if (signal?.aborted) return Promise.resolve(false)
   return new Promise((resolve) => {
     const overlay = document.createElement('div')
     overlay.className = 'nl-consent-overlay'
@@ -35,6 +36,13 @@ export function pluginConsentDialog({ items = [] } = {}) {
         head.appendChild(s)
       }
       row.appendChild(head)
+      if (vaultRoot && it.entry) {
+        const source = document.createElement('div')
+        source.className = 'nl-consent-sub'
+        source.style.overflowWrap = 'anywhere'
+        source.textContent = vaultRoot + ' · ' + it.entry
+        row.appendChild(source)
+      }
 
       const chips = document.createElement('div')
       chips.className = 'nl-plugin-perms'
@@ -70,6 +78,7 @@ export function pluginConsentDialog({ items = [] } = {}) {
     const close = (val) => {
       if (done) return
       done = true
+      signal?.removeEventListener('abort', onAbort)
       document.removeEventListener('keydown', onKey, true)
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay)
       resolve(val)
@@ -80,6 +89,8 @@ export function pluginConsentDialog({ items = [] } = {}) {
         close(false)
       }
     }
+    const onAbort = () => close(false)
+    signal?.addEventListener('abort', onAbort, { once: true })
     ok.addEventListener('click', () => close(true))
     deny.addEventListener('click', () => close(false))
     document.addEventListener('keydown', onKey, true)

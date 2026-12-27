@@ -532,7 +532,10 @@ export function createAiSettings(deps) {
       return
     }
     apply(cfg)
-    if (flush) await flush()
+    if (flush && (await flush()) === false) {
+      showStatus(t('settings.writeFailed'), true)
+      return
+    }
     showStatus(t('ai.set.saved'))
     setStatus(t('ai.set.saved'))
   }

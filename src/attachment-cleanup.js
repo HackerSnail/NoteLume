@@ -10,8 +10,7 @@
 //     （`<app_config_dir>/settings.json`，全局单文件），**不随知识库移动** —— 多库时按相对路径
 //     命中，A 库忽略过的路径会让 B 库的同名附件一起跳过（评审 2026-12-09 第 7 条）。
 //     设置页有「已忽略的附件 · 全部恢复」入口，文案里点明了这一点。
-//   · **有文档读不出来时不预勾候选**（第 4 条）：那些文档的引用看不见，结果偏激进，
-//     不可逆动作的门槛要高出一档。
+//   · 有文档读不出来时，清单只供查看。确认后重新逐篇核对，再移入回收站。
 //   · 扫描前先把脏窗格刷盘（第 3 条）：readMd 读磁盘正文，未保存的编辑只在内存里。
 //   · 面板自己不做 I/O：scan 的 io 与删除链路都由 main.js 注入（同 git-panel / snapshot-panel 模式），
 //     这样 jsdom 里能整体打桩跑，不必真起 Tauri。
@@ -27,7 +26,7 @@ import { scanUnusedAttachments, toggleIgnored } from './attachments.js'
  * @param {(patch:object) => void} deps.setAttachments  只写增量，交给 main.js 归一并落盘
  * @param {() => string|null} deps.getVaultRoot
  * @param {{scanTree:Function, readMd:Function}} deps.io
- * @param {(rels:string[]) => Promise<void>} deps.onDelete  删除链路（回收站 + 索引 + 刷树）
+ * @param {(rels:string[], root:string, stamps:Map, isCurrent:Function) => Promise<string[]>} deps.onDelete
  * @param {(msg:string, title:string) => Promise<boolean>} deps.confirm
  * @param {(msg:string) => void} [deps.setStatus]
  */
@@ -71,6 +70,7 @@ export function createAttachmentCleanup(deps) {
     const row = el('div', 'nl-ap-row')
     const box = el('input')
     box.type = 'checkbox'
+    box.disabled = !!view.failed.length || scanning
     box.checked = view.selected.has(a.rel)
     box.addEventListener('change', () => {
       if (box.checked) view.selected.add(a.rel)
@@ -79,7 +79,9 @@ export function createAttachmentCleanup(deps) {
     })
     const label = el('span', 'nl-ap-label', a.rel)
     const ignore = el('button', 'nl-git-mini', t('att.ignore'))
+    ignore.disabled = !!view.failed.length
     ignore.addEventListener('click', () => {
+      if (scanning || view.failed.length) return
       // 传整份新名单（不是「加一项」的增量）：main.js 那边照常归一化 + JSON 比对后落盘
       setAttachments({ ignored: toggleIgnored(getAttachments().ignored, a.rel, true) })
       view.selected.delete(a.rel)
@@ -93,7 +95,7 @@ export function createAttachmentCleanup(deps) {
 
   function paintFooter() {
     if (!footerDel) return
-    footerDel.disabled = view.selected.size === 0
+    footerDel.disabled = scanning || !!view.failed.length || view.selected.size === 0
     footerDel.textContent = view.selected.size
       ? t('att.deleteSelectedN', { n: view.selected.size })
       : t('att.deleteSelected')
@@ -105,6 +107,7 @@ export function createAttachmentCleanup(deps) {
     if (!bodyEl) return
     bodyEl.innerHTML = ''
     footerDel = null
+    if (view.phase === 'error') return
 
     if (view.phase === 'scanning') {
       bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.scanning')))
@@ -124,7 +127,7 @@ export function createAttachmentCleanup(deps) {
     }
 
     if (view.phase === 'empty') {
-      bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.none')))
+      if (!view.failed.length) bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.none')))
       const stat = el('div', 'nl-ap-hint', t('att.stats', { docs: view.docs, attachments: view.attachments }))
       bodyEl.appendChild(stat)
       if (view.failed.length) bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.failedDocs', { n: view.failed.length })))
@@ -132,17 +135,20 @@ export function createAttachmentCleanup(deps) {
     }
 
     bodyEl.appendChild(
-      el('div', 'nl-ap-hint', t('att.intro', { n: view.candidates.length, attachments: view.attachments })),
+      el('div', 'nl-ap-hint', view.failed.length
+        ? t('att.failedDocs', { n: view.failed.length })
+        : t('att.intro', { n: view.candidates.length, attachments: view.attachments })),
     )
     for (const a of view.candidates) bodyEl.appendChild(candidateRow(a))
     bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.scopeHint')))
-    if (view.failed.length) bodyEl.appendChild(el('div', 'nl-ap-hint', t('att.failedDocs', { n: view.failed.length })))
+    if (view.failed.length) return
 
     // 底部按钮行：全选 / 删除所选 / 取消
     const row = el('div', 'nl-prompt-row')
     const allSelected = view.selected.size === view.candidates.length
     const allBtn = el('button', 'nl-ks-btn', t(allSelected ? 'att.unselectAll' : 'att.selectAll'))
     allBtn.addEventListener('click', () => {
+      if (scanning) return
       if (allSelected) view.selected.clear()
       else for (const a of view.candidates) view.selected.add(a.rel)
       render()
@@ -157,14 +163,29 @@ export function createAttachmentCleanup(deps) {
   }
 
   async function doDelete() {
+    if (scanning || view.phase !== 'list' || view.failed.length) return
+    const token = runToken
+    const { vaultRoot } = view
+    const isCurrent = () => token === runToken && vaultRoot === getVaultRoot()
     const rels = [...view.selected]
     if (!rels.length) return
-    const ok = await confirm(t('att.deleteConfirm', { n: rels.length }), t('att.deleteTitle'))
-    if (!ok) return
+    const stamps = new Map(view.candidates.map((a) => [a.rel, a.stamp]))
     scanning = true
-    setStatusText(t('att.deleting', { n: rels.length }))
+    paintFooter()
     try {
-      const failedRels = await onDelete(rels)
+      if (!isCurrent()) throw new Error(t('att.changed'))
+      if (!(await confirm(t('att.deleteConfirm', { n: rels.length }), t('att.deleteTitle')))) return
+      if (!isCurrent()) throw new Error(t('att.changed'))
+      setStatusText(t('att.scanning'))
+      const latest = await readInventory(vaultRoot, token)
+      const eligible = new Map(latest.candidates.map((a) => [a.rel, a.stamp]))
+      if (latest.failed.length || !isCurrent() || rels.some((rel) =>
+        !view.selected.has(rel) || !eligible.has(rel) || eligible.get(rel) !== stamps.get(rel))) {
+        throw new Error(t('att.changed'))
+      }
+      setStatusText(t('att.deleting', { n: rels.length }))
+      const failedRels = await onDelete(rels, vaultRoot, stamps, isCurrent)
+      if (token !== runToken) return
       const failedList = Array.isArray(failedRels) ? failedRels : []
       view.log = rels.filter((r) => !failedList.includes(r))
       view.logFailed = failedList
@@ -175,12 +196,19 @@ export function createAttachmentCleanup(deps) {
       }
       // 日志态只留一个「关闭」：删除已完成，没有再删一次的入口
       renderLog()
+      setStatusText('')
       // 部分失败照常出日志（删成功的那部分是真的删了），把失败条数补在面板底部
       if (failedList.length) setStatusText(t('att.deletePartial', { n: failedList.length }), true)
     } catch (e) {
+      if (token !== runToken) return
+      view.phase = 'error'
+      render()
       setStatusText(t('att.deleteFailed', { err: (e && e.message) || e }), true)
     } finally {
-      scanning = false
+      if (token === runToken) {
+        scanning = false
+        paintFooter()
+      }
     }
   }
 
@@ -194,59 +222,53 @@ export function createAttachmentCleanup(deps) {
     bodyEl.appendChild(row)
   }
 
-  async function scan() {
-    const vaultRoot = getVaultRoot && getVaultRoot()
-    if (!vaultRoot) {
-      view = { ...view, phase: 'empty', candidates: [], selected: new Set(), attachments: 0, docs: 0, failed: [] }
-      render()
-      setStatusText(t('att.noVault'), true)
-      return
+  async function readInventory(vaultRoot, token) {
+    const check = () => {
+      if (token !== runToken || vaultRoot !== getVaultRoot()) throw new Error(t('att.changed'))
+      if (deps.hasUnsavedChanges?.()) throw new Error(t('att.unsaved'))
     }
+    if (beforeScan && (await beforeScan()) === false) throw new Error(t('att.unsaved'))
+    check()
+    const result = await scanUnusedAttachments({
+      vaultRoot, io, ignored: getAttachments().ignored || [],
+      onProgress: (done, total) => {
+        check()
+        setStatusText(t('att.progress', { done, total }))
+      },
+    })
+    check()
+    return result
+  }
+
+  async function scan() {
     const token = ++runToken
-    view.phase = 'scanning'
+    const vaultRoot = getVaultRoot()
+    scanning = !!vaultRoot
+    view = { phase: vaultRoot ? 'scanning' : 'error', vaultRoot, candidates: [], selected: new Set(), failed: [] }
     render()
+    if (!vaultRoot) return setStatusText(t('att.noVault'), true)
     setStatusText(t('att.scanning'))
     try {
-      // 评审第 3 条：先把脏窗格刷盘，再读磁盘对账（未保存的引用只在内存里）
-      if (typeof beforeScan === 'function') {
-        try {
-          await beforeScan()
-        } catch (_) {
-          /* 刷盘失败不阻断扫描：结果里会有 failed 提示，且此时不预勾候选 */
-        }
-      }
-      const r = await scanUnusedAttachments({
-        vaultRoot,
-        io,
-        ignored: (getAttachments().ignored) || [],
-        onProgress: (done, total) => {
-          if (token !== runToken) return
-          setStatusText(t('att.progress', { done, total }))
-        },
-      })
-      if (token !== runToken) return // 面板已关闭 / 已重开：这一轮结果作废
-      const candidates = r.candidates
-      const failed = r.failed || []
+      const r = await readInventory(vaultRoot, token)
+      if (token !== runToken) return
+      const { candidates, failed } = r
       view = {
         phase: candidates.length ? 'list' : 'empty',
-        candidates,
-        // 默认勾满：判定是保守口径，删除还要过确认框，全勾省一轮点击；「全选」按钮即反选。
-        // 但有读不出来的文档时**不预勾**（评审第 4 条）：那些文档的引用看不见，候选会偏激进，
-        // 不可逆动作的门槛要高出一档 —— 让用户自己勾。
+        vaultRoot, candidates, failed, docs: r.scanned, attachments: r.attachments,
         selected: new Set(failed.length ? [] : candidates.map((c) => c.rel)),
-        failed,
-        docs: r.scanned,
-        attachments: r.attachments,
-        log: [],
-        logFailed: [],
       }
-      render()
-      setStatusText(t('att.scanDone', { attachments: r.attachments, n: candidates.length }))
+      setStatusText(failed.length
+        ? t('att.failedDocs', { n: failed.length })
+        : t('att.scanDone', { attachments: r.attachments, n: candidates.length }), !!failed.length)
     } catch (e) {
       if (token !== runToken) return
-      view = { ...view, phase: 'empty', candidates: [], selected: new Set() }
-      render()
-      setStatusText(t('att.scanFailed', { err: (e && e.message) || e }), true)
+      view.phase = 'error'
+      setStatusText(t('att.scanFailed', { err: e?.message || e }), true)
+    } finally {
+      if (token === runToken) {
+        scanning = false
+        render()
+      }
     }
   }
 
@@ -287,7 +309,8 @@ export function createAttachmentCleanup(deps) {
   }
 
   function close() {
-    runToken++ // 让在跑的那一轮扫描的回调失效
+    runToken++ // 让在跑的那一轮扫描和确认结果失效
+    scanning = false
     document.removeEventListener('keydown', onEsc, true)
     if (offLocale) { offLocale(); offLocale = null }
     if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay)

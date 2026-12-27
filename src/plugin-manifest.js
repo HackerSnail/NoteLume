@@ -43,8 +43,11 @@ export function parseAndValidateManifest(jsonText, dirName) {
   const name = raw.name
   if (typeof name !== 'string' || !name.trim()) return fail(t('plugin.manifest.nameEmpty'))
 
-  const main = typeof raw.main === 'string' && raw.main ? raw.main : 'main.js'
-  if (!(main.endsWith('.js') || main.endsWith('.mjs'))) return fail(t('plugin.manifest.mainBad'))
+  const main = (typeof raw.main === 'string' && raw.main ? raw.main : 'main.js')
+    .replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!/\.m?js$/.test(main) || main.includes(':') || main.split('/').some((p) => !p || p === '.' || p === '..')) {
+    return fail(t('plugin.manifest.mainBad'))
+  }
 
   const version = typeof raw.version === 'string' && raw.version ? raw.version : '0.0.0'
   const author = typeof raw.author === 'string' ? raw.author : ''

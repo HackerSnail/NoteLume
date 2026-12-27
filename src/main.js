@@ -7,13 +7,15 @@ import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
 import { createFrontmatterPanel } from './frontmatter-panel.js'
 import { splitFrontmatter } from './frontmatter.js'
-import { suggestFileName, isDefaultDocName } from './doc-name.js'
+import { suggestFileName, isDefaultDocName, isMdDocName, stripMarkdownExtension } from './doc-name.js'
 import { createSaveHint } from './save-hint.js'
 import {
   pickFolder,
   pickFile,
   pickSaveAs,
   scanVault,
+  scanAttachmentFiles,
+  trashAttachment,
   inspectMdOpenTarget,
   decideMdOpenMode,
   readMdFile,
@@ -72,7 +74,7 @@ import { exportSite, resolveImageRel, collectImages, injectToc } from './site-ex
 import { exportPlainMd } from './plain-export.js'
 import { QD_SNIPPETS, insertSnippet, setQdNotice } from './qd/snippets.js'
 import { anchorSlug } from './heading-anchor.js'
-import { getFeatures, setFeature } from './feature-flags.js'
+import { getFeatures, setFeature, normalizeFeatures } from './feature-flags.js'
 import { buildSlidesHtml, buildVaultSlidesHtml } from './slides-export.js'
 import { slidesAssets } from './slides-assets.js'
 import { pdfPrintBaseName, printPaged } from './print-paged.js'
@@ -116,7 +118,9 @@ import { createMenuBar } from './menu-bar.js'
 import { createCanvasView } from './canvas-view.js'
 import { openImage } from './img-viewer.js'
 import { builtinVars, applyTemplate } from './template.js'
-import { toggleDailyCapture, configureDailyCapture } from './daily-capture.js'
+import {
+  toggleDailyCapture, configureDailyCapture, closeDailyCapture, flushDailyCapture, hasUnsavedDailyCapture,
+} from './daily-capture.js'
 import { openAboutDialog } from './about-dialog.js'
 import { checkForUpdates } from './update-manager.js'
 import { countWords, statsLabel } from './writing-stats.js'
@@ -265,6 +269,15 @@ let gitPanel = null
 let snapshotPanel = null
 let frontmatterPanel = null
 let pluginManager = null
+
+// 立即使旧库的授权框和回调失效，不等新文件读取完或树刷新完。
+function setVaultRoot(root) {
+  if (state.vaultRoot === root) return
+  attCleanup?.close()
+  pluginManager?.dispose()
+  state.vaultRoot = root
+}
+
 let canvasView = null
 let paneDrag = null // 窗格拖拽控制器（pane-drag.js，标签 / 文件树 → 窗格）
 
@@ -472,7 +485,14 @@ function setupCloseGuard() {
   try {
     getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (!(await ensureSavedBeforeLeave())) event.preventDefault()
+        if (!(await closeDailyCapture()) || !(await ensureSavedBeforeLeave())) {
+          event.preventDefault()
+          return
+        }
+        if (settingsStore && !(await settingsStore.flush())) {
+          const err = errText(settingsStore.getLastError())
+          if (!(await confirmDialog(t('settings.closeUnsaved', { err })))) event.preventDefault()
+        }
       })
       .catch(() => {}) // 非 Tauri 环境（如纯浏览器预览）忽略
   } catch {
@@ -1113,7 +1133,7 @@ function aiInsertAfter(inst, at, md) {
 /** 侧栏 AI 面板的文档上下文：md 模式下取当前文档正文（截断到上限），canvas / 未打开文档不带 */
 function aiDocContext() {
   if (!editor || state.mode !== 'md' || !state.currentFile) return ''
-  return buildDocContext(baseName(state.currentFile).replace(/\.md$/i, ''), editor.getText())
+  return buildDocContext(stripMarkdownExtension(baseName(state.currentFile)), editor.getText())
 }
 
 // —— Agent 工具执行器：把模型可调的只读工具接到既有 IPC 上 ——
@@ -1142,7 +1162,7 @@ async function agentExecTool(name, argsJson) {
       const list = []
       ;(function walk(arr) {
         ;(arr || []).forEach((n) => {
-          if (n.type === 'file' && /\.md$/i.test(n.path)) list.push({ path: n.path, title: baseName(n.path).replace(/\.md$/i, '') })
+          if (n.type === 'file' && isMdDocName(n.path)) list.push({ path: n.path, title: stripMarkdownExtension(baseName(n.path)) })
           else if (n.type === 'folder') walk(n.children)
         })
       })(state.tree || (await scanVault(vault)))
@@ -1327,7 +1347,7 @@ async function openFolder() {
       setStatus(t('status.inVault', { root }))
       return
     }
-    state.vaultRoot = root
+    setVaultRoot(root)
     state.vaultFromFolder = true
     state.tempImportRoot = '' // 正式库接管，不再属于临时导入回显位
     const tree = await scanVault(root)
@@ -1392,10 +1412,6 @@ async function openSingleFile() {
   }
 }
 
-function isMdDocName(name) {
-  return /\.(md|markdown)$/i.test(name || '')
-}
-
 // 双击 md 的智能入口：先问后端目录形态，再决定知识库还是原单文档路径。
 // 后端不可用时按单文档打开，功能退化为老行为，不挡用户打开文件。
 async function openSmartMd(abs, preview = false) {
@@ -1418,7 +1434,7 @@ async function openSmartMd(abs, preview = false) {
 async function openAbsPath(abs, preview = false) {
   const { dir, name } = splitAbs(abs)
   leaveCurrentVault(dir) // 跨目录打开：旧根的标签页与文档态作废，避免还指着上一个库
-  state.vaultRoot = dir
+  setVaultRoot(dir)
   state.vaultFromFolder = false // 这个根只是「某个文件所在的目录」，不是用户选的库
   state.tempImportRoot = ''
   state.singleFile = isCanvasPath(name) ? null : name // 画布也铺单文件树，但索引照扫全目录
@@ -1461,7 +1477,7 @@ async function openVaultPath(root, rel, treeNodes) {
     return
   }
   leaveCurrentVault(root)
-  state.vaultRoot = root
+  setVaultRoot(root)
   state.vaultFromFolder = true // 这是「把文件夹当库打开」，不是某个文件顺带所在的目录
   state.singleFile = null // 正式库接管，退出单文件模式
   state.tempImportRoot = '' // 正式库接管，不再属于临时导入回显位
@@ -1878,7 +1894,7 @@ async function importWordFlow(sources, destDir = '', target = {}) {
     if (committedRels.length) {
       // 立即回显：独立模式先把 temp 一次性目录作为工作根打开（侧栏树列出全部导入篇、可点），再打开首篇
       if (!intoVault && tempRoot) {
-        state.vaultRoot = tempRoot
+        setVaultRoot(tempRoot)
         state.vaultFromFolder = true
         state.tempImportRoot = tempRoot
         state.currentFile = null
@@ -1914,7 +1930,7 @@ function collectDocNames(nodes) {
   const walk = (arr) => {
     ;(arr || []).forEach((n) => {
       if (n.type === 'file') {
-        if (/\.md$/i.test(n.path)) out.push(baseName(n.path).replace(/\.md$/i, ''))
+        if (isMdDocName(n.path)) out.push(stripMarkdownExtension(baseName(n.path)))
       } else if (n.type === 'folder') {
         walk(n.children)
       }
@@ -1930,7 +1946,7 @@ function collectDocPaths(nodes) {
   const walk = (arr) => {
     ;(arr || []).forEach((n) => {
       if (n.type === 'file') {
-        if (/\.md$/i.test(n.path)) out.push({ name: baseName(n.path).replace(/\.md$/i, ''), rel: n.path })
+        if (isMdDocName(n.path)) out.push({ name: stripMarkdownExtension(baseName(n.path)), rel: n.path })
       } else if (n.type === 'folder') {
         walk(n.children)
       }
@@ -2134,10 +2150,10 @@ async function newFileIn(dirRel) {
   })
   if (!name) return
   let rel = joinRel(dirRel, name)
-  if (!rel.toLowerCase().endsWith('.md')) rel += '.md'
-  const seed = '# ' + baseName(rel).replace(/\.md$/i, '') + '\n\n'
+  if (!isMdDocName(rel)) rel += '.md'
+  const seed = '# ' + stripMarkdownExtension(baseName(rel)) + '\n\n'
   try {
-    await writeMdFile(state.vaultRoot, rel, seed)
+    rel = await createMdFile(state.vaultRoot, rel, seed)
     renderTree(await scanVault(state.vaultRoot))
     try { await updateIndexDoc(rel, seed) } catch (_) {}
     await openFile(rel)
@@ -2147,18 +2163,8 @@ async function newFileIn(dirRel) {
   }
 }
 
-// —— 批次 A：模板（从模板新建，纯文件、零新依赖、无 Rust 改动）——
+// —— 批次 A：模板（新建走 Rust 排他创建）——
 const TEMPLATE_DIR = () => localStorage.getItem('nl-template-dir') || 'Templates'
-
-// 逐段创建库内目录（已存在的段忽略报错）
-async function ensureDir(dirRel) {
-  if (!dirRel) return
-  let cur = ''
-  for (const s of dirRel.split('/').filter(Boolean)) {
-    cur = cur ? cur + '/' + s : s
-    try { await createDir(state.vaultRoot, cur) } catch (_) { /* 已存在/竞态，忽略 */ }
-  }
-}
 
 // 从缓存文件树里找某个库内目录节点
 function findFolderNode(dirRel) {
@@ -2180,7 +2186,7 @@ function listMdInDir(dirRel) {
   const folder = findFolderNode(dirRel)
   if (!folder) return []
   return (folder.children || [])
-    .filter((n) => n.type === 'file' && /\.md$/i.test(n.path))
+    .filter((n) => n.type === 'file' && isMdDocName(n.path))
     .map((n) => n.path)
     .sort((a, b) => baseName(a).localeCompare(baseName(b)))
 }
@@ -2196,13 +2202,12 @@ async function newFromTemplate(tplRel) {
   catch (e) { await messageDialog(t('msg.readTplFailed', { err: errText(e) })); return }
   const name = await promptDialog({ title: t('dlg.newTplTitle', { name: baseName(tplRel) }), placeholder: t('dlg.newTplPh') })
   if (!name) return
-  const rel = /\.md$/i.test(name) ? name : name + '.md'
+  const target = isMdDocName(name) ? name : name + '.md'
   const now = new Date()
-  const vars = builtinVars({ title: baseName(rel).replace(/\.md$/i, ''), filename: baseName(rel), now })
+  const vars = builtinVars({ title: stripMarkdownExtension(baseName(target)), filename: baseName(target), now })
   const content = applyTemplate(tpl, vars)
   try {
-    await ensureDir(parentOf(rel))
-    await writeMdFile(state.vaultRoot, rel, content)
+    const rel = await createMdFile(state.vaultRoot, target, content)
     renderTree(await scanVault(state.vaultRoot))
     try { await updateIndexDoc(rel, content) } catch (_) {}
     await openFile(rel)
@@ -2228,8 +2233,7 @@ function openQdInsertMenu(x, y, inst) {
 }
 
 // 内置 Quarkdown 模板：装好就能跑的可编程示例，不写进库内 Templates/，
-// 选了现起一个新文件（默认名带日期；同名覆盖由 Rust 侧 write_md_file 决定，
-// 默认名带日期已把撞名概率压到可忽略）
+// 默认名带日期。同名时停止创建，保留已有文件。
 const QD_TEMPLATES = [
   { nameKey: 'tpl.qd.weekly.name', bodyKey: 'tpl.qd.weekly.body' },
   { nameKey: 'tpl.qd.vars.name', bodyKey: 'tpl.qd.vars.body' },
@@ -2245,7 +2249,7 @@ async function newQdTemplate(tpl) {
   const name = await promptDialog({ title: t('dlg.qdTplTitle'), defaultValue: `${t(tpl.nameKey)} ${stamp}`, placeholder: t('dlg.tplFilePh') })
   if (!name) return
   try {
-    const rel = await createMdFile(state.vaultRoot, /\.md$/i.test(name) ? name : name + '.md', t(tpl.bodyKey))
+    const rel = await createMdFile(state.vaultRoot, isMdDocName(name) ? name : name + '.md', t(tpl.bodyKey))
     renderTree(await scanVault(state.vaultRoot))
     await openFile(rel)
     setStatus(t('msg.newTplOk', { rel }))
@@ -2257,11 +2261,10 @@ async function newBlankTemplate() {
   if (!state.vaultRoot) { await messageDialog(t('msg.openVaultFirst')); return }
   const name = await promptDialog({ title: t('dlg.newTplFileTitle', { dir: TEMPLATE_DIR() }), placeholder: t('dlg.tplFilePh') })
   if (!name) return
-  const rel = joinRel(TEMPLATE_DIR(), /\.md$/i.test(name) ? name : name + '.md')
+  const target = joinRel(TEMPLATE_DIR(), isMdDocName(name) ? name : name + '.md')
   const seed = t('tpl.blankSeed')
   try {
-    await ensureDir(TEMPLATE_DIR())
-    await writeMdFile(state.vaultRoot, rel, seed)
+    const rel = await createMdFile(state.vaultRoot, target, seed)
     renderTree(await scanVault(state.vaultRoot))
     await openFile(rel)
     setStatus(t('msg.newTplOk', { rel }))
@@ -2279,7 +2282,7 @@ function openTemplateMenu(anchorEl) {
     if (!tpls.length) {
       menu.appendChild(makeMenuItem(t('menu.noTemplatesInDir', { dir: TEMPLATE_DIR() }), () => {}))
     } else {
-      tpls.forEach((p) => menu.appendChild(makeMenuItem(baseName(p).replace(/\.md$/i, ''), () => newFromTemplate(p), false, false, 'file')))
+      tpls.forEach((p) => menu.appendChild(makeMenuItem(stripMarkdownExtension(baseName(p)), () => newFromTemplate(p), false, false, 'file')))
     }
     // 内置 Quarkdown 模板：装好就能跑的可编程示例（周报 / 变量化文档头 / 编号与交叉引用），
     // 不写进库内 Templates/，选了现起一个新文件（默认名带日期，重名由用户改名规避覆盖）
@@ -2844,7 +2847,7 @@ async function reopenRecent(entry) {
     // 跨库打开：清标签页 + 回无文档态（后者同时消掉 openFile「同一相对路径」早退——
     // 两个库各有一个 README.md 时，不清 currentFile 会让新库的那个点不动）
     leaveCurrentVault(entry.root)
-    state.vaultRoot = entry.root
+    setVaultRoot(entry.root)
     state.vaultFromFolder = true // 整棵目录树已铺开，这个根就是个库
     state.tempImportRoot = ''
     state.scratch = false
@@ -2944,28 +2947,36 @@ async function pasteDegradedNotice(info) {
   }
 }
 
-/**
- * 批量删除未引用附件（走系统回收站）。确认框由扫描面板弹过，这里不再问第二遍；
- * 逐个删、单个失败不中断，并把**没能删掉的相对路径**回给面板 —— 日志里要逐条标出来，
- * 不能让失败项混进「已移入回收站」的名单里（评审 2026-12-09 第 6 条）。
- * @returns {Promise<string[]>} 没能删除的库内相对路径
- */
-async function deleteAttachments(rels) {
-  const root = state.vaultRoot
-  if (!root) return []
+function attachmentsHaveUnsavedChanges() {
+  return dirtyPaneIds().length > 0 || hasUnsavedDailyCapture()
+}
+
+/** 按已确认的库和文件标识移入回收站。逐项返回未删除的相对路径，供面板记录。 */
+async function deleteAttachments(rels, root, stamps, isCurrent) {
   const failed = []
   for (const rel of rels) {
+    if (!root || state.vaultRoot !== root || !isCurrent() || attachmentsHaveUnsavedChanges()) {
+      failed.push(rel)
+      continue
+    }
     try {
-      await deleteFile(root, rel)
+      await trashAttachment(root, rel, stamps.get(rel))
       // 索引同步：图片本来就不进索引（lib.rs 的 is_image 注释），这里是给「万一被索引过」兜底
-      try { await removeIndexDoc(rel) } catch (_) {}
+      if (state.vaultRoot === root) {
+        try { await removeIndexDoc(rel) } catch (_) {}
+      }
     } catch (_) {
       failed.push(rel)
     }
   }
   // 必须自己重扫一次树：fs_watcher 有意忽略 assets 目录内的变动（图片由应用自己管），
   // 等它推刷新是等不到的（见 src-tauri/src/fs_watcher.rs 的 in_assets 分支）
-  renderTree(await scanVault(root))
+  if (state.vaultRoot === root) {
+    try {
+      const tree = await scanVault(root)
+      if (state.vaultRoot === root) renderTree(tree)
+    } catch (e) { console.warn('[attachments]', e) }
+  }
   return failed
 }
 
@@ -3049,7 +3060,7 @@ async function newScratchFile() {
     const rel = t('doc.untitled') + '-' + stamp + '.md'
     // 正文留空：文件名已带「未命名」，再预置一行 H1 会让用户打的第一行落进标题、
     // 被列进大纲（QA GU-010「正文首行误列」），与「新文档从正文开始」的直觉相反
-    await writeMdFile(root, rel, '')
+    await createMdFile(root, rel, '')
     await openDocInPane(panes.focused, { root, rel, scratch: true })
     setStatus(t('status.createdScratch'))
     editor.focus()
@@ -3153,7 +3164,7 @@ async function loadDocIntoPane(paneId, doc) {
       state.scratch = ctx.scratch
       // 全局根一并镜像：boot 恢复布局只走这条路装文档，不补镜像的话
       // state.vaultRoot 停在 null，重启后点文件树会在 openFile 静默返回
-      state.vaultRoot = doc.root
+      setVaultRoot(doc.root)
     }
     if (doc.canvas) {
       await openCanvas(doc.rel)
@@ -3170,7 +3181,7 @@ async function loadDocIntoPane(paneId, doc) {
         await loadMarkdownIntoEditor(inst, md, false)
       }
       showPaneEmpty(paneId, false)
-      if (pluginManager) pluginManager.fireFileOpen(doc.rel, md)
+      if (pluginManager) pluginManager.fireFileOpen(doc.rel, md, doc.root)
     }
     markPaneDirty(paneId, false) // setMarkdown 会 onDirty(false)，显式一次确保脏点清掉
     resetBackupTimer()
@@ -3200,7 +3211,10 @@ async function loadDocIntoPane(paneId, doc) {
     if (paneId === panes.focused) {
       state.currentFile = prevGlobal.file
       state.scratch = prevGlobal.scratch
-      state.vaultRoot = prevGlobal.root // 镜像退回装载前的值，别留下指向新根的残留
+      if (state.vaultRoot !== prevGlobal.root) {
+        setVaultRoot(prevGlobal.root)
+        pluginManager?.reload()
+      }
     }
     throw e
   }
@@ -3364,7 +3378,7 @@ async function saveScratchAs() {
     }
     const { dir, name } = splitAbs(abs)
     await writeMdFile(dir, name, md)
-    state.vaultRoot = dir
+    setVaultRoot(dir)
     state.vaultFromFolder = false // 选的是「这个文件存哪儿」，不是把该目录当库打开
     state.tempImportRoot = ''
     state.scratch = false
@@ -3426,7 +3440,7 @@ async function autoNameScratchPane(paneId, md) {
   const want = suggestFileName(md, '') // 取不到 H1 是空串：保持默认名，让用户存的时候自己输
   if (!want) return
   const dirRel = parentOf(oldRel)
-  const stem = want.replace(/\.md$/i, '')
+  const stem = stripMarkdownExtension(want)
   for (let i = 1; i <= 5; i++) {
     const name = (i === 1 ? stem : stem + '-' + i) + '.md'
     if (name === oldName) return
@@ -3650,7 +3664,7 @@ async function savePane(paneId, manual = true) {
       // 版本变了就保留脏标记：磁盘上是快照那份，编辑器里更新的一份还没落盘
       const clean = sameDoc && editorInst.markSaved(snap.version)
       if (clean) markPaneDirty(paneId, false)
-      if (pluginManager) pluginManager.fireSave(snap.rel, md)
+      if (pluginManager) pluginManager.fireSave(snap.rel, md, snap.root)
       setStatus(manual
         ? t('status.saved', { name: snap.rel, time: timeStr() })
         : t('status.autoSaved', { name: snap.rel, time: timeStr() }))
@@ -3751,7 +3765,7 @@ async function saveTempAsFormal() {
     // 3) 递归拷贝整棵 temp → target（覆写同名，保留相对路径）
     await relocateImport(tempRoot, target)
     // 4) 切换工作根到新目录：同 rel 内容已存在，无需重开文件，只换 vaultRoot 标识
-    state.vaultRoot = target
+    setVaultRoot(target)
     state.vaultFromFolder = true // 目录是用户在保存对话框里点名的库位
     paneCtx(panes.focused).vaultRoot = target
     state.tempImportRoot = ''
@@ -4085,7 +4099,7 @@ async function exportHTML() {
     const title = (md.match(/^#\s+(.+)$/m) || [, state.currentFile])[1]
     const body = injectToc(exportMd.render(md), title)
     const html = buildExportHtml(title, body, getFeatures(settingsStore).headingNumbering, getFeatures(settingsStore).listNumbering)
-    const defaultName = state.currentFile.replace(/\.md$/i, '.html')
+    const defaultName = stripMarkdownExtension(state.currentFile) + '.html'
     const abs = await pickSaveAs(defaultName)
     if (!abs) return
     await exportFile(abs, html)
@@ -4118,7 +4132,7 @@ async function printViaDialog() {
   setStatus(t('status.printPaging'))
   try {
     // 编号开关在设置页（不在打印选项窗），随 settings 并进排版选项
-    await withPrintDocTitle(() => printPaged({ ...options, headingNumbering: getFeatures(settingsStore).headingNumbering, listNumbering: getFeatures(settingsStore).listNumbering }, (state.currentFile || '').replace(/\.md$/i, '')))
+    await withPrintDocTitle(() => printPaged({ ...options, headingNumbering: getFeatures(settingsStore).headingNumbering, listNumbering: getFeatures(settingsStore).listNumbering }, stripMarkdownExtension(state.currentFile)))
     setStatus('')
   } catch (e) {
     setStatus(t('status.printPagedFallback'))
@@ -4144,7 +4158,7 @@ async function exportSlides() {
       md = (await evalQd(md, docDir, qdLibsDir(state.vaultRoot, docDir))).expanded
     }
     const html = buildSlidesHtml(md, { title: state.currentFile, headingNumbering: getFeatures(settingsStore).headingNumbering, listNumbering: getFeatures(settingsStore).listNumbering, assets: slidesAssets })
-    const defaultName = state.currentFile.replace(/\.md$/i, '.slides.html')
+    const defaultName = stripMarkdownExtension(state.currentFile) + '.slides.html'
     const abs = await pickSaveAs(defaultName)
     if (!abs) return
     await exportFile(abs, html)
@@ -4202,7 +4216,7 @@ async function exportWordViaDialog() {
       const fromDir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : ''
       irResolveImageRels(ir, fromDir, imageSet, byBase)
     }
-    const base = state.currentFile ? String(state.currentFile).replace(/\.(md|markdown)$/i, '') : 'document'
+    const base = state.currentFile ? stripMarkdownExtension(state.currentFile) : 'document'
     const abs = await pickSaveAs(base + '.docx')
     if (!abs) return
     const r = await exportDocx({ ir, vaultRoot: state.vaultRoot || '', outPath: String(abs) })
@@ -4763,7 +4777,7 @@ function menuSpecCtx() {
     // 模板 = 库内 Templates/ 里的 + 内置 Quarkdown 示例。后者原先只在窗口内那版模板菜单里出，
     // 写进这一份 spec 后 mac 的「模板」子菜单同样能选到
     templates: [
-      ...listMdInDir(TEMPLATE_DIR()).map((p) => ({ id: 'tpl:' + p, label: baseName(p).replace(/\.md$/i, '') })),
+      ...listMdInDir(TEMPLATE_DIR()).map((p) => ({ id: 'tpl:' + p, label: stripMarkdownExtension(baseName(p)) })),
       ...QD_TEMPLATES.map((tpl) => ({ id: 'qd:' + tpl.nameKey, label: t(tpl.nameKey) })),
     ],
     themes: THEMES.map((name) => ({ id: 'theme:' + name, label: t('theme.' + name), checked: name === choice })),
@@ -5122,7 +5136,7 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
     onDocChange: (doc, prev) => {
       if (paneId !== panes.focused) return
       updateDocStats()
-      if (pluginManager) pluginManager.fireDocChange(doc, prev)
+      if (pluginManager) pluginManager.fireDocChange(doc, prev, paneCtx(paneId).vaultRoot)
     },
     onSelectionChange: () => {
       scheduleMacChrome()
@@ -5299,7 +5313,7 @@ async function syncFocusedEditor() {
   // 焦点窗格没有文档时不把全局根清成 null：侧栏树还指着上一个根，用户从树里
   // 点文件能直接开进这个空窗格（清成 null 会把打开入口一起废掉）
   const rootChanged = !!ctx.vaultRoot && normVaultPath(ctx.vaultRoot) !== normVaultPath(state.vaultRoot)
-  if (ctx.vaultRoot) state.vaultRoot = ctx.vaultRoot
+  if (ctx.vaultRoot) setVaultRoot(ctx.vaultRoot)
   state.currentFile = ctx.rel
   state.scratch = ctx.scratch
   state.dirty = ctx.dirty
@@ -5749,7 +5763,14 @@ async function boot() {
   // 应用设置（settings.json）：先读回再装配界面。外观状态（主题 / 颜色 / 字体 /
   // 字号 / 行高 / 自动换行 / 侧栏比例）恢复到上次保存的样子；文件不存在或损坏
   // 时（load 内部静默处理）normalizeAppearance 给代码里的默认值。
-  settingsStore = createSettingsStore()
+  settingsStore = createSettingsStore({
+    appearance: normalizeAppearance,
+    attachments: normalizeAttachments,
+    clip: normalizeClip,
+    features: normalizeFeatures,
+    // 保留旧版单密钥到按主机分组的迁移，已有的 AI 段按其实际存储内容比较。
+    ai: (raw) => raw ?? normalizeAiConfig(),
+  })
   await settingsStore.load()
   // 靠 CSS 生效的显示层开关（有序列表分级编号）必须在 boot 就装上：refreshFeatureFlags 只在
   // 用户点开关时跑，光靠它启动后是不生效的（真机实测逮到过这个坑）。
@@ -6013,7 +6034,7 @@ async function boot() {
     setAttachments: persistAttachments,
     getVaultRoot: () => state.vaultRoot,
     io: {
-      scanTree: (vr) => scanVault(vr),
+      scanTree: scanAttachmentFiles,
       readMd: (vr, rel) => readMdFile(vr, rel),
     },
     onDelete: deleteAttachments,
@@ -6023,10 +6044,10 @@ async function boot() {
     // 内存里（自动保存默认关，见 state.autosave）。粘贴图片是**立刻**落盘的、引用却可能还
     // 没写进那篇 md —— 不先刷盘就会把还在用的图报成候选，而面板默认全勾。
     beforeScan: async () => {
-      for (const pid of dirtyPaneIds()) {
-        try { await savePane(pid, false) } catch (_) { /* 刷不进去顶多漏判，面板另有 failed 提示 */ }
-      }
+      for (const pid of dirtyPaneIds()) await savePane(pid, false)
+      if (!(await flushDailyCapture()) || attachmentsHaveUnsavedChanges()) throw new Error(t('att.unsaved'))
     },
+    hasUnsavedChanges: attachmentsHaveUnsavedChanges,
   })
   // 「AI」：设置写 settings.json 的 ai 段；侧栏 AI 面板针对当前文档问答，
   // 选区任务（右键 / 命令面板）的结果在浮层里流式预览后写回文档

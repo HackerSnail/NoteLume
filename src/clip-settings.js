@@ -268,7 +268,10 @@ export function createClipSettings(deps) {
   async function save() {
     const next = normalizeClip(draft)
     apply(next)
-    if (flush) await flush()
+    if (flush && (await flush()) === false) {
+      showStatus(t('settings.writeFailed'), true)
+      return
+    }
     try {
       const st = await clipServerApply(next)
       if (st && st.port) draft.port = st.port // 端口被占顺延后，扩展地址行回显实际绑定值

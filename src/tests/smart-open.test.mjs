@@ -21,7 +21,7 @@ window.__TAURI_INTERNALS__ = {
   },
 }
 
-const { decideMdOpenMode, inspectMdOpenTarget } = await import('../tauri-bridge.js')
+const { decideMdOpenMode, inspectMdOpenTarget, isImportableFileName } = await import('../tauri-bridge.js')
 
 let pass = 0
 let fail = 0
@@ -35,6 +35,11 @@ async function check(name, fn) {
     fail++
   }
 }
+
+await check('导入与文件关联统一接受两种 Markdown 扩展名', () => {
+  for (const name of ['a.md', 'a.MarkDown', 'b.canvas', 'x.PNG']) assert.ok(isImportableFileName(name))
+  for (const name of ['a.md.exe', 'x.markdown.bak', 'notes']) assert.ok(!isImportableFileName(name))
+})
 
 await check('单 md 且无子目录 → 单文档', () => {
   assert.strictEqual(decideMdOpenMode({ mdCount: 1, hasSubdir: false }), false)

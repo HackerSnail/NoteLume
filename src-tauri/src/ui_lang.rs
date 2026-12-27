@@ -195,6 +195,20 @@ const TABLE: &[Entry] = &[
         "Échec de lecture du fichier {path} : {err}",
         "Datei {path} konnte nicht gelesen werden: {err}",
     ]},
+    Entry { key: "pluginManifestChanged", texts: [
+        "插件清单已变化，请重新加载并核对权限。",
+        "外掛程式清單已變更，請重新載入並核對權限。",
+        "The plugin manifest changed. Reload and review the permissions.",
+        "Le manifeste a changé. Rechargez le plugin et vérifiez ses autorisations.",
+        "Das Plugin-Manifest wurde geändert. Laden Sie es neu und prüfen Sie die Rechte.",
+    ]},
+    Entry { key: "attachmentLink", texts: [
+        "遇到链接或特殊文件 {path}，无法安全核对附件。请检查后重试。",
+        "遇到連結或特殊檔案 {path}，無法安全核對附件。請檢查後再試。",
+        "Cannot verify attachments safely. Check the link or special file {path} and retry.",
+        "Vérification impossible. Vérifiez le lien ou le fichier spécial {path}, puis réessayez.",
+        "Sichere Prüfung nicht möglich. Prüfen Sie den Link oder die Spezialdatei {path} und versuchen Sie es erneut.",
+    ]},
     Entry { key: "readDirFailed", texts: [
         "读取目录失败 {path}：{err}",
         "讀取目錄失敗 {path}：{err}",

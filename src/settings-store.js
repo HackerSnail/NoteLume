@@ -1,112 +1,134 @@
-// settings-store.js —— 应用设置（settings.json）的读取、防抖写盘与变更订阅
-//
-// 存储位置：Tauri 下走 Rust 命令读写 <app_config_dir>/settings.json（见 lib.rs 的
-// read_settings_json / write_settings_json，写盘是临时文件 + rename 的原子替换）；
-// 纯浏览器环境（vite dev 直接开网页）回落 localStorage 的 nl-settings 键，
-// 开发预览不依赖 Tauri。
-//
-// 写盘防抖 500ms（p5plan §8）：滑块拖动、连点取色这类连续改动不逐次写文件；
-// 需要即时落盘的时机（拖拽结束、关闭设置面板）由调用方调 flush()。
-// 整个文档（不止外观）都走这一个 store，后续 P5 的工作区 / 最近文件并进来即可。
-
-import { readSettingsJson, writeSettingsJson } from './tauri-bridge.js'
+// settings-store.js —— 每个窗口只提交自己改动的路径。Rust 在文件锁内合并最新磁盘内容。
+// 浏览器预览使用相同的差异算法，localStorage 的读改写仅在当前事件循环内同步。
+import { readSettingsJson, patchSettingsJson } from './tauri-bridge.js'
 
 const LS_KEY = 'nl-settings'
 const DEBOUNCE_MS = 500
+const hasTauri = () => typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
+const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+const snapshot = (v) => JSON.parse(JSON.stringify(v))
 
-function hasTauri() {
-  return typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__
+// 对象细化到叶子。数组顺序和成员相互关联，按单一字段替换。null 是值，删除独立表达。
+function diff(prev, next, path = [], out = []) {
+  if (prev === next) return out
+  if (isRecord(next) && (isRecord(prev) || (prev === undefined && Object.keys(next).length))) {
+    const before = prev ?? {}
+    for (const key of Object.keys(before)) {
+      if (!Object.hasOwn(next, key)) out.push({ path: [...path, key], remove: true })
+    }
+    for (const [key, value] of Object.entries(next)) {
+      diff(Object.hasOwn(before, key) ? before[key] : undefined, value, [...path, key], out)
+    }
+  } else if (!Array.isArray(next) || JSON.stringify(prev) !== JSON.stringify(next)) {
+    out.push({ path, value: next })
+  }
+  return out
 }
 
 function readLs() {
-  try {
-    const v = JSON.parse(localStorage.getItem(LS_KEY) || 'null')
-    return v && typeof v === 'object' && !Array.isArray(v) ? v : null
-  } catch {
-    return null
-  }
+  const text = localStorage.getItem(LS_KEY)
+  if (text == null) return {}
+  const doc = JSON.parse(text)
+  if (!isRecord(doc)) throw new Error('Invalid settings document')
+  return doc
 }
 
-function writeLs(doc) {
-  try {
-    localStorage.setItem(LS_KEY, JSON.stringify(doc))
-  } catch {
-    /* 配额满等忽略：设置丢了下次用默认值 */
+function applyLs(changes) {
+  const latest = readLs()
+  // 任意键名都作为数据处理，不能沿原型链读写。
+  const set = (obj, key, value) => Object.defineProperty(obj, key, {
+    value, configurable: true, enumerable: true, writable: true,
+  })
+  change: for (const { path, value, remove } of changes) {
+    let dst = latest
+    for (const key of path.slice(0, -1)) {
+      if (!Object.hasOwn(dst, key) || !isRecord(dst[key])) {
+        if (remove) continue change
+        set(dst, key, {})
+      }
+      dst = dst[key]
+    }
+    if (remove) delete dst[path.at(-1)]
+    else set(dst, path.at(-1), value)
   }
+  localStorage.setItem(LS_KEY, JSON.stringify(latest))
 }
 
-export function createSettingsStore() {
-  let doc = {} // 全量设置文档
+export function createSettingsStore(normalizers = {}) {
+  let doc = {}
+  let saved = {} // 本窗口上一次确认写入的快照，避免把其他窗口的修改当成本地变化
   let timer = null
-  let inFlight = null // 进行中的写盘 Promise：避免并发写互相覆盖
-  let dirty = false // 写盘期间又改了文档：这次写完成后补一次
+  let inFlight = null
+  let lastError = null
   const listeners = new Set()
 
-  /** 启动时调用一次：读回设置文档。失败（含文件损坏）时静默用默认值，不阻断启动。 */
+  function pendingChanges(next) {
+    // 面板会把稀疏设置补成完整表单。补出来的默认值不属于本窗口的修改。
+    const before = { ...saved }, after = { ...next }
+    for (const [key, normalize] of Object.entries(normalizers)) {
+      if (!isRecord(next[key])) continue
+      before[key] = normalize(saved[key])
+      after[key] = normalize(next[key])
+    }
+    return diff(before, after)
+  }
+
   async function load() {
     try {
       const raw = hasTauri() ? await readSettingsJson() : readLs()
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) doc = raw
+      if (isRecord(raw)) doc = raw
+      saved = snapshot(doc)
     } catch (e) {
+      // 允许以默认值启动。保存时持久层会重新读取，损坏的文件仍会阻断写入。
       console.warn('[settings] 读取失败，使用默认值', e)
     }
     return doc
   }
 
-  function get() {
-    return doc
-  }
-
-  /** 改动设置：patch 浅合并进文档，同步通知订阅方，并按防抖调度写盘 */
   function update(patch) {
-    doc = { ...doc, ...(patch && typeof patch === 'object' ? patch : {}) }
-    if (inFlight) dirty = true
+    doc = { ...doc, ...(isRecord(patch) ? patch : {}) }
     for (const fn of [...listeners]) {
-      try {
-        fn(doc)
-      } catch (e) {
-        console.warn('[settings] 订阅方处理失败', e)
-      }
+      try { fn(doc) } catch (e) { console.warn('[settings] 订阅方处理失败', e) }
     }
-    schedule()
+    clearTimeout(timer)
+    if (hasTauri()) timer = setTimeout(flush, DEBOUNCE_MS)
+    else flush()
     return doc
   }
 
-  function schedule() {
-    if (!hasTauri()) {
-      writeLs(doc) // 浏览器回落：localStorage 同步写，没有 IO 压力
-      return
-    }
-    if (timer) clearTimeout(timer)
-    timer = setTimeout(() => {
-      timer = null
-      flush()
-    }, DEBOUNCE_MS)
+  function failure(error) {
+    lastError = error
+    console.warn('[settings] 写入失败，保留待保存的改动', error)
+    return false
   }
 
-  /** 立即写盘（取消待执行的防抖）。返回的 Promise 在写盘结束后 resolve。 */
+  async function drain() {
+    // 写入途中再更新时，从刚成功的快照继续计算差异，所有等待者等到最后一次写入。
+    while (true) {
+      const next = snapshot(doc)
+      const changes = pendingChanges(next)
+      if (!changes.length) return true
+      await patchSettingsJson(changes)
+      saved = next
+    }
+  }
+
   function flush() {
-    if (timer) {
-      clearTimeout(timer)
-      timer = null
-    }
+    clearTimeout(timer)
+    // 上次 drain 可能已经算完差异，但 finally 还没释放 Promise。
+    // 本次调用取消了防抖，等待结束后必须再检查当前快照。
+    if (inFlight) return inFlight.then((ok) => ok && flush())
+    lastError = null
     if (!hasTauri()) {
-      writeLs(doc)
-      return Promise.resolve()
+      try {
+        const next = snapshot(doc)
+        const changes = pendingChanges(next)
+        if (changes.length) applyLs(changes)
+        saved = next
+        return Promise.resolve(true)
+      } catch (e) { return Promise.resolve(failure(e)) }
     }
-    if (inFlight) return inFlight
-    const snapshot = doc
-    inFlight = writeSettingsJson(snapshot)
-      .catch((e) => {
-        console.warn('[settings] 写入失败', e)
-      })
-      .finally(() => {
-        inFlight = null
-        if (dirty) {
-          dirty = false
-          flush() // 写盘期间又有了改动：按最新文档再写一次
-        }
-      })
+    inFlight = drain().catch(failure).finally(() => { inFlight = null })
     return inFlight
   }
 
@@ -115,5 +137,5 @@ export function createSettingsStore() {
     return () => listeners.delete(fn)
   }
 
-  return { load, get, update, flush, onChange }
+  return { load, get: () => doc, update, flush, onChange, getLastError: () => lastError }
 }

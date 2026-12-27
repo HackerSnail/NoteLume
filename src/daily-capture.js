@@ -5,9 +5,9 @@
 //  · 独立浮层 + 纯 <textarea>（不占用主 ProseMirror 编辑区、不切换工作根、互不打断）。
 //  · 落盘为标准 markdown（普通 .md 文件，纯文件、无私有格式）。
 //  · 存放目录 = 一个用户选定的**绝对路径**文件夹（存 localStorage，全局），
-//    把该目录当作它自己的根传给现有 read_md_file/write_md_file（路径天然在根内，无需改 Rust）。
+//    由 Rust 在目录内排他新建，保存前核对上次读到的内容。
 //  · 停止输入 ~0.8s 自动保存；关闭 / Ctrl+S 立即保存；Esc 关闭。
-import { readMdFile, writeMdFile, pickFolder, confirmDialog, messageDialog } from './tauri-bridge.js'
+import { openDailyNote, saveDailyNote, pickFolder, confirmDialog, messageDialog } from './tauri-bridge.js'
 import { promptDialog } from './prompt-dialog.js'
 import { setIcon } from './icons.js'
 import { t } from './i18n.js'
@@ -18,14 +18,14 @@ const LS_FMT = 'nl-daily-format'
 const DEFAULT_FMT = 'YYYY-MM-DD'
 const SEED = '# {{date}} {{weekday}}\n\n'
 
-let overlay, ta, statusEl, dirLabelEl, curRel = null, dirty = false, timer = null
-
+let overlay, ta, statusEl, dirLabelEl, discardBtn
+let current = null, timer = null, saving = null, switching = false
 const getFmt = () => localStorage.getItem(LS_FMT) || DEFAULT_FMT
 const dirName = (dir) => { const i = Math.max(dir.lastIndexOf('/'), dir.lastIndexOf('\\')); return i < 0 ? dir : (dir.slice(i + 1) || dir) }
 
 // 计算今天的库内相对文件名（去掉路径分隔/非法字符，避免越界或非法名）
-function dailyRel() {
-  const name = formatDate(getFmt(), new Date()).replace(/[\\/:*?"<>|]/g, '-').replace(/^\.+/, '')
+function dailyRel(fmt, now) {
+  const name = formatDate(fmt || DEFAULT_FMT, now).replace(/[\\/:*?"<>|]/g, '-').replace(/^\.+/, '')
   return (name || 'daily') + '.md'
 }
 
@@ -53,8 +53,17 @@ function ensureDom() {
   closeBtn.className = 'nl-daily-close'
   closeBtn.title = t('daily.closeTip')
   setIcon(closeBtn, 'close')
-  head.append(title, dirLabelEl, cfgBtn, closeBtn)
-
+  discardBtn = document.createElement('button')
+  discardBtn.className = 'nl-ks-btn'
+  discardBtn.textContent = t('daily.discard')
+  discardBtn.hidden = true
+  discardBtn.addEventListener('click', async () => {
+    const note = current
+    const draft = ta.value
+    if (!note || saving || switching || !(await confirmDialog(t('daily.confirmDiscard'), t('daily.title')))) return
+    if (current === note && !saving && !switching && draft === ta.value) hide()
+  })
+  head.append(title, dirLabelEl, discardBtn, cfgBtn, closeBtn)
   ta = document.createElement('textarea')
   ta.className = 'nl-daily-ta'
   ta.spellcheck = false
@@ -74,86 +83,130 @@ function ensureDom() {
   // 捕获阶段拦下 Ctrl+S / Esc，避免冒泡到应用级快捷键（Ctrl+S 存主编辑区、会误触发脏检查）
   ta.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey
-    if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); e.stopPropagation(); flush() }
+    if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); e.stopPropagation(); flushDailyCapture() }
     else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close() }
   })
 }
 
-async function loadAndShow(dir) {
-  curRel = dailyRel()
+// 打开与换目录时先完整读取，读取失败保留旧浮层和原设置。
+async function loadAndShow(dir, fmt) {
+  const now = new Date()
+  const rel = dailyRel(fmt, now)
+  const seed = applyTemplate(SEED, builtinVars({ title: rel.replace(/\.md$/i, ''), filename: rel, now }))
   let content
   try {
-    content = await readMdFile(dir, curRel)
-  } catch (_) {
-    // 今天还没有：用种子（含 {{date}}/{{weekday}} 变量）新建并立即落盘
-    const now = new Date()
-    content = applyTemplate(SEED, builtinVars({ title: curRel.replace(/\.md$/i, ''), filename: curRel, now }))
-    try { await writeMdFile(dir, curRel, content) }
-    catch (e) { await messageDialog(t('daily.createFailed', { err: (e && e.message) || e })); return }
+    content = await openDailyNote(dir, rel, seed)
+  } catch (e) {
+    await messageDialog(t('daily.openFailed', { err: e?.message || e }))
+    return false
   }
   ta.value = content
-  dirty = false
-  dirLabelEl.textContent = dirName(dir) + ' · ' + curRel
+  // textarea 把 CRLF / CR 统一显示为 LF。界面基线用来判断是否编辑，原始字节用于冲突检查。
+  current = { dir, rel, saved: ta.value, original: content, eol: content.match(/\r\n?|\n/)?.[0] || '\n' }
+  discardBtn.hidden = true
+  dirLabelEl.textContent = dirName(dir) + ' · ' + rel
   overlay.classList.remove('hidden')
-  setStatus(t('daily.loadedToday', { rel: curRel }))
-  setTimeout(() => ta.focus(), 0)
+  setStatus(t('daily.loadedToday', { rel }))
+  setTimeout(() => { if (current) ta.focus() }, 0)
+  return true
 }
 
-async function flush() {
-  if (timer) { clearTimeout(timer); timer = null }
-  const dir = localStorage.getItem(LS_DIR)
-  if (!dir || !curRel) return
-  try {
-    await writeMdFile(dir, curRel, ta.value)
-    dirty = false
+function cancelTimer() {
+  clearTimeout(timer)
+  timer = null
+}
+
+async function saveChanges(note) {
+  // 等待期间仍可输入。每次只确认刚刚成功保存的快照，继续写到最新输入为止。
+  while (note === current && ta.value !== note.saved) {
+    const draft = ta.value
+    const content = draft.replace(/\n/g, note.eol)
+    try {
+      const saved = await saveDailyNote(note.dir, note.rel, note.original, content)
+      if (!saved) {
+        setStatus(t('daily.conflict'), 'warning')
+        discardBtn.hidden = false
+        return false
+      }
+    } catch (e) {
+      setStatus(t('daily.saveFailed', { err: e?.message || e }), 'warning')
+      discardBtn.hidden = false
+      return false
+    }
+    note.original = content
+    note.saved = draft
+    discardBtn.hidden = true
     setStatus(t('daily.savedAt', { time: new Date().toLocaleTimeString() }))
-  } catch (e) {
-    setStatus(t('daily.saveFailed', { err: (e && e.message) || e }), 'warning')
   }
+  return true
+}
+
+export function flushDailyCapture() {
+  cancelTimer()
+  if (saving) return saving
+  if (!current || ta.value === current.saved) return Promise.resolve(true)
+  saving = saveChanges(current).finally(() => { saving = null })
+  return saving
 }
 
 function onInput() {
-  dirty = true
   setStatus(t('daily.editing'))
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(flush, 800)
+  cancelTimer()
+  timer = setTimeout(flushDailyCapture, 800)
 }
 
-function close() {
-  if (!overlay || overlay.classList.contains('hidden')) return
-  flush()
+function hide() {
+  cancelTimer()
+  current = null
   overlay.classList.add('hidden')
 }
 
-// 切换浮层；未设置今日目录时先引导设置
-async function toggle() {
-  let dir = localStorage.getItem(LS_DIR)
-  if (!dir) { await configure(); dir = localStorage.getItem(LS_DIR); if (!dir) return }
-  ensureDom()
-  if (!overlay.classList.contains('hidden')) { close(); return }
-  await loadAndShow(dir)
+async function close() {
+  if (switching) return false
+  if (!current) return true
+  const note = current
+  if (!(await flushDailyCapture())) return false
+  if (current !== note || ta.value !== note.saved || switching) return false
+  hide()
+  return true
 }
 
-// 设置：选一个绝对文件夹作为今日目录 + 文件名日期格式
-async function configure() {
+async function toggle() {
+  if (switching) return
+  if (current) return close()
   ensureDom()
-  const cur = localStorage.getItem(LS_DIR)
-  const go = await confirmDialog(
-    t('daily.configMsg', { dir: cur || t('daily.unset') }),
-    t('daily.configTitle')
-  )
-  if (!go) return
-  const dir = await pickFolder()
-  if (dir) localStorage.setItem(LS_DIR, dir)
-  const f = await promptDialog({ title: t('daily.fmtTitle'), placeholder: t('daily.fmtPh'), defaultValue: getFmt() })
-  if (f != null) localStorage.setItem(LS_FMT, f)
-  setStatus(dir ? t('daily.dirSet', { dir }) : t('daily.dirUnchanged'))
-  // 若浮层正开着，按新设置重新载入今天
-  const nowDir = localStorage.getItem(LS_DIR)
-  if (nowDir && !overlay.classList.contains('hidden')) await loadAndShow(nowDir)
+  const dir = localStorage.getItem(LS_DIR)
+  if (!dir) return configure(true)
+  switching = true
+  try { return await loadAndShow(dir, getFmt()) }
+  finally { switching = false }
+}
+
+async function configure(openAfter = false) {
+  if (switching) return
+  ensureDom()
+  switching = true
+  try {
+    const cur = localStorage.getItem(LS_DIR)
+    if (!(await confirmDialog(t('daily.configMsg', { dir: cur || t('daily.unset') }), t('daily.configTitle')))) return
+    const dir = (await pickFolder()) || cur
+    if (!dir) return
+    const fmt = (await promptDialog({ title: t('daily.fmtTitle'), placeholder: t('daily.fmtPh'), defaultValue: getFmt() })) ?? getFmt()
+    // 禁止在旧文档刷完和新文档读取完成之间输入，避免切换时吞掉最后一笔。
+    ta.readOnly = true
+    if (!(await flushDailyCapture())) return
+    if ((current || openAfter === true) && !(await loadAndShow(dir, fmt))) return
+    localStorage.setItem(LS_DIR, dir)
+    localStorage.setItem(LS_FMT, fmt)
+    setStatus(t('daily.dirSet', { dir }))
+  } finally {
+    ta.readOnly = false
+    switching = false
+  }
 }
 
 export const toggleDailyCapture = toggle
 export const configureDailyCapture = configure
 export const closeDailyCapture = close
-export const isDailyCaptureOpen = () => !!overlay && !overlay.classList.contains('hidden')
+export const isDailyCaptureOpen = () => !!current
+export const hasUnsavedDailyCapture = () => !!saving || (!!current && ta.value !== current.saved)
