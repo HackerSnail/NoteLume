@@ -72,7 +72,7 @@ function relTime(sec) {
 }
 
 export function createGitPanel(deps) {
-  const { rootEl, getVaultRoot, escapeHtml, setStatus, onPullDone, openFile } = deps
+  const { rootEl, getVaultRoot, escapeHtml, setStatus, onPullDone, openFile, remote = true } = deps
 
   let curRepoPath = null // 当前显示仓库的工作目录（可能高于 vaultRoot）
   let busy = false // 防重入（刷新/提交期间忽略并发）
@@ -284,7 +284,7 @@ export function createGitPanel(deps) {
         p.className = 'nl-git-path'
         p.textContent = it.path
         row.append(b, p)
-        if (conflicted) {
+        if (conflicted && remote) {
           const tools = document.createElement('span')
           tools.className = 'nl-git-conflict-tools'
           tools.append(
@@ -293,7 +293,7 @@ export function createGitPanel(deps) {
             miniBtn(t('git.edit'), () => editConflict(it.path)),
           )
           row.appendChild(tools)
-        } else {
+        } else if (!conflicted) {
           const tools = document.createElement('span')
           tools.className = 'nl-git-row-tools'
           tools.appendChild(iconBtn('undo', t('git.discardBtn'), () => doDiscard(it.path)))
@@ -343,9 +343,8 @@ export function createGitPanel(deps) {
       b.addEventListener('click', () => fn())
       return b
     }
-    bar.append(
-      branchBtn,
-      mkTool('reload', t('git.graphRefresh'), () => refresh()),
+    bar.append(branchBtn, mkTool('reload', t('git.graphRefresh'), () => refresh()))
+    if (remote) bar.append(
       mkTool('globe', t('git.graphFetch'), () => fetchRemote()),
       mkTool('arrow-up', t('git.graphPush'), () => pushRemote()),
       mkTool('arrow-down', t('git.graphPull'), () => pullRemote()),
@@ -559,16 +558,18 @@ export function createGitPanel(deps) {
 
   function renderBody(items, commits, merging, branch) {
     body.innerHTML = ''
-    const sync = buildSyncSection()
+    const sync = remote ? buildSyncSection() : null
     const parts = []
-    if (merging) parts.push(renderMergeBar(items))
-    else parts.push(renderCommitBox(items))
+    if (merging && remote) parts.push(renderMergeBar(items))
+    else if (!merging) parts.push(renderCommitBox(items))
+    else parts.push(el('div', 'nl-git-empty', t('git.mergeOngoing', { n: items.filter(i => i.kind === 'conflicted').length })))
 
-    parts.push(renderChanges(items), renderGraph(commits, branch), sync.sec, diffBox)
-    body.append(...parts)
+    parts.push(renderChanges(items), renderGraph(commits, branch))
+    if (sync) parts.push(sync.sec)
+    body.append(...parts, diffBox)
     diffBox.classList.add('hidden')
     diffBox.innerHTML = ''
-    populateSync(sync.inner) // 异步填充，不阻塞本地列表渲染
+    if (sync) populateSync(sync.inner) // 异步填充，不阻塞本地列表渲染
   }
 
   // R3：合并进行中工具条（列冲突数 + 提交/中止合并）

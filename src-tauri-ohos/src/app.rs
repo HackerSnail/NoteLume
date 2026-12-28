@@ -85,11 +85,14 @@ impl Contents {
 #[derive(Default)]
 struct Active {
     generation: u64,
+    archive: Option<vault::export::Archive>,
+    clips: Option<crate::clip_inbox::Server>,
     vault: Option<Arc<Vault>>,
     revoked: bool,
     temporary: bool,
     // Only populated after a Picker grant was verified but could not be persisted.
     pending_once: Option<String>,
+    qd_files: bool,
 }
 
 struct Bridge {
@@ -121,6 +124,12 @@ impl Bridge {
             "not_found" => Err("not_found"),
             "permission_lost" => Err("permission_lost"),
             "temporary_available" => Err("temporary_available"),
+            "ai_key" => Err("ai_key"),
+            "ai_network" => Err("ai_network"),
+            "ai_redirect" => Err("ai_redirect"),
+            "ai_busy" => Err("ai_busy"),
+            "qd_missing" => Err("qd_missing"),
+            "qd_network" => Err("qd_network"),
             _ => Err("io"),
         }
     }
@@ -144,14 +153,9 @@ impl Bridge {
         let _ = record.write(&self.private);
     }
 
-    async fn access<T: Send + 'static>(
-        &self,
-        token: Session,
-        job: impl FnOnce(&Vault, &Dir) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let mut active = self.gate.lock().await;
+    async fn checked_vault(&self, active: &mut Active, token: &Session) -> Result<Arc<Vault>> {
         let vault = active.vault.clone().ok_or("stale")?;
-        vault.authorize(&token)?;
+        vault.authorize(token)?;
         if active.revoked {
             return Err("permission_lost");
         }
@@ -169,15 +173,189 @@ impl Bridge {
                 .is_err()
         {
             active.revoked = true;
+            active.archive = None;
+            active.clips = None;
+            let _ = self.call("aiStopAll", json!({})).await;
             return Err("permission_lost");
         }
+        Ok(vault)
+    }
+
+    async fn access<T: Send + 'static>(
+        &self,
+        token: Session,
+        job: impl FnOnce(&Vault, &Dir) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let mut active = self.gate.lock().await;
+        let vault = self.checked_vault(&mut active, &token).await?;
         let private = self.private.clone();
         let result = disk(move || job(&vault, &private)).await;
         if matches!(result, Err("permission_lost")) {
             active.revoked = true;
+            active.clips = None;
+            active.archive = None;
+            let _ = self.call("aiStopAll", json!({})).await;
         }
         result
     }
+}
+
+#[tauri::command]
+async fn patch_settings_json(
+    app: tauri::AppHandle,
+    changes: Vec<serde_json::Value>,
+) -> std::result::Result<(), String> {
+    if !crate::ai::settings_safe(&changes) {
+        return Err("ai_key".to_string());
+    }
+    let changes = changes
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<std::result::Result<Vec<storage_guard::SettingChange>, _>>()
+        .map_err(|_| "encoding".to_string())?;
+    storage_guard::patch_settings_json(app, changes).await
+}
+
+#[tauri::command]
+async fn qd_vault_files(host: State<'_, Bridge>, session: Session, enabled: bool) -> Result<bool> {
+    let mut active = host.gate.lock().await;
+    host.checked_vault(&mut active, &session).await?;
+    active.qd_files = enabled;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn qd_eval(
+    host: State<'_, Bridge>,
+    session: Option<Session>,
+    md: String,
+    dir: Option<String>,
+) -> Result<serde_json::Value> {
+    if md.len() > MAX_NOTE {
+        return Err("too_large");
+    }
+    let Some(token) = session else {
+        // Offline edits can still use builtins; no vault or package I/O.
+        return disk(move || Ok(shared::qd_without_files(md))).await;
+    };
+    let mut active = host.gate.lock().await;
+    let vault = host.checked_vault(&mut active, &token).await?;
+    let allowed = active.qd_files;
+    let private = host.private.clone();
+    disk(move || vault::qd_inputs::evaluate(&vault, &private, md, dir, allowed)).await
+}
+
+async fn registry_fetch(host: &Bridge, token: &Session, url: String) -> Result<String> {
+    {
+        let mut active = host.gate.lock().await;
+        host.checked_vault(&mut active, token).await?;
+    }
+    // The network operation must not hold the gate used for saves.
+    let response = host.call("qdFetch", json!({ "url": url })).await?;
+    let body = response.value.ok_or("qd_network")?;
+    if body.len() > 512 * 1024 {
+        return Err("too_large");
+    }
+    Ok(body)
+}
+
+#[tauri::command]
+async fn qd_package_install(
+    host: State<'_, Bridge>,
+    session: Session,
+    reference: String,
+) -> Result<String> {
+    use vault::qd_packages::{install, Manifest, Reference};
+    let package = Reference::parse(&reference)?;
+    let versions = if package.version.is_none() {
+        registry_fetch(&host, &session, package.listing()).await?
+    } else {
+        String::new()
+    };
+    let base = package.base(&package.resolve(&versions)?)?;
+    let raw = registry_fetch(&host, &session, format!("{base}atom.toml")).await?;
+    let manifest = Manifest::parse(&raw)?;
+    let source = registry_fetch(&host, &session, format!("{base}{}", manifest.entry)).await?;
+    host.access(session, move |_, private| {
+        install(private, &package.name, &manifest.version, source.as_bytes())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn harmony_ai(
+    host: State<'_, Bridge>,
+    session: Session,
+    request: crate::ai::Request,
+) -> Result<serde_json::Value> {
+    let start = request.needs_access();
+    let (operation, payload) =
+        request.prepare(session.generation, &crate::note_storage::unique_id())?;
+    let result = if start {
+        // Start under the same gate as a Picker switch. A pending stream read
+        // must never hold this gate or delay a save, cancellation or switch.
+        let mut active = host.gate.lock().await;
+        host.checked_vault(&mut active, &session).await?;
+        host.call(operation, payload).await?
+    } else {
+        if operation != "aiCancel" {
+            let active = host.gate.lock().await;
+            active.vault.as_ref().ok_or("stale")?.authorize(&session)?;
+            if active.revoked {
+                return Err("permission_lost");
+            }
+        }
+        host.call(operation, payload).await?
+    };
+    result
+        .value
+        .map(|value| serde_json::from_str(&value).map_err(|_| "bridge"))
+        .unwrap_or(Ok(serde_json::Value::Null))
+}
+
+#[tauri::command]
+async fn commit_clip(
+    host: State<'_, Bridge>,
+    session: Session,
+    clip: vault::clip_write::Clip,
+    id: Option<u64>,
+) -> Result<String> {
+    let mut active = host.gate.lock().await;
+    let vault = host.checked_vault(&mut active, &session).await?;
+    if let Some(id) = id {
+        active.clips.as_ref().ok_or("stale")?.check_first(id)?;
+    }
+    let private = host.private.clone();
+    let result = disk(move || vault.commit_clip(&private, clip)).await;
+    if matches!(result, Err("permission_lost")) {
+        active.revoked = true;
+        active.clips = None;
+        active.archive = None;
+        let _ = host.call("aiStopAll", json!({})).await;
+    } else if let (Ok(_), Some(id)) = (&result, id) {
+        // The vault gate excludes a second save/discard of the same item.
+        // A post-commit UI failure must never trigger a duplicate write.
+        if crate::clip_inbox::run(
+            &mut active.clips,
+            crate::clip_inbox::Request::Resolve { id },
+        )
+        .is_err()
+        {
+            active.clips = None;
+        }
+    }
+    result
+}
+
+#[tauri::command]
+async fn clip_inbox(
+    host: State<'_, Bridge>,
+    session: Session,
+    request: crate::clip_inbox::Request,
+) -> Result<serde_json::Value> {
+    let mut active = host.gate.lock().await;
+    host.checked_vault(&mut active, &session).await?;
+    crate::clip_inbox::run(&mut active.clips, request)
 }
 
 #[tauri::command]
@@ -188,7 +366,17 @@ async fn harmony_system(
 ) -> Result<serde_json::Value> {
     if !matches!(
         action.as_str(),
-        "checkUpdate" | "showUpdate" | "pickNote" | "pickDocx" | "url" | "save" | "export"
+        "checkUpdate"
+            | "showUpdate"
+            | "window"
+            | "pickNote"
+            | "takeDocument"
+            | "pickDocx"
+            | "pickSkill"
+            | "pickShot"
+            | "url"
+            | "save"
+            | "export"
     ) {
         return Err("unsupported");
     }
@@ -237,6 +425,9 @@ async fn harmony_info(host: State<'_, Bridge>) -> Result<String> {
 #[tauri::command]
 async fn open_scratch(host: State<'_, Bridge>, seed: Vec<(String, String)>) -> Result<Opened> {
     let mut active = host.gate.lock().await;
+    if active.vault.is_some() {
+        host.call("aiStopAll", json!({})).await?;
+    }
     let generation = active.generation.checked_add(1).ok_or("stale")?;
     let private = host.private.clone();
     let (vault, contents) = disk(move || {
@@ -276,6 +467,9 @@ async fn open_scratch(host: State<'_, Bridge>, seed: Vec<(String, String)>) -> R
 #[tauri::command]
 async fn open_vault(host: State<'_, Bridge>, action: String) -> Result<Option<Opened>> {
     let mut active = host.gate.lock().await;
+    if active.vault.is_some() && action != "cancel" {
+        host.call("aiStopAll", json!({})).await?;
+    }
     let pending = active.pending_once.take();
     let temporary = action == "once";
     let mut record = Record::read(&host.private)?;
@@ -284,6 +478,8 @@ async fn open_vault(host: State<'_, Bridge>, action: String) -> Result<Option<Op
         return Ok(None);
     }
     if action == "disconnect" {
+        active.archive = None;
+        active.clips = None;
         if let Some(old) = record.locked.take() {
             record.defer(&old);
         }
@@ -303,9 +499,15 @@ async fn open_vault(host: State<'_, Bridge>, action: String) -> Result<Option<Op
             };
             (uri, false)
         }
-        "select" => {
+        "select" | "reconnect" => {
             let picked = host.call("pick", json!({})).await?;
             let existing = picked.persisted.ok_or("permission_lost")?;
+            // Reconnection keeps live edits. Reject a different selection
+            // before reading its contents or changing the startup grant.
+            if action == "reconnect" {
+                let previous = active.vault.as_ref().ok_or("stale")?;
+                previous.check_reconnect(picked.uri.as_deref(), picked.name.as_deref())?;
+            }
             // Probe temporary access before requesting a durable grant. Don't trust URI text.
             let candidate = disk(move || picked.open(generation)).await?;
             if !existing && record.locked.as_ref() != Some(&candidate.uri) {
@@ -521,12 +723,41 @@ async fn local_git(
 }
 
 #[tauri::command]
+async fn pick_nearby(
+    host: State<'_, Bridge>,
+    session: Session,
+    rel: String,
+) -> Result<serde_json::Value> {
+    // A Picker can stay open indefinitely. Do not hold the vault gate while
+    // it is visible. A new grant invalidates even an already selected item.
+    let args = host
+        .access(session.clone(), move |v, _| {
+            Ok(json!({"uri": v.uri, "directory": v.picker_directory(&rel)?}))
+        })
+        .await?;
+    let result = host.call("pickNearby", args).await?;
+    let mut active = host.gate.lock().await;
+    host.checked_vault(&mut active, &session).await?;
+    serde_json::from_str(&result.value.ok_or("bridge")?).map_err(|_| "bridge")
+}
+
+#[tauri::command]
 async fn vault_files(
     host: State<'_, Bridge>,
     session: Session,
     request: vault::Request,
 ) -> Result<serde_json::Value> {
     host.access(session, move |vault, private| vault.files(private, request))
+        .await
+}
+
+#[tauri::command]
+async fn private_daily(
+    host: State<'_, Bridge>,
+    session: Session,
+    request: vault::Request,
+) -> Result<serde_json::Value> {
+    host.access(session, move |_, private| request.private_daily(private))
         .await
 }
 
@@ -540,6 +771,125 @@ async fn docx_commit(
         crate::word::commit(v, private, args)
     })
     .await
+}
+
+async fn save_bundle(host: &Bridge, name: String, file: cap_std::fs::File) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let size = file.metadata().map_err(|_| "io")?.len();
+    // The ability and Rust run in the same process. Only the native
+    // plugin receives this open descriptor, never the web interface.
+    let result = host
+        .call(
+            "saveBundle",
+            json!({
+                "name": name, "sourceFd": file.as_raw_fd(), "size": size
+            }),
+        )
+        .await;
+    drop(file);
+    match result {
+        Ok(_) => Ok(true),
+        Err("cancelled") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+async fn export_pdf(
+    host: State<'_, Bridge>,
+    session: Session,
+    name: String,
+    landscape: bool,
+) -> Result<bool> {
+    if name.len() > 255
+        || !name.ends_with(".pdf")
+        || name.starts_with('.')
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("escape");
+    }
+    {
+        let mut active = host.gate.lock().await;
+        host.checked_vault(&mut active, &session).await?;
+    }
+    match host
+        .call("savePdf", json!({"name":name, "landscape":landscape}))
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err("cancelled") => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+async fn export_html(
+    host: State<'_, Bridge>,
+    session: Session,
+    id: String,
+    html: vault::export::Html,
+) -> Result<bool> {
+    let (name, file) = host
+        .access(session, move |vault, private| {
+            html.stage(vault, private, &id)
+        })
+        .await?;
+    save_bundle(&host, name, file).await
+}
+
+#[tauri::command]
+async fn export_archive(
+    host: State<'_, Bridge>,
+    session: Session,
+    id: String,
+    step: vault::export::Step,
+) -> Result<bool> {
+    use vault::export::{Archive, Format, Step};
+    let mut active = host.gate.lock().await;
+    let vault = host.checked_vault(&mut active, &session).await?;
+    if let Step::Begin { format } = step {
+        if active.archive.is_some() {
+            return Err("busy");
+        }
+        let private = host.private.clone();
+        active.archive = Some(disk(move || Archive::new(&private, id, format)).await?);
+        return Ok(true);
+    }
+    if !active.archive.as_ref().is_some_and(|item| item.id == id) {
+        return Err("stale");
+    }
+    // Take ownership so every failed write invalidates the entire job, even
+    // if the shared site exporter catches an error and moves to the next page.
+    let archive = active.archive.take().ok_or("stale")?;
+    match step {
+        Step::Abort => return Ok(true),
+        Step::Finish => {
+            let suffix = if archive.format == Format::Site {
+                "site"
+            } else {
+                "markdown"
+            };
+            let file = disk(move || archive.finish()).await?;
+            let name = format!("NoteLume-{suffix}.zip");
+            drop(active);
+            return save_bundle(&host, name, file).await;
+        }
+        _ => {}
+    }
+    active.archive = Some(
+        disk(move || {
+            let mut archive = archive;
+            match step {
+                Step::Text { path, content } => archive.text(&path, &content)?,
+                Step::Images { paths } => archive.images(&vault, paths)?,
+                _ => return Err("operation"),
+            }
+            Ok(archive)
+        })
+        .await?,
+    );
+    Ok(true)
 }
 
 #[tauri::command]
@@ -588,20 +938,30 @@ pub fn run() {
             shared::set_ui_lang,
             shared::read_settings_json,
             shared::md_to_pm_json,
-            shared::qd_eval,
+            qd_eval,
+            qd_vault_files,
+            qd_package_install,
             harmony_system,
+            clip_inbox,
+            commit_clip,
+            harmony_ai,
             chat_archive,
             crate::word::preview_word,
             docx_commit,
+            export_archive,
+            export_pdf,
+            export_html,
             export_docx,
-            storage_guard::patch_settings_json,
+            patch_settings_json,
             note_recovery::write_note_draft,
             note_recovery::finish_note_draft,
             note_recovery::list_note_drafts,
             note_recovery::read_note_draft,
             note_recovery::forget_note_draft,
             save_note_if_current,
+            pick_nearby,
             vault_files,
+            private_daily,
             local_git,
             note_history,
             harmony_info,

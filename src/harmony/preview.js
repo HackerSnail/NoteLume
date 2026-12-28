@@ -49,6 +49,25 @@ async function handle(cmd, a) {
       save(data)
       return { diskVersion: await sha(a.input.text) }
     }
+    case 'commit_clip': {
+      const { path, assets, content } = a.clip
+      const folder = path.slice(0, path.lastIndexOf('/'))
+      if (a.id != null || !folder || !path.endsWith('.md') || path.split('/').some(p => !p || p.startsWith('.'))) throw 'escape'
+      let dest = path
+      for (let n = 2; data.docs.some(d => d.name === dest) || data.folders.includes(dest); n++) {
+        dest = path.slice(0, -3) + '-' + n + '.md'
+      }
+      data.images ??= {}
+      for (const image of assets) {
+        const key = folder + '/assets/' + image.name
+        if (data.images[key] && data.images[key] !== image.data) throw 'conflict'
+        data.images[key] = image.data
+      }
+      if (!data.folders.includes(folder)) data.folders.push(folder)
+      data.docs.push(entry(content, dest))
+      save(data)
+      return dest
+    }
     case 'save_note_if_current': {
       const { path, expected, content, mode, rootId } = a.args
       if (rootId !== session.vaultId) throw 'stale'
@@ -102,9 +121,37 @@ async function handle(cmd, a) {
       if (a.action === 'list') return data.history.filter(h => h.rel === a.path)
       if (a.action === 'read') return data.history.find(h => h.path === a.path)?.content
       return addSnapshot(data, a.path, a.content, false)
+    case 'private_daily':
     case 'vault_files': {
+      if (cmd === 'private_daily') {
+        const { action, path } = a.request
+        if (!['openDaily', 'saveDaily'].includes(action)) throw 'operation'
+        if (!/^[^./\\:][^/\\:]*\.(md|markdown)$/i.test(path)) throw 'escape'
+        a = { ...a, request: { ...a.request, path: 'Daily/' + path } }
+      }
       const { action, paths, path, from, to, content, expected } = a.request
       switch (action) {
+        case 'readImage': {
+          const value = data.images?.[path]
+          if (!value) throw 'not_found'
+          return 'data:image/' + path.split('.').at(-1).replace(/^jpg$/, 'jpeg') + ';base64,' + value
+        }
+        case 'openDaily': {
+          const old = data.docs.find(d => d.name === path)
+          if (old) return old.text
+          if (cmd === 'private_daily' && !data.folders.includes('Daily')) data.folders.push('Daily')
+          data.docs.push(entry(a.request.seed, path))
+          save(data)
+          return a.request.seed
+        }
+        case 'saveDaily': {
+          const old = data.docs.find(d => d.name === path)
+          if (!old || (old.text !== expected && old.text !== content)) return false
+          if (content !== old.text) addSnapshot(data, path, old.text, true)
+          Object.assign(old, entry(content, path))
+          save(data)
+          return true
+        }
         case 'entries': return [...data.folders.map(path => ({ type: 'folder', path })),
           ...data.docs.map(d => ({ type: 'file', fileKind: d.name.endsWith('.canvas') ? 'canvas' : 'md',
             path: d.name, stamp: String(d.modified) }))]
@@ -119,7 +166,30 @@ async function handle(cmd, a) {
           save(data)
           return
         }
-        case 'trash': data.docs = data.docs.filter(d => d.name !== path); save(data); return
+        case 'trash': {
+          const folder = !!a.request.folder
+          const matches = n => n === path || (folder && n.startsWith(path + '/'))
+          if (folder ? !data.folders.includes(path) : !data.docs.some(d => d.name === path)) throw 'not_found'
+          const id = crypto.randomUUID()
+          const item = { id, stamp: id, time: time(), path, folder }
+          data.trash ??= []
+          data.trash.unshift({ item, docs: data.docs.filter(d => matches(d.name)), folders: data.folders.filter(matches) })
+          data.docs = data.docs.filter(d => !matches(d.name))
+          data.folders = data.folders.filter(n => !matches(n))
+          save(data)
+          return
+        }
+        case 'listTrash': return (data.trash || []).map(e => e.item)
+        case 'restoreTrash': {
+          const found = data.trash?.find(({ item }) => item.path === path && item.id === a.request.id && item.stamp === a.request.stamp)
+          if (!found) throw 'conflict'
+          if (data.docs.some(d => d.name === path || d.name.startsWith(path + '/')) || data.folders.includes(path)) throw 'exists'
+          data.docs.push(...found.docs)
+          data.folders.push(...found.folders)
+          data.trash.splice(data.trash.indexOf(found), 1)
+          save(data)
+          return
+        }
         case 'readCanvas': return { content: find(data, path).text, revision: await sha(find(data, path).text) }
         case 'writeCanvas': {
           const old = data.docs.find(d => d.name === path)
@@ -136,7 +206,9 @@ async function handle(cmd, a) {
       if (a.data != null) localStorage.setItem('preview.chat.' + a.name, a.data)
       return localStorage.getItem('preview.chat.' + a.name)
     }
-    case 'harmony_system': throw 'unsupported'
+    case 'harmony_system':
+      if (a.action === 'takeDocument') return null
+      throw 'unsupported'
     default: throw 'preview'
   }
 }

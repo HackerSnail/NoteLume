@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Only bytes obtained from a Picker or a DOM File reach the shared converter.
+// Only bytes from a Picker, FileOpen grant or DOM File reach the shared converter.
 // A path supplied in an IPC payload must never fall through to its desktop reader.
 #[tauri::command(async)]
 pub fn preview_word(

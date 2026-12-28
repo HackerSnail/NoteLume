@@ -3,46 +3,74 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import assert from 'node:assert/strict'
-import { kaihongBundle } from './kaihong.mjs'
+import { ciBundle, kaihongBundle } from './kaihong.mjs'
 import { verifySignature } from './signature.mjs'
 
 const project = file => JSON.parse(readFileSync(new URL('../' + file, import.meta.url), 'utf8'))
 
+// GNU tar cannot open a ZIP-based HAP. Pick a ZIP reader once, and do not
+// fall back to another reader after an archive validation failure.
+function archive(path) {
+  const exec = (cmd, args) => execFileSync(cmd, args, {
+    maxBuffer: 128 * 1024 * 1024, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
+  })
+  const tar = process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+    : process.platform === 'darwin' ? '/usr/bin/tar' : 'bsdtar'
+  try {
+    exec(tar, ['--version'])
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return { list: () => exec('unzip', ['-Z1', path]), extract: name => exec('unzip', ['-p', path, name]) }
+  }
+  return { list: () => exec(tar, ['-tf', path]), extract: name => exec(tar, ['-xOf', path, name]) }
+}
+
 // The outer archive is the source of truth: a successful ArkTS task alone can
 // produce a tiny HAP without the native library that RustAbility loads.
-export function verifyHap(path, { kaihong = false, intermediates } = {}) {
-  const abis = kaihong ? ['x86_64'] : ['arm64-v8a', 'x86_64']
-  const api = kaihong ? 23 : 26
-  // A HAP is a zip archive. GNU tar (first on PATH inside Git Bash) cannot
-  // read zip and treats "C:\" as a remote host, so use the libarchive build
-  // that ships with Windows. macOS ships bsdtar as /usr/bin/tar.
-  const bsdtar = process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
-  const tar = (...args) => execFileSync(bsdtar, args, { maxBuffer: 128 * 1024 * 1024, windowsHide: true })
-  const names = tar('-tf', path).toString().trim().split(/\r?\n/)
+export function verifyHap(path, { kaihong = false, ci = false, intermediates } = {}) {
+  assert.ok(!(kaihong && ci), 'Ambiguous HAP target')
+  const abis = kaihong ? ['x86_64'] : ci ? ['arm64-v8a'] : ['arm64-v8a', 'x86_64']
+  const api = kaihong ? 23 : ci ? 20 : 26
+  const hap = archive(path)
+  const names = hap.list().toString().trim().split(/\r?\n/)
   assert.equal(names.length, new Set(names).size, 'Duplicate HAP entry')
   assert.ok(names.every(name => !name.startsWith('/') && !name.includes('\\') && !name.split('/').includes('..')))
   const read = entry => {
     assert.equal(names.filter(name => name === entry).length, 1, 'Missing or duplicate ' + entry)
-    return tar('-xOf', path, entry)
+    return hap.extract(entry)
   }
   const { app, module } = JSON.parse(read('module.json'))
   const pack = JSON.parse(read('pack.info'))
   const config = project('tauri.conf.json')
   const packageVersion = project('../package.json').version
-  assert.equal(app.bundleName, kaihong ? kaihongBundle : config.identifier)
+  assert.equal(app.bundleName, kaihong ? kaihongBundle : ci ? ciBundle : config.identifier)
+  if (ci || kaihong) assert.equal(app.debug, true, 'Expected a test build')
   assert.equal(app.versionName, config.version)
   assert.equal(app.versionName, packageVersion)
   assert.equal(app.versionCode, project('gen/ohos/AppScope/app.json5').app.versionCode)
   assert.equal(app.compileSdkType, 'HarmonyOS')
   for (const kind of ['min', 'target']) {
-    assert.equal(app[kind + 'APIVersion'], kaihong ? 60100023 : 260000026)
-    assert.equal(app[kind + 'MinorAPIVersion'], 0)
-    assert.equal(app[kind + 'PatchAPIVersion'], 0)
+    const version = app[kind + 'APIVersion']
+    if (ci) assert.ok([20, 60000020].includes(version), 'Expected ' + kind + ' API 20')
+    else assert.equal(version, kaihong ? 60100023 : 260000026)
+    assert.equal(app[kind + 'MinorAPIVersion'] ?? (ci ? 0 : undefined), 0)
+    assert.equal(app[kind + 'PatchAPIVersion'] ?? (ci ? 0 : undefined), 0)
   }
   assert.equal(module.name, 'entry')
   assert.equal(module.mainElement, 'EntryAbility')
+  assert.equal(module.abilities.length, 1)
+  const entry = module.abilities[0]
+  assert.equal(entry.name, 'EntryAbility')
+  assert.equal(entry.launchType, 'singleton')
+  assert.equal(entry.exported, true)
+  const open = entry.skills.filter(s => s.actions.includes('ohos.want.action.viewData')).flatMap(s => s.uris)
+  assert.equal(open.length, 4)
+  assert.deepEqual(open.filter(u => u.utd), ['general.markdown', 'org.openxmlformats.wordprocessingml.document']
+    .map(utd => ({ scheme: 'file', utd, linkFeature: 'FileOpen', maxFileSupported: 1 })))
+  assert.deepEqual(open.filter(u => u.type), ['text/markdown', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
+    .map(type => ({ scheme: 'file', type })))
   assert.deepEqual(module.deviceTypes.toSorted(), ['2in1', 'phone'])
-  assert.deepEqual(module.requestPermissions.map(p => p.name), ['ohos.permission.FILE_ACCESS_PERSIST'])
+  assert.deepEqual(module.requestPermissions.map(p => p.name).sort(), ['ohos.permission.FILE_ACCESS_PERSIST', 'ohos.permission.INTERNET'])
   assert.equal(pack.summary.app.bundleName, app.bundleName)
   assert.deepEqual(pack.summary.app.version, { name: app.versionName, code: app.versionCode })
   assert.equal(pack.summary.modules.length, 1)
@@ -54,6 +82,7 @@ export function verifyHap(path, { kaihong = false, intermediates } = {}) {
   assert.deepEqual(summary.deviceType.toSorted(), ['2in1', 'phone'])
   assert.ok(read('ets/modules.abc').length > 0, 'No ArkTS bytecode')
   const arches = { 'arm64-v8a': 183, x86_64: 62 }
+  assert.deepEqual([...new Set(names.filter(name => /^libs\/[^/]+\/.+\.so$/.test(name)).map(name => name.split('/')[1]))].sort(), abis)
   assert.deepEqual(names.filter(name => name.endsWith('/libnotelume_ohos.so')).sort(),
     abis.map(abi => 'libs/' + abi + '/libnotelume_ohos.so'))
   for (const abi of abis) {

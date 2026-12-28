@@ -48,7 +48,7 @@ pub fn register(m: &mut std::collections::HashMap<String, Builtin>) {
         };
         // breakpage / numberheading / indexheading 是分页渲染与编号系统的参数，Markdown 里无处安放，收下忽略
         let title = named_str(call, "title")?.filter(|t| !t.trim().is_empty());
-        let io = QdIo::new(ev.doc_dir.clone());
+        let io = QdIo::new(ev);
         let text = io.read_text(&path)?;
         let entries = parse_bibtex(&text);
         if entries.is_empty() {

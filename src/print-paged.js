@@ -204,9 +204,9 @@ function stopPagedObservers(chunker) {
  *  （排版器用来关掉页面盒上的重排监听）。取不到焦点窗格返回 null；预览抛错或超时先把已挂载
  *  的容器摘干净再向上抛，调用方不必管残骸。
  */
-async function previewPaged(options, title) {
-  const sourceEl = document.querySelector('.nl-pane.focused .ProseMirror')
+async function previewPaged(options, title, sourceEl = document.querySelector('.nl-pane.focused .ProseMirror'), check) {
   if (!sourceEl) return null
+  check?.()
 
   const doc = document.createElement('div')
   doc.className = 'nl-print-doc'
@@ -260,15 +260,21 @@ async function previewPaged(options, title) {
   document.body.setAttribute('data-paged-print', '')
 
   // 动态 import：pagedjs 只在真打印时加载，node 单测不必拖它进来
-  const { Previewer } = await import('pagedjs')
-  const previewer = new Previewer()
-  // stylesheets 参数是「URL → CSS 文本」的对象：直接传 CSS 字符串会被当成 URL 去 fetch，
-  // 拿回整份 index.html 再按 CSS 解析，报「... is not a valid selector」
-  const running = previewer.preview(doc, [{ 'notelume-print.css': printStyles(options, title) }], printRoot)
-  // 超时只是不再等它，这一路之后还会自己 settle；不接住就是一条无人处理的 rejection
-  running.catch(() => {})
+  let previewer
   try {
+    const { Previewer } = await import('pagedjs')
+    check?.()
+    previewer = new Previewer()
+    // Throwing at a page boundary rejects the in-flight preview. Calling
+    // chunker.stop() would let flow() start a new layout on the next frame.
+    if (check) previewer.chunker.hooks.beforePageLayout.register(() => check())
+    // Paged.js expects a URL-to-text map here. A plain string triggers a fetch.
+    const running = previewer.preview(doc, [{ 'notelume-print.css': printStyles(options, title) }], printRoot)
     await waitWhileProgressing(running, printRoot)
+    check?.()
+    // Paged.js clones the input. Its attached source is only for layout and
+    // must not be printed before the page boxes (or create duplicate anchors).
+    if (doc.parentNode === printRoot) doc.remove()
     // Paged.js 插进 head 的 @page 同时管着纸面：这里补一条更靠后的，把纸面钉成 A4 零边距，
     // 18mm/20mm 只留在页面盒内当版心，否则每个页面盒会被纸面边距再缩一次、还会被劈成两页
     const paper = document.createElement('style')
@@ -276,6 +282,7 @@ async function previewPaged(options, title) {
     paper.textContent = '@media print { @page { size: 210mm 297mm; margin: 0 } }'
     document.head.appendChild(paper)
   } catch (e) {
+    stopPagedObservers(previewer?.chunker)
     teardown(printRoot)
     throw e
   }
@@ -298,15 +305,17 @@ function teardown(printRoot) {
  *  焦点窗格取不到内容时直接 window.print()（空态兜底）；预分页抛错或超时向上抛，
  *  调用方（main.js printViaDialog）按「排版失败」退回普通打印。
  */
-export async function printPaged(options, title = '') {
-  const laid = await previewPaged(options, title)
+export async function printPaged(options, title = '', output, sourceEl, check) {
+  const laid = await previewPaged(options, title, sourceEl, check)
   if (!laid) {
+    if (output) throw new Error(t('status.openDocFirst'))
     window.print()
     return
   }
   const { printRoot, chunker } = laid
   try {
     stopPagedObservers(chunker)
+    if (output) return await output(printRoot)
     window.print()
   } finally {
     teardown(printRoot)

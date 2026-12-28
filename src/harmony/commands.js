@@ -6,6 +6,7 @@ import { attachmentLink, base64ToBytes, pastedImageName } from '../attachments.j
 import { msg, seedNotes } from './messages.js'
 import { NotebookIndex, relativeTo, treeOf } from './notebook.js'
 import { publish } from './events.js'
+import { createAiTransport, migrateCredentials } from './ai.js'
 
 let call = tauriInvoke
 export const native = !!window.__TAURI_INTERNALS__
@@ -14,12 +15,28 @@ let canvases = new Map()
 export const root = () => vault?.root
 export const local = () => vault?.session.vaultId === 'scratch'
 export const activeVault = () => vault
+export const canvasRevision = path => canvases.get(path)
+export const privateDaily = 'notelume://daily'
 export const system = (action, args = {}) => call('harmony_system', { action, args })
 export const dirName = path => path.split('/').slice(0, -1).join('/')
 const combine = (...pieces) => pieces.filter(Boolean).join('/')
+export const aiRequest = async (current, request) => {
+  if (!native) throw 'preview'
+  if (request.op !== 'cancel') assertActive(current)
+  try {
+    return await call('harmony_ai', { session: current.session, request })
+  } catch (reason) {
+    if (reason === 'permission_lost' && current === vault) loseAccess(current)
+    throw reason
+  }
+}
+export const ai = createAiTransport({
+  active: activeVault, send: aiRequest, explain, publish: event => publish('nl:ai-event', event),
+})
 
 export function explain(reason) {
   const code = String(reason?.message || reason)
+  if (code.startsWith('ai_') || code.startsWith('archive_') || code.startsWith('clip_') || code.startsWith('qd_') || code === 'cancelled') return msg(code)
   if (code === 'git_layout') return '该仓库包含笔记库范围外的路径、链接或配置。请在桌面 Git 中操作。'
   if (code === 'git_no_head') return '找不到仓库或提交，请先初始化并提交。'
   if (code === 'git_dirty') return '有未提交的修改或冲突，请先处理再切换版本。'
@@ -34,19 +51,23 @@ export function explain(reason) {
   if (code === 'operation') return '保存操作缺少有效版本。'
   if (code === 'unavailable') return '此功能在当前设备上不可用。'
   if (['bridge', 'io', 'permission_lost', 'unsupported', 'stale', 'conflict', 'not_found', 'exists',
-    'escape', 'encoding', 'too_large', 'draft_conflict', 'storage', 'preview'].includes(code)) return msg(code)
+    'escape', 'encoding', 'too_large', 'draft_conflict', 'storage', 'preview', 'wrong_vault'].includes(code)) return msg(code)
   return code
 }
 
 function activate(data) {
+  ai.cancelAll()
   stopWatch()
   const id = data.session.vaultId
   const name = id === 'scratch' ? 'NoteLume' : data.name.replace(/[/\\:]/g, '_')
+  // Re-granting a folder must keep the old conditional write baseline of
+  // an open board. Never rebase an unsaved board to the new on-disk bytes.
+  if (id !== vault?.session.vaultId) canvases = new Map()
   vault = { ...data, root: id === 'scratch' ? '/NoteLume' : combine('/NoteLume', id, name) }
   index = new NotebookIndex(vault.root)
-  canvases = new Map()
   fingerprint = ''
   indexing = null
+  publish('nl:grant-changed', {})
   return vault.root
 }
 
@@ -64,6 +85,7 @@ export async function initialize() {
 export async function switchVault(action, allowOnce) {
   if (!native && action === 'select') throw new Error(msg('preview'))
   try {
+    ai.cancelAll()
     if (action === 'disconnect' || action === 'scratch') {
       if (action === 'disconnect') await call('open_vault', { action })
       return activate(await call('open_scratch', { seed: seedNotes() }))
@@ -71,7 +93,7 @@ export async function switchVault(action, allowOnce) {
     const data = await call('open_vault', { action })
     if (data) return activate(data)
   } catch (e) {
-    if (e === 'temporary_available' && action === 'select') {
+    if (e === 'temporary_available' && (action === 'select' || action === 'reconnect')) {
       return switchVault(await allowOnce?.() ? 'once' : 'cancel')
     }
     if (e !== 'cancelled') throw new Error(explain(e))
@@ -81,14 +103,57 @@ export async function switchVault(action, allowOnce) {
 
 function assertActive(current) {
   if (!current || vault !== current) throw 'stale'
+  if (current.revoked) throw 'permission_lost'
+}
+
+// A second Picker grant for the same path is still a new session. Capture
+// the actual grant while an importer is waiting for its review dialog.
+export function captureAccess(current = vault) {
+  return () => {
+    try { assertActive(current) }
+    catch (code) { throw Object.assign(new Error(explain(code)), { code }) }
+  }
+}
+
+function loseAccess(current) {
+  if (current !== vault || !current || current.revoked) return
+  current.revoked = true
+  stopWatch()
+  indexing = null
+  index = new NotebookIndex(current.root)
+  ai.cancelAll()
+  publish('nl:access-lost', {})
 }
 async function scoped(current, command, args = {}) {
   assertActive(current)
-  const result = await call(command, { ...args, session: current.session })
+  let result
+  try { result = await call(command, { ...args, session: current.session }) }
+  catch (reason) {
+    if (reason === 'permission_lost') loseAccess(current)
+    throw reason
+  }
   assertActive(current)
   return result
 }
 const files = (action, args = {}, current = vault) => scoped(current, 'vault_files', { request: { action, ...args } })
+export const archiveStep = (current, id, step) => scoped(current, 'export_archive', { id, step })
+export const saveHtml = (current, id, html) => scoped(current, 'export_html', { id, html })
+export const savePdf = (current, name, landscape) => scoped(current, 'export_pdf', { name, landscape })
+export const printImage = (current, path) => files('readImage', { path }, current)
+export function clipDocuments(current) {
+  assertActive(current)
+  return index.docs.values()
+}
+export const clipEntries = current => files('entries', {}, current)
+export const clipInbox = (current, request) => scoped(current, 'clip_inbox', { request })
+export async function commitClip(current, id, { clip, linked }) {
+  const path = await scoped(current, 'commit_clip', { clip, id })
+  index.add(path, clip.content)
+  index.rebuild()
+  publish('nl:vault-changed', { vaultRoot: current.root, kind: 'clip', path })
+  publish('nl:clip-saved', { vaultRoot: current.root, path, linked })
+  return path
+}
 const snapshot = (current, action, path, content) => scoped(current, 'note_history', { action, path, content })
 const read = (current, rel) => scoped(current, 'read_md_file', { rel })
 
@@ -120,6 +185,39 @@ async function buildIndex(current) {
   return index.query('get_index_status', {})
 }
 
+// A full export cannot depend on whichever search index was ready at click
+// time. Read a complete snapshot and reject unreadable or concurrently edited
+// documents instead of silently dropping them from the archive.
+export async function exportSnapshot(current, cancelled = () => false, includeDocs = true) {
+  const entries = await files('entries', {}, current)
+  const pending = includeDocs ? entries.filter(e => e.fileKind === 'md').map(e => e.path) : []
+  const docs = new NotebookIndex(current.root)
+  let position = 0
+  while (position < pending.length) {
+    if (cancelled()) throw 'cancelled'
+    const batch = await files('batch', { paths: pending.slice(position, position + 48) }, current)
+    if (!batch.length) throw 'io'
+    for (const item of batch) {
+      if (item.path !== pending[position++] || typeof item.content !== 'string') throw 'encoding'
+      docs.add(item.path, item.content)
+    }
+  }
+  docs.rebuild()
+  return {
+    graph: docs.query('build_site_graph', {}),
+    entries,
+    read: path => {
+      const note = docs.docs.get(path)
+      if (!note) throw 'not_found'
+      return note.content
+    },
+    async verify() {
+      const relevant = items => includeDocs ? items : items.filter(e => e.fileKind === 'image')
+      if (signature(relevant(entries)) !== signature(relevant(await files('entries', {}, current)))) throw 'conflict'
+    },
+  }
+}
+
 function stopWatch() {
   if (watcher) {
     clearInterval(watcher.timer)
@@ -144,11 +242,7 @@ function startWatch(current) {
         publish('nl:vault-changed', { vaultRoot: current.root, kind: 'refresh' })
       }
     } catch (reason) {
-      if (current === vault && reason === 'permission_lost') {
-        stopWatch()
-        index = new NotebookIndex(current.root)
-        publish('nl:access-lost', {})
-      }
+      if (reason === 'permission_lost') loseAccess(current)
     } finally { active = false }
   }
   watcher = { check, timer: local() ? null : setInterval(check, 4500) }
@@ -170,6 +264,11 @@ async function create(current, path, content) {
   await scoped(current, 'write_md_file', {
     input: { rel: path, text: content, expectedDiskVersion: null, editVersion: 0 },
   })
+  notifyCreated(current)
+  return path
+}
+
+function notifyCreated(current) {
   // The recovery dialog creates a copy without requesting a tree refresh.
   // Local drafts have no external watcher. Coalesce with regular New File.
   const before = fingerprint
@@ -178,14 +277,13 @@ async function create(current, path, content) {
       publish('nl:vault-changed', { vaultRoot: current.root, kind: 'create' })
     }
   }, 180)
-  return path
 }
 
 const indexOps = new Set(['get_index_status', 'query_outgoing', 'query_backlinks', 'get_doc_info',
-  'list_all_tags', 'query_tag', 'search_vault', 'get_graph_data', 'build_site_graph', 'resolve_wiki_link',
+  'list_all_tags', 'query_tag', 'search_vault', 'get_graph_data', 'resolve_wiki_link',
   'update_index_doc', 'remove_index_doc'])
 const shared = new Set(['read_settings_json', 'patch_settings_json', 'set_ui_lang', 'md_to_pm_json',
-  'qd_eval', 'write_note_draft', 'finish_note_draft', 'read_note_draft', 'forget_note_draft', 'list_note_drafts'])
+  'write_note_draft', 'finish_note_draft', 'read_note_draft', 'forget_note_draft', 'list_note_drafts'])
 
 // Pre-0.3.4 Harmony builds used path-keyed drafts. Present those versions in
 // the same recovery dialog and require the exact token for manual removal.
@@ -213,9 +311,39 @@ async function drafts(cmd, args, current) {
 
 async function dispatch(cmd, a) {
   const current = vault
+  if (cmd === 'open_daily_note' || cmd === 'save_daily_note') {
+    const shared = a.vaultRoot === privateDaily
+    if (!shared && a.vaultRoot !== current.root) throw 'stale'
+    const request = cmd === 'open_daily_note'
+      ? { action: 'openDaily', path: a.path, seed: a.seed }
+      : { action: 'saveDaily', path: a.path, expected: a.expected, content: a.content }
+    const result = await scoped(current, shared ? 'private_daily' : 'vault_files', { request })
+    if (result !== false && (!shared || local())) {
+      publish('nl:vault-changed', { vaultRoot: current.root, kind: 'daily', path: (shared ? 'Daily/' : '') + a.path })
+    }
+    return result
+  }
   if (a.vaultRoot && current?.root !== a.vaultRoot) throw 'stale'
   if (['list_note_drafts', 'read_note_draft', 'forget_note_draft'].includes(cmd)) return drafts(cmd, a, current)
+  if (cmd === 'read_settings_json' && native) {
+    const doc = await call(cmd, a)
+    // Upgrade any keys entered before the native AI bridge existed. New
+    // settings can contain only host-bound references, including patches.
+    return migrateCredentials(doc, request => aiRequest(current, request), changes => call('patch_settings_json', { changes }))
+  }
   if (shared.has(cmd)) return call(cmd, a)
+  if (cmd === 'qd_eval') {
+    if (!native || current?.revoked || !current) return call(cmd, { md: a.md, session: null, dir: null })
+    let dir = null
+    if (a.docDir) {
+      if (a.docDir !== current.root && !a.docDir.startsWith(current.root + '/')) throw 'stale'
+      dir = a.docDir.slice(current.root.length + 1)
+    }
+    return scoped(current, cmd, { md: a.md, dir })
+  }
+  if (cmd === 'ai_chat_cancel') return ai.cancel(a.reqId)
+  if (cmd !== 'stop_vault_watcher') assertActive(current)
+  if (cmd === 'build_site_graph') return (await exportSnapshot(current)).graph
   if (indexOps.has(cmd)) {
     if (cmd === 'get_index_status' && indexing) return { vaultRoot: current.root, ready: false, docs: indexing.docs.size }
     if (indexing && (cmd === 'update_index_doc' || cmd === 'remove_index_doc')) {
@@ -226,34 +354,69 @@ async function dispatch(cmd, a) {
   }
   const { args, path } = a
   switch (cmd) {
+    case 'reveal_in_folder':
+      assertActive(current)
+      if (typeof a.rel !== 'string') throw 'escape'
+      publish('nl:locate', { rel: a.rel, vault: current })
+      return
+    case 'pick_nearby': return scoped(current, cmd, { rel: a.rel })
+    case 'qd_package_install': return scoped(current, cmd, { reference: a.reference })
+    case 'qd_vault_files': {
+      current.qdFiles = await scoped(current, cmd, { enabled: a.enabled === true })
+      publish('nl:qd-access', {})
+      return current.qdFiles
+    }
     case 'scan_vault': return treeOf(await scan(current))
     case 'scan_attachment_files': return (await scan(current)).filter(e => e.type === 'file')
     case 'read_md_file': return readDoc(current, path)
+    // A recovery preview must never advance the active board's write precondition.
+    case 'peek_canvas': return files('readCanvas', { path }, current)
     case 'read_note_with_version': {
       const file = await read(current, path)
       return { rootId: current.session.vaultId, content: file.text, revision: file.diskVersion }
     }
     case 'save_note_if_current': return scoped(current, cmd, { args })
     case 'create_md_file': return create(current, args.path, args.content || '')
-    case 'write_md_file': {
+    case 'create_canvas': case 'write_md_file': {
       if (!/\.canvas$/i.test(path)) throw 'operation'
-      const revision = await files('writeCanvas', { path, content: a.content, expected: canvases.get(path) ?? null })
+      const expected = cmd === 'create_canvas' ? null : canvases.get(path)
+      if (expected === undefined) throw 'conflict'
+      const revision = await files('writeCanvas', { path, content: a.content, expected }, current)
       canvases.set(path, revision)
-      return
+      if (cmd === 'create_canvas') notifyCreated(current)
+      return revision
     }
     case 'create_dir': return files('mkdir', { path })
-    case 'rename_item': return files('rename', { from: a.from, to: a.to })
-    case 'delete_file': case 'trash_attachment': return files('trash', { path, stamp: a.stamp })
+    case 'rename_item': {
+      await files('rename', { from: a.from, to: a.to }, current)
+      for (const [old, version] of [...canvases]) {
+        if (old === a.from || old.startsWith(a.from + '/')) {
+          canvases.delete(old)
+          canvases.set(a.to + old.slice(a.from.length), version)
+        }
+      }
+      return
+    }
+    case 'delete_file': case 'trash_attachment':
+      return files('trash', { path, stamp: a.stamp, folder: !!a.folder })
+    case 'list_trash': return files('listTrash')
+    case 'restore_trash': {
+      await files('restoreTrash', { path, id: a.id, stamp: a.stamp }, current)
+      publish('nl:vault-changed', { vaultRoot: current.root, kind: 'restore', path })
+      return
+    }
     case 'file_metadata': return files('metadata', { path })
-    case 'open_daily_note': return files('openDaily', { path, seed: a.seed })
-    case 'save_daily_note': return files('saveDaily', { path, expected: a.expected, content: a.content })
     case 'backup_write': return snapshot(current, 'write', args.path, args.content)
     case 'list_backups': return snapshot(current, 'list', a.docRel)
     case 'read_backup': return snapshot(current, 'read', a.backupRel)
     case 'rebuild_index': return buildIndex(current)
     case 'start_vault_watcher': return startWatch(current)
     case 'stop_vault_watcher': return stopWatch()
-    case 'doc_preview': return (await readDoc(current, path)).slice(0, a.maxChars)
+    case 'doc_preview': {
+      const preview = /\.canvas$/i.test(path)
+        ? (await files('readCanvas', { path }, current)).content : await readDoc(current, path)
+      return preview.slice(0, a.maxChars)
+    }
     case 'read_image_data_uri': {
       const raw = a.src.split(/[?#]/)[0]
       let src
@@ -284,8 +447,8 @@ async function dispatch(cmd, a) {
     case 'desktop_update_blocked': return false // UIAbility is a singleton. Updates use AppGalleryKit.
     case 'take_launch_paths': return []
     case 'sync_shortcut_name': case 'tray_set_recent': return // Managed by the launcher.
-    case 'list_plugins': return { packages: [], legacyFlat: [] }
-    case 'clip_server_status': return { running: false, port: null }
+    case 'list_plugins': return native ? files('listPlugins', {}, current) : { packages: [], legacyFlat: [] }
+    case 'read_plugin': return files('readPlugin', { path: a.pluginRel, manifest: a.manifestRaw }, current)
     case 'git_r_have': return null
     case 'git_r_info': return { engine: 'builtin', builtinReady: false, gitVersion: null }
     case 'git_open': case 'git_init': case 'git_log': case 'git_status': case 'git_diff_file':
@@ -303,17 +466,26 @@ async function dispatch(cmd, a) {
       return result
     }
     case 'ollama_probe': return { state: 'missing', models: [] }
+    case 'ai_models_list': return ai.models(a)
+    case 'ai_chat_stream': {
+      if (!native) throw 'preview'
+      if (!current.aiEndpoint || args.baseUrl !== current.aiEndpoint || (args.apiKey || '') !== current.aiKey) throw 'ai_consent'
+      return ai.chat(args)
+    }
     case 'ai_skills_scan': return []
     case 'ai_chat_read': case 'ai_chat_save':
-      return call('chat_archive', { name: a.name, data: a.json, session: current.session })
+      return scoped(current, 'chat_archive', { name: a.name, data: a.json })
     default: throw 'unavailable'
   }
 }
 
 export async function invoke(cmd, args = {}) {
+  const current = vault
   try { return await dispatch(cmd, args || {}) }
   catch (reason) {
-    if (reason === 'permission_lost') publish('nl:access-lost', {})
-    throw new Error(explain(reason))
+    if (reason === 'permission_lost') loseAccess(current)
+    const error = new Error(explain(reason))
+    if (typeof reason === 'string') error.code = reason
+    throw error
   }
 }

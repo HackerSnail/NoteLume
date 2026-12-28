@@ -1,19 +1,43 @@
 import { setIcon } from '../icons.js'
 import { t, onLocaleChange } from '../i18n.js'
 import { msg } from './messages.js'
-import { activeVault, local } from './commands.js'
+import { activeVault, local, ai, captureAccess, dirName, invoke, system } from './commands.js'
+import { revealEntry } from './tree-view.js'
 import { message } from './dialog.js'
+import { openTrash } from './trash.js'
 
 const $ = selector => document.querySelector(selector)
-const compact = matchMedia('(max-width: 799px), (max-height: 480px) and (pointer: coarse)')
+const narrowWindow = matchMedia('(max-width: 799px)')
+const touch = matchMedia('(pointer: coarse)')
 const spacious = matchMedia('(min-width: 1130px)')
 const html = document.documentElement
+// A software keyboard can reduce the window to 360px on a wide PC. Only
+// a short physical screen should trigger the landscape phone controls.
+function isCompact() {
+  if (narrowWindow.matches) return true
+  if (['pc', '2in1', 'tablet'].includes(html.dataset.device)) return false
+  const shortSide = Math.min(screen.width, screen.height)
+  return (touch.matches || html.dataset.device === 'phone') && shortSide > 0 && shortSide <= 480
+}
+export function updateLibrary() {
+  const shelf = $('#oh-library')
+  if (!shelf) return
+  const current = activeVault()
+  const label = shelf.querySelector('span')
+  label.textContent = local() ? msg('scratch') : current.name
+  label.title = label.textContent
+  const badge = shelf.querySelector('small')
+  badge.textContent = msg('temporary')
+  badge.title = msg('temporaryHint')
+  badge.hidden = !current.temporary
+  shelf.toggleAttribute('data-temporary', !!current.temporary)
+}
 function button(id, icon, key, fn) {
   const node = document.createElement('button')
   node.type = 'button'
   node.id = 'oh-' + id
   const update = () => {
-    const label = t(key)
+    const label = msg(key)
     node.title = label
     node.setAttribute('aria-label', label)
     setIcon(node, icon, '')
@@ -25,6 +49,18 @@ function button(id, icon, key, fn) {
 }
 
 export function mount(api) {
+  if (['pc', '2in1', 'tablet'].includes(html.dataset.device)) {
+    let marker = 0, timer
+    const refresh = () => {
+      const seq = ++marker
+      system('window', { operation: 'freeform' }).then(free => {
+        if (seq === marker) html.toggleAttribute('data-free-window', free === true)
+      }).catch(() => {})
+    }
+    refresh()
+    window.addEventListener('focus', refresh)
+    window.addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(refresh, 200) })
+  }
   const toolbar = $('.toolbar'), menu = $('#nl-menubar'), tools = $('#tools-pop')
   const corner = $('.side-corner'), sidebar = $('#sidebar'), inspector = $('#inspector')
   const leftVisible = () => html.dataset.drawer === 'files' || html.dataset.drawer === 'outline'
@@ -56,10 +92,12 @@ export function mount(api) {
   const createBtn = button('create', 'file-plus', 'cmd.app.newFile', () => { close(); api.run('app.newFile') })
   const shelf = document.createElement('div')
   shelf.id = 'oh-library'
-  const label = document.createElement('span')
-  label.textContent = local() ? msg('scratch') : activeVault().name
-  shelf.append(label, openBtn, createBtn)
+  shelf.append(document.createElement('span'), document.createElement('small'), openBtn, createBtn)
   sidebar.querySelector('.panel').prepend(shelf)
+  updateLibrary()
+  onLocaleChange(updateLibrary)
+  const trashBtn = button('trash', 'trash', 'bin', openTrash)
+  sidebar.querySelector('.search-box').append(trashBtn)
 
   const inline = document.createElement('div')
   inline.id = 'oh-tools'
@@ -82,7 +120,7 @@ export function mount(api) {
     syncDrawer()
   }
   function syncDrawer() {
-    const narrow = compact.matches
+    const narrow = isCompact()
     sidebar.inert = narrow && !leftVisible()
     inspector.inert = narrow && !rightVisible()
     if (narrow) {
@@ -95,7 +133,7 @@ export function mount(api) {
     }
   }
   function show(name) {
-    if (!compact.matches) return
+    if (!isCompact()) return
     if (html.dataset.drawer === name) { close(); return }
     html.dataset.drawer = name
     if (leftVisible()) api.setSideTab(name)
@@ -103,50 +141,120 @@ export function mount(api) {
     else api.setInspector(false)
     syncDrawer()
   }
+  // A scratch notebook has no public filesystem path. Locate the selected
+  // item in both kinds of vault and offer a system picker only for real grants.
+  const tree = $('#filetree'), location = document.createElement('div')
+  location.id = 'oh-location'
+  location.hidden = true
+  const path = document.createElement('bdi')
+  path.setAttribute('role', 'status')
+  let target = null
+  function clearLocation() {
+    target = null
+    location.hidden = true
+    path.textContent = ''
+    path.removeAttribute('title')
+    tree.querySelector('.oh-located')?.classList.remove('oh-located')
+  }
+  const hideLocation = button('unlocate', 'close', 'common.close', clearLocation)
+  const nearby = button('nearby', 'folder', 'nearby', async () => {
+    if (!target || nearby.disabled) return
+    const { vault, rel, dest } = target
+    const check = captureAccess(vault)
+    nearby.disabled = true
+    try {
+      check()
+      const picked = await invoke('pick_nearby', { vaultRoot: vault.root, rel })
+      check()
+      if (!picked) return
+      if (isCompact()) close()
+      await api.reviewNearby(picked, dest, check)
+    } catch (error) {
+      if (error.code !== 'cancelled' && vault === activeVault()) await message(error.message || String(error))
+    } finally { nearby.disabled = false }
+  })
+  location.append(path, nearby, hideLocation)
+  tree.before(location)
+  window.addEventListener('nl:locate', ({ detail: { vault, rel } }) => {
+    if (vault !== activeVault() || vault.revoked) return
+    clearLocation()
+    if (isCompact()) {
+      if (html.dataset.drawer !== 'files') show('files')
+    } else {
+      api.setSidebar(false)
+      api.setSideTab('files')
+    }
+    $('#search-input').value = ''
+    $('#search-results').replaceChildren()
+    location.hidden = false
+    nearby.hidden = local()
+    path.textContent = path.title = rel || (local() ? msg('scratch') : vault.name)
+    const row = revealEntry(tree, rel)
+    if (!row) {
+      clearLocation()
+      void message(msg('not_found'))
+      return
+    }
+    if (row !== tree) row.classList.add('oh-located')
+    target = { vault, rel, dest: row.dataset.kind === 'file' ? dirName(rel) : rel }
+  })
+  for (const event of ['nl:grant-changed', 'nl:access-lost', 'nl:vault-changed']) {
+    window.addEventListener(event, clearLocation)
+  }
+  $('#search-input').addEventListener('input', clearLocation)
+  tree.addEventListener('click', clearLocation)
   corner.addEventListener('click', e => {
-    if (!compact.matches) return
+    if (!isCompact()) return
     const btn = e.target.closest('button')
     if (!btn) return
     e.stopImmediatePropagation()
     show(btn.dataset.tab || 'inspector')
   }, true)
   sidebar.addEventListener('click', e => {
-    if (!compact.matches) return
+    if (!isCompact()) return
     const tab = e.target.closest('.side-tab')
     if (tab) { html.dataset.drawer = tab.dataset.tab; syncDrawer() }
     if (e.target.closest('.tree-file,.outline-item,.search-hit,.search-result,.sr-item')) close()
   })
   shade.addEventListener('click', close)
   function layout() {
-    html.dataset.formFactor = compact.matches ? 'phone' : 'pc'
-    const dst = spacious.matches ? inline : tools
+    const next = isCompact() ? 'phone' : 'pc'
+    const changed = html.dataset.formFactor !== next
+    if (changed) html.dataset.formFactor = next
+    const dst = next === 'pc' && spacious.matches ? inline : tools
     if (grouped[0].parentElement !== dst) {
       tools.hidden = true
       $('#btn-tools').setAttribute('aria-expanded', 'false')
       dst.append(...grouped)
     }
-    close()
+    if (changed) close()
   }
+  let keyboardLimit = 0
   function viewport() {
     const vv = window.visualViewport
-    html.style.setProperty('--oh-viewport', (vv?.height || innerHeight) + 'px')
-    html.style.setProperty('--oh-top', (vv?.offsetTop || 0) + 'px')
+    const top = vv?.offsetTop || 0
+    const height = vv?.height || innerHeight
+    const limit = keyboardLimit / (window.devicePixelRatio || 1) - top
+    html.style.setProperty('--oh-viewport', (limit > 0 ? Math.min(height, limit) : height) + 'px')
+    html.style.setProperty('--oh-top', top + 'px')
   }
-  compact.addEventListener('change', layout)
-  spacious.addEventListener('change', layout)
+  window.noteLumeKeyboardLimit = px => {
+    keyboardLimit = Number.isFinite(px) && px > 0 ? px : 0
+    viewport()
+  }
+  touch.addEventListener('change', layout)
+  window.addEventListener('resize', layout)
   window.visualViewport?.addEventListener('resize', viewport)
   window.visualViewport?.addEventListener('scroll', viewport)
   window.addEventListener('resize', viewport)
   layout()
   viewport()
+  const dismissible = '.nl-prompt-overlay,.nl-docx-overlay,.ai-mode-menu,.cv-menu,.nl-palette-overlay,#tools-pop:not([hidden]),.snapshot-modal:not(.hidden)'
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && html.dataset.drawer && !$('.nl-prompt-overlay,dialog[open],.cv-menu')) {
+    if (event.key === 'Escape' && html.dataset.drawer && !$(dismissible + ',dialog[open],.nl-daily-overlay:not(.hidden)')) {
       event.preventDefault()
       event.stopPropagation()
       close()
-    }
-    if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'f' && compact.matches) {
-      if (html.dataset.drawer !== 'files') show('files')
     }
   }, true)
   window.noteLumeBack = () => {
@@ -155,10 +263,12 @@ export function mount(api) {
       if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
       return true
     }
-    if ($('.nl-prompt-overlay, .cv-menu, .nl-palette-overlay, #tools-pop:not([hidden]), .snapshot-modal:not(.hidden)')) {
-      (document.activeElement || document).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    if ($(dismissible)) {
+      (document.activeElement || document).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
       return true
     }
+    const daily = $('.nl-daily-overlay:not(.hidden) .nl-daily-close')
+    if (daily) { daily.click(); return true }
     if (html.dataset.drawer) { close(); return true }
     if (document.activeElement?.matches('input,textarea,[contenteditable=true]')) {
       document.activeElement.blur()
@@ -167,13 +277,50 @@ export function mount(api) {
     void api.flush()
     return false
   }
-  window.addEventListener('pagehide', api.flush)
-  document.addEventListener('visibilitychange', () => { if (document.hidden) void api.flush() })
-  window.addEventListener('nl:access-lost', () => {
+  function background() {
+    api.stopAi(false)
+    ai.cancelAll()
+    void api.flush()
+  }
+  window.addEventListener('pagehide', background)
+  document.addEventListener('visibilitychange', () => { if (document.hidden) background() })
+  const reconnect = document.createElement('button')
+  reconnect.id = 'oh-reconnect'
+  reconnect.type = 'button'
+  reconnect.setAttribute('aria-live', 'assertive')
+  reconnect.onclick = async () => {
+    if (reconnect.disabled) return
+    reconnect.disabled = true
+    try { await api.reconnect() }
+    catch (error) { await message(error.message || String(error)) }
+    finally { reconnect.disabled = false }
+  }
+  toolbar.after(reconnect)
+  const showLost = () => {
     if (html.hasAttribute('data-access-lost')) return
     html.setAttribute('data-access-lost', '')
+    reconnect.textContent = local() ? msg('reload') : msg('reconnect') + ' · ' + activeVault().name
+    api.stopAi(true)
     void api.flush()
-    void message(msg('permission_lost'))
-  })
+  }
+  window.addEventListener('nl:access-lost', showLost)
+  if (activeVault()?.revoked) showLost()
   html.setAttribute('data-workspace-ready', '')
+  return {
+    toggle(name) {
+      if (!isCompact()) return false
+      if (name === 'files' && leftVisible()) close()
+      else show(name)
+      return true
+    },
+    search() {
+      if (!isCompact()) return false
+      if (html.dataset.drawer !== 'files') show('files')
+      return true
+    },
+    visible(name) {
+      if (!isCompact()) return undefined
+      return name === 'files' ? leftVisible() : html.dataset.drawer === name
+    },
+  }
 }

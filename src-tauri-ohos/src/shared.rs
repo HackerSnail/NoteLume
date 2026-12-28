@@ -71,8 +71,7 @@ pub fn md_to_pm_json(md: String) -> serde_json::Value {
     crate::mdparse::md_to_pm_json(&md)
 }
 
-#[tauri::command(async)]
-pub fn qd_eval(md: String) -> serde_json::Value {
+pub fn qd_without_files(md: String) -> serde_json::Value {
     // External file I/O is disabled. Never let a note supply a system path.
     let blocks = crate::qd::parser::parse_document(&md);
     let (expanded, diags) = crate::qd::eval::eval_document_with(

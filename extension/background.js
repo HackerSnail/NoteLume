@@ -272,7 +272,8 @@ async function clipActiveTab(mode, selectionText) {
     const payload = await buildPayload(extracted, wantSelection, cfg, sw)
     const out = await postClip(payload, cfg)
     await setBadge('')
-    await report(tab, '已剪藏到 NoteLume', savedBody(out, payload.title), 'ok')
+    if (out.pendingReview) await report(tab, '剪藏待确认', '请在 NoteLume 中预览并保存，切换笔记库或退出会清空待确认内容。', 'ok')
+    else await report(tab, '已剪藏到 NoteLume', savedBody(out, payload.title), 'ok')
   } catch (e) {
     await setBadge('!')
     await report(tab, '剪藏失败', errMessage(e), 'bad')
@@ -398,7 +399,8 @@ async function clipShotPrep(tab, cfg, prep, meta) {
   const out = await postClip(payload, cfg)
   await setBadge('')
   const cutNote = shot.clipped || prep.clipped ? '选区比视口大，只截到看得见的那部分' : ''
-  await report(tab, '已截取并剪藏到 NoteLume', savedBody(out, payload.title, cutNote), 'ok')
+  if (out.pendingReview) await report(tab, '截图待确认', ['请在 NoteLume 中预览并保存。', cutNote].filter(Boolean).join(' '), 'ok')
+  else await report(tab, '已截取并剪藏到 NoteLume', savedBody(out, payload.title, cutNote), 'ok')
 }
 
 // 选区截图：浏览器给的选区（文字、图片都算）→ 画面 → 一篇带图的笔记

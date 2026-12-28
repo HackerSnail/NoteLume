@@ -1,4 +1,4 @@
-// Windows entry point. All environment changes are scoped to this process.
+// DevEco Studio or command-line-tools. Keep all environment changes local.
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -9,17 +9,18 @@ import { prepareSources } from './sources.mjs'
 import { prepareZlib } from './zlib.mjs'
 import { stageAbility } from './ability.mjs'
 import { verifyHap, writeReleaseInventory } from './verify.mjs'
-import { stageKaihong, kaihongBundle } from './kaihong.mjs'
-import { signKaihong, verifySignature } from './signature.mjs'
+import { stageTestProject, kaihongBundle, ciBundle } from './kaihong.mjs'
+import { signCiDebug, signKaihong, verifySignature } from './signature.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const repo = dirname(root.replace(/[\\/]$/, ''))
 const [action = 'doctor', ...args] = process.argv.slice(2)
 const kaihong = args.includes('--kaihong')
+const ci = args.includes('--ci')
 const template = join(root, 'tools/build-profile.template.json')
 const mainProject = join(root, 'gen/ohos')
-const project = kaihong ? join(root, 'gen/kaihong') : mainProject
-const bundle = kaihong ? kaihongBundle : 'app.notelume.harmony'
+const project = ci ? join(root, 'gen/ci') : kaihong ? join(root, 'gen/kaihong') : mainProject
+const bundle = ci ? ciBundle : kaihong ? kaihongBundle : 'app.notelume.harmony'
 const outputs = join(project, 'entry/build/default/outputs/default')
 const unsigned = join(outputs, 'entry-default-unsigned.hap')
 const signed = join(outputs, 'entry-default-signed.hap')
@@ -27,22 +28,34 @@ const tools = join(root, '.deps/tools')
 const offline = args.includes('--offline')
 const env = { ...process.env }
 const exe = name => process.platform === 'win32' ? name + '.exe' : name
-const ide = env.DEVECO_STUDIO_HOME || env.DEV_ECO_STUDIO_INSTALL_PATH ||
-  (env['DevEco Studio'] && dirname(env['DevEco Studio'])) ||
-  join(env.ProgramFiles || 'C:/Program Files', 'Huawei/DevEco Studio')
+const devecoHome = env.DEVECO_STUDIO_HOME || env.DEV_ECO_STUDIO_INSTALL_PATH ||
+  (env['DevEco Studio'] && dirname(env['DevEco Studio'])) || null
+// 社区 Linux 镜像（LeenHawk/tauri-harmony）只有 command-line-tools，没有 DevEco Studio：
+// 这层布局下由 SDK 根反推工具目录（tool/node、hvigor、ohpm 均在 command-line-tools 内）。
+const cliRoot = !devecoHome && (env.HARMONY_TOOLS_DIR ? join(env.HARMONY_TOOLS_DIR, 'command-line-tools')
+  : env.DEVECO_SDK_HOME ? dirname(env.DEVECO_SDK_HOME) : null)
+const ide = devecoHome || cliRoot || join(env.ProgramFiles || 'C:/Program Files', 'Huawei/DevEco Studio')
 const sdk = env.DEVECO_SDK_HOME || join(ide, 'sdk')
 const ohos = join(sdk, 'default/openharmony')
-const node = join(ide, 'tools/node', exe('node'))
-const hvigor = join(ide, 'tools/hvigor/bin/hvigorw.js')
-const ohpm = join(ide, 'tools/ohpm/bin/pm-cli.js')
+const pick = (...candidates) => candidates.find(file => existsSync(file)) || candidates[0]
+const node = cliRoot
+  ? pick(join(cliRoot, 'tool/node/bin', exe('node')), join(cliRoot, 'tools/node/bin', exe('node')))
+  : join(ide, 'tools/node', exe('node'))
+const hvigor = cliRoot
+  ? pick(join(cliRoot, 'hvigor/bin/hvigorw.js'), join(cliRoot, 'tools/hvigor/bin/hvigorw.js'))
+  : join(ide, 'tools/hvigor/bin/hvigorw.js')
+const ohpm = cliRoot
+  ? pick(join(cliRoot, 'ohpm/bin/pm-cli.js'), join(cliRoot, 'tools/ohpm/bin/pm-cli.js'))
+  : join(ide, 'tools/ohpm/bin/pm-cli.js')
 const hdc = join(ohos, 'toolchains', exe('hdc'))
-const targets = ['aarch64-unknown-linux-ohos', 'x86_64-unknown-linux-ohos']
+const javaHome = cliRoot ? (env.JAVA_HOME || '/usr/lib/jvm/default-java') : join(ide, 'jbr')
+const targets = (ci ? ['aarch64'] : kaihong ? ['x86_64'] : ['aarch64', 'x86_64']).map(arch => arch + '-unknown-linux-ohos')
 const path = env.PATH || env.Path || ''
 for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
 Object.assign(env, {
   PATH: [join(tools, 'bin'), dirname(node), dirname(hvigor), dirname(ohpm), dirname(hdc),
-    join(ide, 'jbr/bin'), path].join(delimiter),
-  DEV_ECO_STUDIO_INSTALL_PATH: ide, DEVECO_SDK_HOME: sdk, JAVA_HOME: join(ide, 'jbr'),
+    join(javaHome, 'bin'), path].join(delimiter),
+  DEV_ECO_STUDIO_INSTALL_PATH: ide, DEVECO_SDK_HOME: sdk, JAVA_HOME: javaHome,
   OHOS_HOME: ohos, OHOS_NDK_HOME: ohos, OHOS_BASE_SDK_HOME: ohos,
   OHOS_NATIVE_HOME: join(ohos, 'native'), TAURI_APP_PATH: root, TAURI_FRONTEND_PATH: root,
   TAURI_OHOS_PROJECT_PATH: project, WRY_OHOS_LIBRARY: 'notelume_ohos',
@@ -81,11 +94,12 @@ function nativeEnvironment() {
 const run = (file, params) => exec(file, params, root, true)
 const info = file => JSON.parse(readFileSync(file, 'utf8'))
 function sdkInfo() {
-  for (const file of [node, hvigor, ohpm, hdc]) {
+  for (const file of [node, hvigor, ohpm, ...(ci ? [] : [hdc])]) {
     if (!existsSync(file)) throw new Error('找不到 ' + file + '。请将 DEVECO_STUDIO_HOME 指向安装目录。')
   }
   const data = info(join(sdk, 'default/sdk-pkg.json')).data
-  if (Number(data.apiVersion) < 26) throw new Error('需要 HarmonyOS API 26 SDK。')
+  const minApi = ci ? 20 : 26
+  if (Number(data.apiVersion) < minApi) throw new Error('需要 HarmonyOS API ' + minApi + ' SDK（当前 ' + data.apiVersion + '）。')
   return data
 }
 
@@ -165,13 +179,16 @@ function stage() {
   sdkInfo()
   prepareSources({ offline })
   prepareZlib(offline)
+  stageAbility()
+  if (ci || kaihong) return stageTestProject(mainProject, project, template, ci)
   const profile = join(mainProject, 'build-profile.json5')
   if (!existsSync(profile)) copyFileSync(template, profile)
-  stageAbility()
-  if (kaihong) stageKaihong(mainProject, project, template)
 }
 
 function prepare() {
+  if (!existsSync(join(repo, 'src/harmony/node_modules/quickjs-emscripten-core/package.json'))) {
+    throw new Error('请先执行 npm ci --prefix src/harmony --ignore-scripts 安装鸿蒙插件运行环境。')
+  }
   stage()
   ensureTools()
   exec(node, [ohpm, 'install'], project)
@@ -185,12 +202,14 @@ function build() {
   // Build both ABIs from this exact frontend. A stale library left by a previous
   // single-target build must never be mistaken for an up-to-date universal HAP.
   const release = args.includes('--release')
-  if (kaihong && release) throw new Error('开鸿测试工程仅构建调试包。')
   const libs = join(project, 'entry/libs')
-  for (const abi of ['arm64-v8a', 'x86_64']) rmSync(join(libs, abi, 'libnotelume_ohos.so'), { force: true })
-  exec('ohrs', ['build', ...(kaihong ? [] : ['--arch', 'arm64']), '--arch', 'x86_64', '--dist', libs,
+  // CI 冒烟只编 arm64（镜像的 env.sh 一次只设单个 TARGET_TRIPLE 的 CC/链接器）；本机仍出双 ABI。
+  const abis = kaihong ? ['x86_64'] : ci ? ['arm64-v8a'] : ['arm64-v8a', 'x86_64']
+  const arches = kaihong ? ['x86_64'] : ci ? ['arm64'] : ['arm64', 'x86_64']
+  for (const abi of abis) rmSync(join(libs, abi, 'libnotelume_ohos.so'), { force: true })
+  exec('ohrs', ['build', ...arches.flatMap(arch => ['--arch', arch]), '--dist', libs,
     ...(release ? ['--release'] : []), '--', '--locked'], root, false, nativeEnvironment())
-  for (const abi of (kaihong ? ['x86_64'] : ['arm64-v8a', 'x86_64'])) {
+  for (const abi of abis) {
     if (!existsSync(join(libs, abi, 'libnotelume_ohos.so'))) throw new Error('缺少新构建的动态库 ' + abi)
   }
   rmSync(unsigned, { force: true })
@@ -198,18 +217,35 @@ function build() {
   exec(node, [hvigor, '--mode', 'module', '-p', 'module=entry@default', '-p', 'product=default',
     '-p', 'buildMode=' + (release ? 'release' : 'debug'), 'assembleHap', '--no-daemon'], project)
   const intermediates = join(project, 'entry/build/default/intermediates/stripped_native_libs/default')
-  console.log(verifyHap(unsigned, { kaihong, intermediates: existsSync(intermediates) ? intermediates : undefined }))
+  const metadata = verifyHap(unsigned, { kaihong, ci, intermediates: existsSync(intermediates) ? intermediates : undefined })
+  console.log(metadata)
+  if (ci) {
+    // 有示例密钥库密码才做调试签名；没有就只出未签名包并警告，不阻塞冒烟闸口。
+    if (!env.OHOS_SDK_TEST_PASSWORD) {
+      console.warn('跳过 CI 调试签名：未设置 OHOS_SDK_TEST_PASSWORD（OpenHarmony 示例密钥库密码）。')
+    } else {
+      const fp = signCiDebug({ env, dir: join(root, '.deps/ci-sign'), unsigned, signed, metadata })
+      console.log('CI 调试签名完成，证书 SHA-256 ' + fp)
+      console.log(verifyHap(signed, { kaihong, ci }))
+    }
+  }
 }
 
 try {
+  if (ci && kaihong) throw new Error('--ci 和 --kaihong 不能同时使用。')
+  if ((ci || kaihong) && (action === 'verify-release' || args.includes('--release'))) throw new Error('测试工程不能发布。')
+  if (ci && !['doctor', 'setup', 'build', 'verify', 'test'].includes(action)) {
+    throw new Error('--ci 仅支持 doctor、setup、build、verify 和 test。')
+  }
   switch (action) {
     case 'doctor': {
       const data = sdkInfo()
-      console.log('DevEco Studio', info(join(ide, 'product-info.json')).version, ide)
+      const product = join(ide, 'product-info.json')
+      console.log(existsSync(product) ? 'DevEco Studio ' + info(product).version : 'Huawei command-line-tools', ide)
       console.log(data.displayName, data.version)
       console.log('Node', run(node, ['--version']), 'OHPM', run(node, [ohpm, '-v']), 'Hvigor', run(node, [hvigor, '-v']))
       console.log(run('rustc', ['--version']), run('rustup', ['target', 'list', '--installed']))
-      console.log('HDC', run(hdc, ['-v']), devices())
+      if (!ci) console.log('HDC', run(hdc, ['-v']), devices())
       break
     }
     case 'setup': prepare(); break
@@ -221,12 +257,11 @@ try {
       break
     case 'verify': {
       const file = args[0] && !args[0].startsWith('--') ? resolve(args[0]) : args.includes('--signed') ? signed : unsigned
-      console.log(verifyHap(file, { kaihong }))
+      console.log(verifyHap(file, { kaihong, ci }))
       if (args.includes('--signed')) console.log('签名证书 SHA-256', verifySignature(env, file))
       break
     }
     case 'verify-release':
-      if (kaihong) throw new Error('不能发布开鸿测试包。')
       console.log(writeReleaseInventory(env, args[0] ? resolve(args[0]) : signed, resolve(args[1] || 'harmony-release.json')))
       break
     case 'sign': sign(); break
@@ -244,7 +279,7 @@ try {
       spawn(ideExe, [project], { env, stdio: 'ignore', detached: true }).unref()
       break
     }
-    default: throw new Error('npm run harmony -- doctor|setup|build|verify|verify-release|test|devices|device-info|connect|sign|run|open [--offline] [--kaihong]')
+    default: throw new Error('npm run harmony -- doctor|setup|build|verify|verify-release|test|devices|device-info|connect|sign|run|open [--offline] [--kaihong] [--ci]')
   }
 } catch (error) {
   // execFileSync reports stderr as a Buffer unless an encoding is set.

@@ -1,13 +1,19 @@
 import { common } from '@kit.AbilityKit'
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
+import { WebHost } from '@ohos-rs/ability'
 
 export interface DocumentOptions {
+  uri?: string
+  directory?: string
   name?: string
   url?: string
   ticket?: string
   content?: string
   data?: string
+  sourceFd?: number
+  size?: number
+  landscape?: boolean
 }
 
 export interface DocumentReply {
@@ -31,19 +37,94 @@ export class DocumentBridge {
   private context: common.UIAbilityContext
   private outputs: Map<string, string> = new Map()
   private codec: util.Base64Helper = new util.Base64Helper()
+  private printing: boolean = false
+  private pending: string[] = []
+  private overflow: boolean = false
 
   constructor(context: common.UIAbilityContext) {
     this.context = context
   }
 
+  // Only EntryAbility can enqueue a system-supplied file. The IPC endpoint
+  // accepts no path, never returns a grant and never opens a file for writing.
+  enqueue(uri: string): boolean {
+    if (!uri.startsWith('file://docs/') || uri.length > 8192 || /[\0\r\n?#]/.test(uri)) return false
+    try {
+      const doc = new fileUri.FileUri(uri)
+      if (doc.isRemoteUri() || !doc.name || /^[.]/.test(doc.name) ||
+        /[\\/:<>\u0000-\u001f\u202a-\u202e\u2066-\u2069]/.test(doc.name) ||
+        !/\.(md|markdown|canvas|docx)$/i.test(doc.name)) return false
+    } catch (_) { return false }
+    if (this.pending.includes(uri)) return false
+    if (this.pending.length < 8) this.pending.push(uri)
+    else this.overflow = true
+    return true
+  }
+
+  close(): void {
+    this.pending = []
+    this.outputs.clear()
+    this.overflow = false
+  }
+
   async run(command: string, data: DocumentOptions): Promise<DocumentReply> {
+    if (command === 'takeDocument') {
+      const item = this.pending.shift()
+      if (!item) {
+        if (!this.overflow) return { status: 'ok' }
+        this.overflow = false
+        return { status: 'too_large' }
+      }
+      const word = /\.docx$/i.test(new fileUri.FileUri(item).name)
+      return await this.readChosen([item], word ? 'pickDocx' : 'pickNote')
+    }
+    if (command === 'saveBundle') return await this.saveBundle(data)
+    if (command === 'savePdf') {
+      if (this.printing || !data.name || data.name.startsWith('.') ||
+        /[\\/:]/.test(data.name) || !data.name.endsWith('.pdf')) return { status: 'unsupported' }
+      this.printing = true
+      try {
+        // Keep PDF bytes outside the JS bridge. Do not create a file if rendering failed.
+        const bytes = await WebHost.documentPdf(data.landscape === true)
+        if (bytes.length < 8 || bytes[0] !== 37 || bytes[1] !== 80 || bytes[2] !== 68 || bytes[3] !== 70 ||
+          bytes[4] !== 45) return { status: 'io' }
+        if (bytes.length > 128 * 1024 * 1024) return { status: 'too_large' }
+        if (!await WebHost.confirmPdf()) return { status: 'cancelled' }
+        const options = new picker.DocumentSaveOptions()
+        options.newFileNames = [data.name]
+        const chosen = await new picker.DocumentViewPicker(this.context).save(options)
+        if (!chosen || chosen.length !== 1 || !await WebHost.confirmPdf()) return { status: 'cancelled' }
+        return await this.writeBytes(chosen[0], bytes)
+      } finally {
+        this.printing = false
+      }
+    }
     if (command === 'url') {
       if (!data.url || !/^https?:\/\/[^\s]+$/i.test(data.url)) return { status: 'unsupported' }
       await this.context.openLink(data.url)
       return { status: 'ok' }
     }
-    if (command === 'pickNote' || command === 'pickDocx') {
-      return await this.pick(command === 'pickDocx')
+    if (command === 'pickNearby') {
+      // Only the checked vault command can provide this initial directory.
+      // Use CoreFileKit on the local path so spaces, # and % are encoded once.
+      if (!data.uri || !data.uri.startsWith('file://docs/') || data.directory === undefined) {
+        return { status: 'unsupported' }
+      }
+      const base = new fileUri.FileUri(data.uri)
+      if (base.isRemoteUri() || !base.path.startsWith('/')) return { status: 'unsupported' }
+      let path = base.path.replace(/\/+$/, '')
+      if (data.directory) {
+        for (const part of data.directory.split('/')) {
+          if (!part || part.startsWith('.') || /[\\:\u0000-\u001f]/.test(part)) return { status: 'unsupported' }
+          path += '/' + part
+          const info = await fileIo.lstat(path)
+          if (!info.isDirectory() || info.isSymbolicLink()) return { status: 'unsupported' }
+        }
+      }
+      return await this.pick('pickNote', data.directory ? fileUri.getUriFromPath(path) : data.uri)
+    }
+    if (command === 'pickNote' || command === 'pickDocx' || command === 'pickSkill' || command === 'pickShot') {
+      return await this.pick(command)
     }
     if (command === 'save') {
       const name = data.name
@@ -67,37 +148,87 @@ export class DocumentBridge {
       this.outputs.delete(data.ticket)
       const bytes = data.data !== undefined ? this.codec.decodeSync(data.data) :
         util.TextEncoder.create('utf-8').encodeInto(data.content)
-      const file = await fileIo.open(uri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
-      try {
-        let offset = 0
-        while (offset < bytes.length) {
-          const part = bytes.slice(offset, Math.min(bytes.length, offset + 1024 * 1024))
-          const n = await fileIo.write(file.fd, part.buffer)
-          if (n <= 0) return { status: 'io' }
-          offset += n
-        }
-        await fileIo.fsync(file.fd)
-        if ((await fileIo.stat(file.fd)).size !== bytes.length) return { status: 'io' }
-      } finally {
-        await fileIo.close(file)
-      }
-      return { status: 'ok' }
+      return await this.writeBytes(uri, bytes)
     }
     return { status: 'unsupported' }
   }
 
-  private async pick(word: boolean): Promise<DocumentReply> {
+  private async writeBytes(uri: string, bytes: Uint8Array): Promise<DocumentReply> {
+    const file = await fileIo.open(uri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
+    try {
+      let offset = 0
+      while (offset < bytes.length) {
+        const part = bytes.slice(offset, Math.min(bytes.length, offset + 1024 * 1024))
+        const n = await fileIo.write(file.fd, part.buffer)
+        if (n <= 0 || n > part.length) return { status: 'io' }
+        offset += n
+      }
+      await fileIo.fsync(file.fd)
+      if ((await fileIo.stat(file.fd)).size !== bytes.length) return { status: 'io' }
+    } finally {
+      await fileIo.close(file)
+    }
+    return { status: 'ok' }
+  }
+
+  private async saveBundle(data: DocumentOptions): Promise<DocumentReply> {
+    const name = data.name
+    const fd = data.sourceFd
+    const size = data.size
+    if (!name || name.startsWith('.') || /[\\/:]/.test(name) ||
+      (!name.endsWith('.html') && !['NoteLume-site.zip', 'NoteLume-markdown.zip'].includes(name)) ||
+      fd === undefined || fd < 0 || !size || size < 1) return { status: 'unsupported' }
+    // Duplicate before showing the Picker so cancelling the Rust future can
+    // never cause a reused descriptor to be copied into the selected file.
+    const source = fileIo.dup(fd)
+    try {
+      if ((await fileIo.stat(source.fd)).size !== size) return { status: 'io' }
+      const options = new picker.DocumentSaveOptions()
+      options.newFileNames = [name]
+      const chosen = await new picker.DocumentViewPicker(this.context).save(options)
+      if (!chosen || chosen.length !== 1) return { status: 'cancelled' }
+      const dest = await fileIo.open(chosen[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
+      try {
+        await fileIo.copyFile(source.fd, dest.fd)
+        await fileIo.fsync(dest.fd)
+        if ((await fileIo.stat(dest.fd)).size !== size) return { status: 'io' }
+      } finally {
+        await fileIo.close(dest)
+      }
+      return { status: 'ok' }
+    } finally {
+      await fileIo.close(source)
+    }
+  }
+
+  private async pick(command: string, initial?: string): Promise<DocumentReply> {
+    const word = command === 'pickDocx'
+    const skill = command === 'pickSkill'
+    const shot = command === 'pickShot'
     const view = new picker.DocumentViewPicker(this.context)
     const options = new picker.DocumentSelectOptions()
+    if (initial) options.defaultFilePathUri = initial
     options.maxSelectNumber = word ? 8 : 1
-    options.fileSuffixFilters = word ? ['.docx'] : ['.md', '.markdown', '.canvas']
+    options.fileSuffixFilters = shot ? ['.png', '.jpg', '.jpeg', '.webp'] :
+      (word ? ['.docx'] : (skill ? ['.md', '.markdown'] : ['.md', '.markdown', '.canvas']))
     const chosen = await view.select(options)
     if (!chosen || chosen.length === 0) return { status: 'cancelled' }
+    return await this.readChosen(chosen, command)
+  }
+
+  private async readChosen(chosen: string[], command: string): Promise<DocumentReply> {
+    const word = command === 'pickDocx'
+    const skill = command === 'pickSkill'
+    const shot = command === 'pickShot'
     const sources: WordSource[] = []
-    let remaining = word ? 32 * 1024 * 1024 : 8 * 1024 * 1024
+    let remaining = shot ? 5 * 1024 * 1024 :
+      (skill ? 512 * 1024 : (word ? 32 * 1024 * 1024 : 8 * 1024 * 1024))
     for (const uri of chosen) {
       const name = new fileUri.FileUri(uri).name
-      if (!name || name.startsWith('.') || (word ? !/\.docx$/i.test(name) : !/\.(md|markdown|canvas)$/i.test(name))) {
+      if (skill && !/\.(md|markdown)$/i.test(name)) return { status: 'unsupported' }
+      const valid = shot ? /\.(png|jpe?g|webp)$/i.test(name) :
+        (word ? /\.docx$/i.test(name) : /\.(md|markdown|canvas)$/i.test(name))
+      if (!name || name.startsWith('.') || !valid) {
         return { status: 'unsupported' }
       }
       const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY)
@@ -110,10 +241,12 @@ export class DocumentBridge {
         while (offset < bytes.length) {
           const part = new ArrayBuffer(Math.min(1024 * 1024, bytes.length - offset))
           const n = await fileIo.read(file.fd, part)
-          if (n <= 0) return { status: 'io' }
+          if (n <= 0 || n > part.byteLength) return { status: 'io' }
           bytes.set(new Uint8Array(part, 0, n), offset)
           offset += n
         }
+        const after = await fileIo.stat(file.fd)
+        if (after.size !== info.size || after.mtime !== info.mtime) return { status: 'io' }
         const encoded = bytes.length === 0 ? '' : this.codec.encodeToStringSync(bytes)
         if (!word) {
           const item: InputDocument = { name: name, data: encoded }

@@ -1,9 +1,16 @@
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { randomUUID, X509Certificate } from 'node:crypto'
+import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { kaihongBundle } from './kaihong.mjs'
+import { ciBundle, kaihongBundle } from './kaihong.mjs'
+
+function testPackage(metadata, unsigned, bundle, api, abi) {
+  return metadata?.debug === true && metadata.bundle === bundle &&
+    metadata.minApi === api && metadata.targetApi === api &&
+    metadata.abis?.length === 1 && metadata.abis[0] === abi &&
+    metadata.path === unsigned && metadata.sha256 === createHash('sha256').update(readFileSync(unsigned)).digest('hex')
+}
 
 function certificates(path) {
   return readFileSync(path, 'utf8').match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g)
@@ -48,7 +55,7 @@ export function verifySignature(env, hap) {
 // OpenHarmony SDK demo signer, exclusively for an authorized KaiHong test VM.
 // This never edits the SDK key store and cannot sign the main app or release builds.
 export function signKaihong({ env, dir, unsigned, signed, metadata, udid }) {
-  if (!metadata.debug || metadata.bundle !== kaihongBundle || metadata.minApi !== 23 ||
+  if (!testPackage(metadata, unsigned, kaihongBundle, 23, 'x86_64') ||
       !/^[a-f0-9]{64}$/i.test(udid)) throw new Error('只允许为已授权的开鸿虚拟机签名调试包。')
   const password = env.OHOS_SDK_TEST_PASSWORD
   if (!password) throw new Error('请为当前进程设置 OpenHarmony 示例密钥库的 OHOS_SDK_TEST_PASSWORD。')
@@ -104,4 +111,64 @@ export function signKaihong({ env, dir, unsigned, signed, metadata, udid }) {
   if (verifySignature(env, signed) !== cert.fingerprint256.replaceAll(':', '').toLowerCase()) {
     throw new Error('应用签名和本机调试证书不一致。')
   }
+}
+// CI 只对隔离的测试包验证 SDK 示例签名，未绑定测试设备。
+export function signCiDebug({ env, dir, unsigned, signed, metadata }) {
+  if (!testPackage(metadata, unsigned, ciBundle, 20, 'arm64-v8a')) throw new Error('CI 调试签名仅允许 API 20 ARM64 测试包。')
+  const password = env.OHOS_SDK_TEST_PASSWORD
+  if (!password) throw new Error('请设置 OHOS_SDK_TEST_PASSWORD（OpenHarmony 示例密钥库密码）。')
+  const lib = join(env.OHOS_HOME, 'toolchains/lib')
+  const profileCert = join(lib, 'OpenHarmonyProfileDebug.pem')
+  const store = join(dir, 'dev.p12')
+  const appCert = join(dir, 'app.pem')
+  const key = 'notelume-ci-dev'
+  mkdirSync(dir, { recursive: true })
+  if (!existsSync(store)) copyFileSync(join(lib, 'OpenHarmony.p12'), store)
+  const options = ['-keyPwd', password, '-keystorePwd', password, '-keystoreFile', store]
+  const algorithm = ['-signAlg', 'SHA256withECDSA']
+  const sign = ['-mode', 'localSign', ...algorithm, ...options]
+  if (!existsSync(appCert)) {
+    const chain = certificates(profileCert)
+    const root = chain.find(cert => cert.ca && cert.issuer === cert.subject)
+    const sub = chain.find(cert => cert.ca && cert.issuer === root.subject && cert.subject !== root.subject)
+    writeFileSync(join(dir, 'root.cer'), root.toString())
+    writeFileSync(join(dir, 'sub.cer'), sub.toString())
+    const keys = javaTool(env, dir, 'keytool', ['-list', '-keystore', store, '-storepass', password])
+    if (!keys.includes(key)) signer(env, dir, 'generate-keypair', '-keyAlias', key,
+      '-keyAlg', 'ECC', '-keySize', 'NIST-P-256', ...options)
+    signer(env, dir, 'generate-app-cert', '-keyAlias', key, ...algorithm,
+      '-issuer', 'C=CN,O=OpenHarmony,OU=OpenHarmony Team,CN=OpenHarmony Application CA',
+      '-issuerKeyAlias', 'openharmony application ca', '-issuerKeyPwd', password,
+      '-subject', 'C=CN,O=OpenHarmony,OU=NoteLume,CN=NoteLume CI Debug',
+      '-subCaCertFile', 'sub.cer', '-rootCaCertFile', 'root.cer', '-outForm', 'certChain',
+      '-outFile', appCert, '-validity', '365', ...options)
+  }
+  const cert = certificates(appCert).find(cert => !cert.ca)
+  const template = JSON.parse(readFileSync(join(lib, 'UnsgnedDebugProfileTemplate.json'), 'utf8'))
+  const now = Math.floor(Date.now() / 1000)
+  template.uuid = randomUUID()
+  template.validity = { 'not-before': now - 3600, 'not-after': Math.min(now + 30 * 86400, Date.parse(cert.validTo) / 1000) }
+  template['bundle-info']['bundle-name'] = ciBundle
+  template['bundle-info']['development-certificate'] = cert.toString().trim() + '\n'
+  template['debug-info']['device-ids'] = []
+  template.acls['allowed-acls'] = []
+  template.permissions['restricted-permissions'] = []
+  const profile = join(dir, 'debug.json')
+  const signedProfile = join(dir, 'debug.p7b')
+  writeFileSync(profile, JSON.stringify(template, null, 2))
+  try {
+    signer(env, dir, 'sign-profile', '-keyAlias', 'openharmony application profile debug',
+      '-profileCertFile', profileCert, '-inFile', profile, '-outFile', signedProfile, ...sign)
+    signer(env, dir, 'sign-app', '-keyAlias', key, '-appCertFile', appCert,
+      '-profileFile', signedProfile, '-inFile', unsigned, '-outFile', signed,
+      '-compatibleVersion', String(metadata.minApi), ...sign)
+  } finally {
+    rmSync(profile, { force: true })
+    rmSync(signedProfile, { force: true })
+  }
+  const fp = verifySignature(env, signed)
+  if (fp !== cert.fingerprint256.replaceAll(':', '').toLowerCase()) {
+    throw new Error('签名证书与 CI 调试证书不一致。')
+  }
+  return fp
 }

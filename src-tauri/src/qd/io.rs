@@ -8,17 +8,29 @@
 
 use std::path::{Path, PathBuf};
 
-pub struct QdIo {
-    pub doc_dir: Option<PathBuf>,
+/// Hosts with directory grants can resolve virtual paths without giving
+/// the evaluator a system path. Never fall back to std::fs on provider errors.
+pub trait FileSource {
+    fn resolve(&self, base: &Path, name: &str) -> Result<PathBuf, String>;
+    fn read(&self, path: &Path) -> Result<String, String>;
+    fn list(&self, dir: &Path, recursive: bool) -> Result<Vec<PathBuf>, String>;
+    fn metadata(&self, path: &Path) -> Result<(bool, u128), String>;
+    fn library(&self, name: &str, ignore_case: bool) -> Result<Option<String>, String>;
+    fn package(&self, name: &str, version: &str) -> Result<String, String>;
 }
 
-impl QdIo {
-    pub fn new(doc_dir: Option<PathBuf>) -> Self {
-        QdIo { doc_dir }
+pub struct QdIo<'a> {
+    doc_dir: Option<&'a Path>,
+    source: Option<&'a dyn FileSource>,
+}
+
+impl<'a> QdIo<'a> {
+    pub fn new(ev: &'a super::eval::Evaluator) -> Self {
+        Self { doc_dir: ev.doc_dir.as_deref(), source: ev.source.as_deref() }
     }
 
     fn base(&self) -> Result<&Path, String> {
-        self.doc_dir.as_deref().ok_or_else(|| "没有工作目录（文档未落盘），文件类函数不可用".to_string())
+        self.doc_dir.ok_or_else(|| "没有工作目录（文档未落盘），文件类函数不可用".to_string())
     }
 
     /// 相对路径 → 工作目录内的绝对路径（canonicalize 过，存在才通过）
@@ -31,6 +43,9 @@ impl QdIo {
         if Path::new(trimmed).is_absolute() {
             return Err(format!("只允许相对工作目录的路径: {}", trimmed));
         }
+        if let Some(source) = self.source {
+            return source.resolve(base, trimmed);
+        }
         let canon_base = base.canonicalize().map_err(|e| format!("工作目录不可用: {}", e))?;
         let canon = Path::new(base).join(trimmed).canonicalize().map_err(|_| format!("路径不存在: {}", trimmed))?;
         if !canon.starts_with(&canon_base) {
@@ -41,12 +56,29 @@ impl QdIo {
 
     pub fn read_text(&self, path: &str) -> Result<String, String> {
         let p = self.resolve(path)?;
+        self.read_resolved(&p)
+    }
+
+    pub fn read_resolved(&self, p: &Path) -> Result<String, String> {
+        if let Some(source) = self.source {
+            return source.read(p);
+        }
         std::fs::read_to_string(p).map_err(|e| format!("读取失败: {}", e))
+    }
+
+    pub fn is_dir(&self, p: &Path) -> bool {
+        match self.source {
+            Some(source) => source.metadata(p).is_ok_and(|(dir, _)| dir),
+            None => p.is_dir(),
+        }
     }
 
     /// 列目录；recursive 时深度优先走完整个子树（符号链接目录不跟进，防环）
     pub fn list(&self, path: &str, recursive: bool) -> Result<Vec<PathBuf>, String> {
         let root = self.resolve(path)?;
+        if let Some(source) = self.source {
+            return source.list(&root, recursive);
+        }
         if !root.is_dir() {
             return Err(format!("不是目录: {}", path.trim()));
         }
@@ -70,6 +102,9 @@ impl QdIo {
     }
 
     pub fn modified_millis(&self, p: &Path) -> Result<u128, String> {
+        if let Some(source) = self.source {
+            return source.metadata(p).map(|(_, millis)| millis);
+        }
         p.metadata()
             .and_then(|m| m.modified())
             .map_err(|e| format!("取修改时间失败: {}", e))

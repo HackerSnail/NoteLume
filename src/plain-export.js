@@ -15,6 +15,7 @@
 // 围栏代码块与行内代码里的 [[ ]] / ![[ ]] 一律不动。
 
 import { buildWikiLookup, collectImages, resolveImageRel } from './site-export.js'
+import { tokenizer } from './editor-schema.js'
 import { t } from './i18n.js'
 
 function normRel(p) {
@@ -218,8 +219,21 @@ export async function exportPlainMd({ vaultRoot, outDir, io, setStatus = () => {
         imgByBase,
         assets,
       }
+      // Standard inline and reference-style images are already valid GFM.
+      // Keep their original syntax but mirror their bytes, skipping examples
+      // in code spans, fenced blocks and remote URLs.
+      if (imageSet.size && body.includes('![')) {
+        for (const block of tokenizer.parse(body, {})) {
+          for (const token of block.children || []) {
+            if (token.type !== 'image') continue
+            const rel = resolveImageRel(ctx.fromDir, token.attrGet('src') || '', imageSet, imgByBase)
+            if (rel) assets.add(rel)
+          }
+        }
+      }
       await io.writeFile(`${outDir.replace(/[\\/]+$/, '')}/${d.rel}`, fm + convertPlainMd(body, ctx))
     } catch (e) {
+      if (io.strict) throw e
       failed++
       console.warn('plain-export skip:', d.rel, e)
     }
@@ -230,6 +244,7 @@ export async function exportPlainMd({ vaultRoot, outDir, io, setStatus = () => {
     try {
       await io.copyAssets(vaultRoot, [...assets], outDir)
     } catch (e) {
+      if (io.strict) throw e
       console.warn('plain-export assets failed:', e)
     }
   }

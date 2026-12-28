@@ -5,5 +5,5 @@ export async function listen(name, handler) {
   return () => window.removeEventListener(name, fn)
 }
 export function publish(name, payload) {
-  window.dispatchEvent(new CustomEvent(name, { detail: payload }))
+  window.dispatchEvent(new window.CustomEvent(name, { detail: payload }))
 }

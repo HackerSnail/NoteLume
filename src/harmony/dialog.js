@@ -1,6 +1,9 @@
 import { t } from '../i18n.js'
-import { invoke } from './commands.js'
-import { root, native, system, explain } from './commands.js'
+import { root, local, native, system, explain, activeVault } from './commands.js'
+import { msg } from './messages.js'
+import { reviewExternal } from './external.js'
+
+const vaultLabel = () => local() ? msg('scratch') : activeVault()?.name
 
 export function ask(text, title, options) {
   return new Promise(resolve => {
@@ -40,17 +43,17 @@ export async function open(options) {
   // Choosing an output folder or a daily-note folder must never switch vaults.
   if (options.directory) {
     if (!root()) return null
-    return await confirm('使用当前笔记库？\n' + root(), options) ? root() : null
+    const current = activeVault()
+    return await confirm(msg('daily_here') + ' · ' + vaultLabel(), options) && current === activeVault() ? root() : null
   }
   if (!native) throw new Error(explain('preview'))
   try {
+    const current = activeVault()
     const picked = await system(options.multiple ? 'pickDocx' : 'pickNote')
+    if (current !== activeVault()) throw 'stale'
     if (options.multiple) return picked
     if (!picked?.name) return null
-    if (!await confirm('将所选文件作为副本导入当前笔记库？\n' + picked.name, options)) return null
-    return await invoke('import_vault_file', { vaultRoot: root(), args: {
-      name: picked.name, destDirRel: '', dataBase64: picked.data,
-    } })
+    return await reviewExternal(picked, '', current)
   } catch (e) {
     if (e === 'cancelled') return null
     throw new Error(explain(e))
@@ -59,11 +62,13 @@ export async function open(options) {
 
 export async function save({ defaultPath, title }) {
   const name = defaultPath.split(/[\\/]/).at(-1)
-  if (/\.(md|markdown)$/i.test(name)) {
-    const selected = await copyPrompt(title + ' · ' + root(), name)
-    if (!selected) return null
+  if (/\.(md|markdown|canvas)$/i.test(name)) {
+    const current = activeVault()
+    const vault = root()
+    const selected = await copyPrompt(title + ' · ' + vaultLabel(), name)
+    if (!selected || current !== activeVault() || current.revoked) return null
     if (/[/\\:\0]/.test(selected) || selected.startsWith('.')) throw new Error(explain('escape'))
-    return root() + '/' + selected
+    return vault + '/' + selected
   }
   if (!native) throw new Error(explain('preview'))
   try { return await system('save', { name }) }

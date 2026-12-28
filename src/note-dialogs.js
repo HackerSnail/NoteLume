@@ -105,7 +105,7 @@ function comparison(mine, disk, error) {
   return grid
 }
 
-export function reviewNote({ rel, mine, disk, issue, error, draftError, draftedAt, mixed }) {
+export function reviewNote({ rel, mine, disk, issue, error, draftError, draftedAt, mixed, copyOnly = false }) {
   return modal(t('note.review'), (dialog, close) => {
     dialog.append(el('div', 'nl-note-path', rel))
     const message = el('div', 'nl-note-reason', t('note.' + issue))
@@ -119,13 +119,13 @@ export function reviewNote({ rel, mine, disk, issue, error, draftError, draftedA
     const cancel = button(t('note.keep'), () => close('cancel'))
     cancel.dataset.initial = 'yes'
     row.append(cancel)
-    if (disk) {
+    if (!copyOnly && disk) {
       row.append(button(t('note.reload'), () => close('reload')))
       if (issue === 'mixed') row.append(button(t('note.normalize'), () => close('normalize')))
       else if (issue === 'conflict' && mine !== disk.content) {
         row.append(button(t('note.overwrite'), () => close('overwrite'), 'nl-note-danger'))
       } else row.append(button(t('note.retry'), () => close('retry')))
-    } else if (issue === 'failed' || issue === 'uncertain') {
+    } else if (!copyOnly && (issue === 'failed' || issue === 'uncertain')) {
       row.append(button(t('note.retry'), () => close('retry')))
     }
     row.append(button(t('note.saveCopy'), () => close('copy'), 'primary'))
@@ -142,7 +142,7 @@ export function splitAbs(p) {
 }
 
 export function copyName(rel) {
-  return rel.split('/').pop().replace(/(\.md|\.markdown)$/i, '-' + t('note.copySuffix') + '$1')
+  return rel.split('/').pop().replace(/(\.md|\.markdown|\.canvas)$/i, '-' + t('note.copySuffix') + '$1')
 }
 
 // 只对用户点开的记录查证。目标相同只能证明当前字节一致，不能证明最后一个写入者。
@@ -165,7 +165,7 @@ export async function saveNoteCopy(suggested, content) {
   return { root: dir, rel, snapshot, label: abs.slice(0, -name.length) + rel }
 }
 
-export function recoverNotes() {
+export function recoverNotes(canvas) {
   return modal(t('cmd.app.recoverNotes'), (dialog, close) => {
     const body = el('div', 'nl-note-recovery')
     const message = el('div', 'nl-note-meta')
@@ -206,7 +206,8 @@ export function recoverNotes() {
         const draft = await readNoteDraft(item)
         if (!active(turn)) return
         let disk, error
-        try { disk = await readNoteWithVersion(draft.vaultRoot, draft.path) }
+        const board = canvas && /\.canvas$/i.test(draft.path)
+        try { disk = await (board ? canvas.read : readNoteWithVersion)(draft.vaultRoot, draft.path) }
         catch (e) { error = e?.message || String(e) }
         if (!active(turn)) return
         message.className = 'nl-note-meta'
@@ -227,7 +228,7 @@ export function recoverNotes() {
         const save = button(t('note.saveCopy'), async () => {
           save.disabled = true
           try {
-            const result = await saveNoteCopy(copyName(draft.path), draft.content)
+            const result = await (board ? canvas.saveCopy : saveNoteCopy)(copyName(draft.path), draft.content)
             if (result && active(turn)) {
               message.className = 'nl-note-meta'
               message.textContent = t('status.savedTo', { abs: result.label })

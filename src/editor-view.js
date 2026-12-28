@@ -347,7 +347,7 @@ export function createEditor(opts) {
     tocPlugin(opts.getFeatures),
     csvPlugin(opts.getFeatures),
     bibtexPlugin(),
-    qdPlugin(opts.getFeatures, opts.evalQd),
+    qdPlugin(opts.getFeatures, opts.evalQd, opts.getQdScope),
     mermaidPlugin(),
     footnotePlugin(),
     // 查找装饰的窗口化：钩子动态判模式（普通模式返回 null，行为与原先一致）。
@@ -567,7 +567,11 @@ export function createEditor(opts) {
   // —— 源码模式（CodeMirror 6，懒加载）与 WYSIWYG 的双向同步 ——
   // 虚拟模式序列化 master（唯一事实源；窗口 doc 只是切片，绝不能进序列化）
   function serializedFull() {
-    return joinFrontmatter(fmRaw, serializeMarkdown(virtual ? virtual.doc : view.state.doc))
+    let body = serializeMarkdown(virtual ? virtual.doc : view.state.doc)
+    if (opts.preserveParagraphSpaces && (rawSource?.includes(' \n') || rawSource?.endsWith(' '))) {
+      body = opts.preserveParagraphSpaces(splitFrontmatter(rawSource).body, body)
+    }
+    return joinFrontmatter(fmRaw, body)
   }
   function currentThemeName() {
     return document.documentElement.getAttribute('data-theme') || 'light'

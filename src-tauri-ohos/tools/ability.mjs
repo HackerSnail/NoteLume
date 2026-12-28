@@ -38,6 +38,50 @@ export function stageAbility() {
     this.ui = ui;
     this.controller = controller;`)
         .replace('const buttons = confirm', 'const buttons: promptAction.Button[] = confirm')
+        .replace('  static handleBackPress()', `  static keyboardLimit(px: number): void {
+    const host = WebHost.active;
+    if (!host || !Number.isFinite(px)) return;
+    host.controller.runJavaScript('window.noteLumeKeyboardLimit?.(' + Math.max(0, Math.round(px)) + ')').catch(() => {});
+  }
+
+  static notifyDocuments(): void {
+    WebHost.active?.controller.runJavaScript('window.noteLumeOpenDocument?.()').catch(() => {});
+  }
+
+  static async reviewClose(ticket: string): Promise<boolean> {
+    const host = WebHost.active;
+    if (!host) return false;
+    const result = await host.controller.runJavaScript(
+      'Boolean(window.noteLumeRequestClose?.(' + JSON.stringify(ticket) + '))'
+    );
+    return host !== WebHost.active || result === 'true';
+  }
+
+  static async documentPdf(landscape: boolean): Promise<Uint8Array> {
+    const host = WebHost.active;
+    if (!host) throw new Error("No active document");
+    const ready = await host.controller.runJavaScript(
+      'Boolean(document.body.hasAttribute("data-paged-print") && document.querySelector("#print-root .pagedjs_page, #print-root .oh-print-board"))'
+    );
+    if (ready !== "true" || host !== WebHost.active) throw new Error("No printable pages");
+    const config: webview.PdfConfiguration = {
+      width: (landscape ? 297 : 210) / 25.4, height: (landscape ? 210 : 297) / 25.4,
+      marginTop: 0, marginBottom: 0, marginLeft: 0, marginRight: 0, scale: 1, shouldPrintBackground: true
+    };
+    const pdf = await host.controller.createPdf(config);
+    if (host !== WebHost.active) throw new Error("Document closed");
+    return pdf.pdfArrayBuffer();
+  }
+
+  static async confirmPdf(): Promise<boolean> {
+    const host = WebHost.active;
+    if (!host) return false;
+    const ready = await host.controller.runJavaScript('Boolean(window.noteLumePdfReady?.())');
+    return ready === "true" && host === WebHost.active;
+  }
+
+  static handleBackPress()`)
+      if (!text.includes('static async confirmPdf(')) throw new Error('WebHost PDF hook not found')
     } else {
       text = text.replace('constructor(private data: WebviewNodeData) {}',
         'private data: WebviewNodeData;\n  constructor(data: WebviewNodeData) { this.data = data; }')

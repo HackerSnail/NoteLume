@@ -20,6 +20,8 @@ const SEED = '# {{date}} {{weekday}}\n\n'
 
 let overlay, ta, statusEl, dirLabelEl, discardBtn
 let current = null, timer = null, saving = null, switching = false
+let locationProvider
+export function setDailyLocationProvider(provider) { locationProvider = provider }
 let revision = 0
 const getFmt = () => localStorage.getItem(LS_FMT) || DEFAULT_FMT
 const dirName = (dir) => { const i = Math.max(dir.lastIndexOf('/'), dir.lastIndexOf('\\')); return i < 0 ? dir : (dir.slice(i + 1) || dir) }
@@ -106,7 +108,7 @@ async function loadAndShow(dir, fmt) {
   // textarea 把 CRLF / CR 统一显示为 LF。界面基线用来判断是否编辑，原始字节用于冲突检查。
   current = { dir, rel, saved: ta.value, original: content, eol: content.match(/\r\n?|\n/)?.[0] || '\n' }
   discardBtn.hidden = true
-  dirLabelEl.textContent = dirName(dir) + ' · ' + rel
+  dirLabelEl.textContent = (locationProvider?.label(dir) || dirName(dir)) + ' · ' + rel
   overlay.classList.remove('hidden')
   setStatus(t('daily.loadedToday', { rel }))
   setTimeout(() => { if (current) ta.focus() }, 0)
@@ -179,7 +181,7 @@ async function toggle() {
   if (current) return close()
   ensureDom()
   const dir = localStorage.getItem(LS_DIR)
-  if (!dir) return configure(true)
+  if (!dir || (locationProvider && !locationProvider.available(dir))) return configure(true)
   switching = true
   try { return await loadAndShow(dir, getFmt()) }
   finally { switching = false }
@@ -191,17 +193,19 @@ async function configure(openAfter = false) {
   switching = true
   try {
     const cur = localStorage.getItem(LS_DIR)
-    if (!(await confirmDialog(t('daily.configMsg', { dir: cur || t('daily.unset') }), t('daily.configTitle')))) return
-    const dir = (await pickFolder()) || cur
+    if (!locationProvider && !(await confirmDialog(t('daily.configMsg', { dir: cur || t('daily.unset') }), t('daily.configTitle')))) return
+    const dir = locationProvider ? await locationProvider.pick(cur) : (await pickFolder()) || cur
     if (!dir) return
-    const fmt = (await promptDialog({ title: t('daily.fmtTitle'), placeholder: t('daily.fmtPh'), defaultValue: getFmt() })) ?? getFmt()
+    const chosen = await promptDialog({ title: t('daily.fmtTitle'), placeholder: t('daily.fmtPh'), defaultValue: getFmt() })
+    if (locationProvider && chosen === null) return
+    const fmt = chosen ?? getFmt()
     // 禁止在旧文档刷完和新文档读取完成之间输入，避免切换时吞掉最后一笔。
     ta.readOnly = true
     if (!(await flushDailyCapture())) return
     if ((current || openAfter === true) && !(await loadAndShow(dir, fmt))) return
     localStorage.setItem(LS_DIR, dir)
     localStorage.setItem(LS_FMT, fmt)
-    setStatus(t('daily.dirSet', { dir }))
+    setStatus(t('daily.dirSet', { dir: locationProvider?.label(dir) || dir }))
   } finally {
     ta.readOnly = false
     switching = false

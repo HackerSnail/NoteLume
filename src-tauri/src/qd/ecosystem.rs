@@ -132,17 +132,18 @@ pub fn register(m: &mut HashMap<String, Builtin>) {
             return Ok(Value::List(names));
         }
         // .qd 库：扫源码里的 .function 定义名；查无此库 → 空集合（Kotlin 同）
-        let names = match find_library_file(ev, name.trim()) {
-            Some(p) => match std::fs::read_to_string(&p) {
-                Ok(src) => {
-                    let mut out: Vec<String> = Vec::new();
-                    collect_defined_functions(&parse_document(&src), &mut out);
-                    out.sort();
-                    out.dedup();
-                    out.into_iter().map(Value::Str).collect()
-                }
-                Err(_) => Vec::new(),
-            },
+        let src = match &ev.source {
+            Some(source) => source.library(name.trim(), true)?,
+            None => find_library_file(ev, name.trim()).and_then(|p| std::fs::read_to_string(p).ok()),
+        };
+        let names = match src {
+            Some(src) => {
+                let mut out: Vec<String> = Vec::new();
+                collect_defined_functions(&parse_document(&src), &mut out);
+                out.sort();
+                out.dedup();
+                out.into_iter().map(Value::Str).collect()
+            }
             None => Vec::new(),
         };
         Ok(Value::List(names))
@@ -218,9 +219,9 @@ fn include_path(ev: &mut Evaluator, path: &str, sandbox: &str) -> Result<Value, 
     if trimmed.starts_with('@') {
         return include_package(ev, trimmed, sandbox);
     }
-    let io = QdIo::new(ev.doc_dir.clone());
+    let io = QdIo::new(ev);
     let p = io.resolve(trimmed)?;
-    let text = std::fs::read_to_string(&p).map_err(|e| format!(".include 读取失败: {}", e))?;
+    let text = io.read_resolved(&p).map_err(|e| format!(".include 读取失败: {}", e))?;
     // 被包含文件里的相对路径以它自己所在目录为基准
     eval_source(ev, &text, p.parent().map(|d| d.to_path_buf()), sandbox, ".include")
 }
@@ -247,6 +248,9 @@ fn eval_source(
 
 /// Libraries/ 目录直接子级里按 stem 精确匹配 .qd 文件，读到源码；目录未配置或无命中返回 None
 fn read_library_source(ev: &mut Evaluator, name: &str) -> Result<Option<String>, String> {
+    if let Some(source) = &ev.source {
+        return source.library(name, false);
+    }
     let dir = match &ev.libs_dir {
         Some(d) => d.clone(),
         None => return Ok(None),
@@ -291,7 +295,10 @@ fn library_exists(ev: &Evaluator, name: &str) -> bool {
     if ev.loaded_libs.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return true;
     }
-    find_library_file(ev, name).is_some()
+    match &ev.source {
+        Some(source) => source.library(name, true).is_ok_and(|src| src.is_some()),
+        None => find_library_file(ev, name).is_some(),
+    }
 }
 
 /// 包引用解析：@scope/name:version → (scope, name, version)。
@@ -323,6 +330,11 @@ fn include_package(ev: &mut Evaluator, reference: &str, sandbox: &str) -> Result
     let (scope, name, version) = parse_package_ref(reference)?;
     if scope != "atoms" {
         return Err(format!(".include 只支持 atoms 包源，不支持 @{}", scope));
+    }
+    if let Some(source) = &ev.source {
+        let text = source.package(&name, &version)?;
+        // A cached program has no working directory in the user's vault.
+        return eval_source(ev, &text, None, sandbox, ".include");
     }
     let dir = ev
         .packages_dir

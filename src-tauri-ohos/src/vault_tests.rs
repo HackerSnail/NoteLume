@@ -2,10 +2,305 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 
+#[test]
+fn picker_starts_at_an_existing_vault_directory_without_creating_or_traversing() {
+    let f = Fixture::new();
+    let root = f.path.join("notes");
+    fs::create_dir_all(root.join("报告/样本 #1")).unwrap();
+    fs::write(root.join("报告/样本 #1/a.md"), "测试").unwrap();
+    fs::write(root.join("b.canvas"), "{}").unwrap();
+    fs::write(root.join("x.bin"), "无关文件").unwrap();
+    let dir = |path| f.vault.picker_directory(path);
+    assert_eq!(dir(""), Ok(String::new()));
+    assert_eq!(dir("b.canvas"), Ok(String::new()));
+    assert_eq!(dir("报告/样本 #1/a.md"), Ok("报告/样本 #1".into()));
+    assert_eq!(dir("报告/样本 #1"), Ok("报告/样本 #1".into()));
+    for path in [
+        "absent/a.md",
+        "/a.md",
+        "C:/a.md",
+        "../x.md",
+        ".git",
+        "x.bin",
+    ] {
+        assert!(dir(path).is_err(), "{path}");
+    }
+    assert!(!root.join("absent").exists());
+    assert_eq!(
+        Vault::scratch(&f.private, 1).unwrap().picker_directory(""),
+        Err("unsupported")
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("报告"), root.join("alias")).unwrap();
+        assert!(dir("alias").is_err());
+        assert!(dir("alias/样本 #1/a.md").is_err());
+    }
+}
+
+#[test]
+fn qd_reads_granted_data_and_libraries_without_leaving_the_document_folder() {
+    let f = Fixture::new();
+    let notes = f.path.join("notes");
+    fs::create_dir_all(notes.join("报告/图")).unwrap();
+    fs::create_dir_all(notes.join("报告/.git")).unwrap();
+    fs::create_dir_all(notes.join("Libraries")).unwrap();
+    fs::write(notes.join("报告/图/a.txt"), "已验证数据").unwrap();
+    fs::write(notes.join("报告/图/reader.qd"), ".read {a.txt}").unwrap();
+    fs::write(notes.join("报告/.git/b.txt"), "不可见").unwrap();
+    fs::write(notes.join("报告/secret.key"), "不可见").unwrap();
+    fs::write(notes.join("other.md"), "不可见").unwrap();
+    fs::write(
+        notes.join("Libraries/paper.qd"),
+        ".function {greet}\n    who:\n    欢迎 .who",
+    )
+    .unwrap();
+    let run = |md: &str, allow| {
+        qd_inputs::evaluate(
+            &f.vault,
+            &f.private,
+            md.to_owned(),
+            Some("报告".to_owned()),
+            allow,
+        )
+        .unwrap()
+    };
+    let doc = ".include {图/reader.qd}\n\n.include {paper}\n\n.greet {你}";
+    let v = run(doc, true);
+    let text = v["expanded"].as_str().unwrap();
+    assert!(
+        text.contains("已验证数据") && text.contains("欢迎 你"),
+        "{v}"
+    );
+    assert_eq!(v["diagnostics"], serde_json::json!([]));
+    let disabled = run(doc, false);
+    assert!(!disabled["expanded"]
+        .as_str()
+        .unwrap()
+        .contains("已验证数据"));
+    assert!(!disabled["diagnostics"].as_array().unwrap().is_empty());
+    for path in [
+        "../other.md",
+        "图/../../other.md",
+        "/other.md",
+        ".git/b.txt",
+        "secret.key",
+        "C:/b.txt",
+    ] {
+        let v = run(&format!(".read {{{path}}}"), true);
+        assert!(!v["diagnostics"].as_array().unwrap().is_empty(), "{v}");
+        assert!(!v["expanded"].as_str().unwrap().contains("不可见"));
+    }
+    let v = run(
+        ".listfiles {.} recursive:{yes} directories:{no} sortby:{name}",
+        true,
+    );
+    assert!(v["expanded"].as_str().unwrap().contains("图/a.txt"), "{v}");
+    assert!(!v["expanded"].as_str().unwrap().contains("secret.key"));
+    assert!(!v["expanded"].as_str().unwrap().contains(".git"));
+    assert_eq!(
+        qd_inputs::evaluate(
+            &f.vault,
+            &f.private,
+            doc.into(),
+            Some("../bad".into()),
+            true
+        ),
+        Err("escape")
+    );
+    fs::write(
+        notes.join("报告/large.txt"),
+        vec![b'a'; 2 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    assert!(!run(".read {large.txt}", true)["diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn qd_packages_are_read_only_versioned_and_have_no_working_directory_in_the_vault() {
+    let f = Fixture::new();
+    let src = b"package-result\n\n.read {personal.md}";
+    let run = || {
+        qd_inputs::evaluate(
+            &f.vault,
+            &f.private,
+            ".include {@atoms/demo:1.0}".into(),
+            Some("".into()),
+            true,
+        )
+        .unwrap()
+    };
+    fs::write(f.path.join("notes/personal.md"), "private document").unwrap();
+    assert!(!run()["diagnostics"].as_array().unwrap().is_empty());
+    for _ in 0..2 {
+        assert_eq!(
+            qd_packages::install(&f.private, "demo", "1.0", src).unwrap(),
+            "@atoms/demo:1.0"
+        );
+    }
+    assert_eq!(
+        qd_packages::install(&f.private, "demo", "1.0", b"changed"),
+        Err("qd_changed")
+    );
+    assert_eq!(qd_packages::load(&f.private, "demo", "2"), Err("not_found"));
+    let v = run();
+    let out = v["expanded"].as_str().unwrap();
+    assert!(
+        out.contains("package-result") && !out.contains("private document"),
+        "{v}"
+    );
+    assert!(!v["diagnostics"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn plugin_reader_limits_entry_to_an_exact_manifest_and_fingerprint() {
+    let f = Fixture::new();
+    let root = f.path.join("notes/.notelume-plugins");
+    let package = root.join("hello");
+    fs::create_dir_all(package.join("lib")).unwrap();
+    let manifest = r#"{"id":"hello","name":"Hello","main":"./lib/index.mjs"}"#;
+    fs::write(package.join("manifest.json"), manifest).unwrap();
+    fs::write(package.join("lib/index.mjs"), "export default {}").unwrap();
+    fs::write(package.join("undeclared.js"), "other").unwrap();
+    fs::write(root.join("legacy.js"), "").unwrap();
+    fs::create_dir_all(f.path.join("notes/notelume-plugins/hello")).unwrap();
+    let list = f.vault.list_plugins().unwrap();
+    assert_eq!(list["packages"].as_array().unwrap().len(), 1);
+    assert_eq!(list["packages"][0]["baseDir"], ".notelume-plugins");
+    assert_eq!(list["packages"][0]["mainExists"], true);
+    assert_eq!(list["legacyFlat"][0], "legacy.js");
+    let main = ".notelume-plugins/hello/lib/index.mjs";
+    let before = f.vault.read_plugin(main, manifest).unwrap();
+    fs::write(package.join("lib/index.mjs"), "export default {name:'new'}").unwrap();
+    let after = f.vault.read_plugin(main, manifest).unwrap();
+    assert_ne!(before["fingerprint"], after["fingerprint"]);
+    assert_eq!(before["scope"], after["scope"]);
+    for path in [
+        ".notelume-plugins/hello/undeclared.js",
+        ".notelume-plugins/hello/../foo.js",
+        "unrelated/hello/main.js",
+        ".git/hello/main.js",
+        ".notelume-plugins/../main.js",
+    ] {
+        assert_eq!(f.vault.read_plugin(path, manifest), Err("escape"));
+    }
+    assert_eq!(f.vault.read_plugin(main, "{}"), Err("conflict"));
+    fs::write(package.join("lib/index.mjs"), vec![0; 384 * 1024 + 1]).unwrap();
+    assert_eq!(f.vault.read_plugin(main, manifest), Err("too_large"));
+    assert_eq!(validate(main), Err("escape"));
+}
+
+#[test]
+fn reviewed_clip_keeps_old_notes_and_reuses_only_equal_image_bytes() {
+    use clip_write::{Asset, Clip};
+    let f = Fixture::new();
+    let path = "剪藏/手机/文章.md";
+    let image = "pasted-0011223344556677.png";
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    let commit = |caption: &str| {
+        f.vault.commit_clip(
+            &f.private,
+            Clip {
+                path: path.into(),
+                content: format!("# {caption}\n\n![图](./assets/{image})"),
+                assets: vec![Asset {
+                    name: image.into(),
+                    data: data.into(),
+                }],
+            },
+        )
+    };
+    assert_eq!(commit("一").unwrap(), path);
+    assert_eq!(commit("二").unwrap(), "剪藏/手机/文章-2.md");
+    assert!(f.vault.read(path).unwrap().text.starts_with("# 一"));
+    let dir = f.path.join("notes/剪藏/手机/assets");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::write(dir.join(image), b"changed").unwrap();
+    assert_eq!(commit("三"), Err("conflict"));
+    assert_eq!(fs::read(dir.join(image)).unwrap(), b"changed");
+    assert!(f.vault.read("剪藏/手机/文章-3.md").is_err());
+}
+
+#[test]
+fn reviewed_clip_rejects_invalid_paths_images_and_unreferenced_assets_before_writing() {
+    use clip_write::{Asset, Clip};
+    let f = Fixture::new();
+    let commit = |path: &str, name: &str, content: &str| {
+        f.vault.commit_clip(
+            &f.private,
+            Clip {
+                path: path.into(),
+                content: content.into(),
+                assets: vec![Asset {
+                    name: name.into(),
+                    data: "PHN2Zy8+".into(),
+                }],
+            },
+        )
+    };
+    let name = "pasted-0123456789.png";
+    assert_eq!(commit("../secret.md", name, "xx"), Err("escape"));
+    assert_eq!(commit("clips/test.md", "../bad.png", "xx"), Err("escape"));
+    assert_eq!(commit("clips/test.md", name, "text"), Err("escape"));
+    assert_eq!(
+        commit(
+            "clips/test.md",
+            name,
+            "![x](./assets/pasted-0123456789.png)"
+        ),
+        Err("clip_image")
+    );
+    assert!(!f.path.join("notes/clips").exists());
+}
+
 struct Fixture {
     path: PathBuf,
     vault: Vault,
     private: Dir,
+}
+
+#[test]
+fn reconnect_accepts_only_the_same_granted_folder() {
+    let f = Fixture::new();
+    let uri = Some(f.vault.uri.as_str());
+    let name = Some(f.vault.name.as_str());
+    assert_eq!(f.vault.check_reconnect(uri, name), Ok(()));
+    for (candidate, label) in [
+        (Some("file://other/NoteLume"), name),
+        (uri, Some("another")),
+        (None, name),
+        (uri, None),
+    ] {
+        assert_eq!(
+            f.vault.check_reconnect(candidate, label),
+            Err("wrong_vault")
+        );
+    }
+    let scratch = Vault::scratch(&f.private, 3).unwrap();
+    assert_eq!(scratch.check_reconnect(uri, name), Err("wrong_vault"));
+}
+
+#[test]
+fn canvas_recovery_paths_cannot_expand_markdown_or_picker_access() {
+    for path in ["项目/构思.canvas", "Board.CANVAS"] {
+        assert!(is_canvas_path(path));
+        assert_eq!(validate(path), Err("escape"));
+    }
+    for path in [
+        "../secret.canvas",
+        "/board.canvas",
+        ".git/board.canvas",
+        "a\\b.canvas",
+        "a.png",
+        "a.md",
+        "a.canvas.js",
+        "a.canvas/../b.canvas",
+    ] {
+        assert!(!is_canvas_path(path), "{path}");
+    }
 }
 
 impl Fixture {
@@ -57,6 +352,168 @@ impl Drop for Fixture {
         // The fixture creates this unique directory exclusively, never a user's vault.
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn shared_daily_uses_only_the_local_daily_folder() {
+    use files::Request;
+    let f = Fixture::new();
+    let open = |path: &str| Request::OpenDaily {
+        path: path.into(),
+        seed: "今天".into(),
+    };
+    for path in [
+        "../escape.md",
+        "Other/day.md",
+        "day.png",
+        ".hidden.md",
+        "D:\\day.md",
+    ] {
+        assert_eq!(open(path).private_daily(&f.private), Err("escape"));
+    }
+    assert_eq!(Request::Entries.private_daily(&f.private), Err("operation"));
+    assert_eq!(open("day.md").private_daily(&f.private).unwrap(), "今天");
+    let save = |expected: &str| {
+        Request::SaveDaily {
+            path: "day.md".into(),
+            expected: expected.into(),
+            content: "新的内容".into(),
+        }
+        .private_daily(&f.private)
+        .unwrap()
+    };
+    assert_eq!(save("旧的内容"), false);
+    assert_eq!(save("今天"), true);
+    assert_eq!(
+        open("day.md").private_daily(&f.private).unwrap(),
+        "新的内容"
+    );
+    assert!(f.vault.scan().unwrap().is_empty());
+    let scratch = Vault::scratch(&f.private, 1).unwrap();
+    assert_eq!(scratch.read("Daily/day.md").unwrap().text, "新的内容");
+}
+
+#[test]
+fn export_html_streams_images_and_rejects_unrelated_or_changed_files() {
+    use export::{Html, Image};
+    let f = Fixture::new();
+    f.vault.make_dir("插图").unwrap();
+    let rel = "插图/下午 3.png";
+    f.vault.root.write(rel, [0_u8, 255, 2, 3]).unwrap();
+    let stamp = files::stamp(&f.vault.root.symlink_metadata(rel).unwrap()).unwrap();
+    let doc = |path: &str| Html {
+        name: "故事.slides.html".into(),
+        parts: vec!["<img src=\"".into(), "\"><p>内容</p>".into()],
+        images: vec![Image {
+            path: path.into(),
+            stamp: stamp.clone(),
+        }],
+    };
+    let id = "c".repeat(32);
+    let (_, mut file) = doc(rel).stage(&f.vault, &f.private, &id).unwrap();
+    let mut html = String::new();
+    file.read_to_string(&mut html).unwrap();
+    assert_eq!(
+        html,
+        "<img src=\"data:image/png;base64,AP8CAw==\"><p>内容</p>"
+    );
+    for path in [
+        "../outside.png",
+        "file:///x.png",
+        ".config/x.png",
+        "note.md",
+    ] {
+        assert!(doc(path).stage(&f.vault, &f.private, &id).is_err());
+    }
+    let mut invalid = doc(rel);
+    invalid.name = "../story.html".into();
+    assert_eq!(
+        invalid.stage(&f.vault, &f.private, &id).unwrap_err(),
+        "escape"
+    );
+    let mut invalid = doc(rel);
+    invalid.parts.pop();
+    assert_eq!(
+        invalid.stage(&f.vault, &f.private, &id).unwrap_err(),
+        "operation"
+    );
+    f.vault.root.write(rel, [1_u8]).unwrap();
+    assert_eq!(
+        doc(rel).stage(&f.vault, &f.private, &id).unwrap_err(),
+        "conflict"
+    );
+    assert_eq!(f.private.entries().unwrap().count(), 0);
+}
+
+#[test]
+fn export_zip_preserves_subfolders_images_and_drops_staging_file() {
+    use export::{Archive, Format};
+    let f = Fixture::new();
+    let mut writer = Archive::new(&f.private, "1".repeat(32), Format::Markdown).unwrap();
+    assert_eq!(f.private.entries().unwrap().count(), 0);
+    f.vault.make_dir("图片").unwrap();
+    let bytes = [0_u8, 255, 2, 3];
+    f.vault.root.write("图片/示意图.png", bytes).unwrap();
+    let md = "# 作品\n![图](../图片/示意图.png)";
+    writer.text("资料/笔记.md", md).unwrap();
+    writer
+        .images(&f.vault, vec!["图片/示意图.png".into()])
+        .unwrap();
+    let mut zip = zip::ZipArchive::new(writer.finish().unwrap()).unwrap();
+    assert_eq!(zip.len(), 2);
+    let mut note = String::new();
+    zip.by_name("资料/笔记.md")
+        .unwrap()
+        .read_to_string(&mut note)
+        .unwrap();
+    assert_eq!(note, md);
+    let mut image = Vec::new();
+    zip.by_name("图片/示意图.png")
+        .unwrap()
+        .read_to_end(&mut image)
+        .unwrap();
+    assert_eq!(image, bytes);
+    assert!(f.vault.scan().unwrap().is_empty());
+    assert_eq!(f.private.entries().unwrap().count(), 0);
+}
+
+#[test]
+fn export_zip_rejects_collisions_escapes_and_incomplete_sites() {
+    use export::{Archive, Format};
+    let f = Fixture::new();
+    let mut site = Archive::new(&f.private, "2".repeat(32), Format::Site).unwrap();
+    for path in [
+        "../a.html",
+        "/a.html",
+        "note/.git/a.html",
+        "a\\b.html",
+        "C:/a.html",
+        "a.js",
+    ] {
+        assert!(site.text(path, "").is_err(), "{path}");
+    }
+    for path in ["../a.png", ".git/config", "a.md", "file:///a.png"] {
+        assert!(site.images(&f.vault, vec![path.into()]).is_err());
+    }
+    site.text("notes/Index.html", "<article>Page</article>")
+        .unwrap();
+    assert_eq!(site.text("notes/index.html", "shadow"), Err("exists"));
+    assert!(site.finish().is_err());
+    let mut site = Archive::new(&f.private, "3".repeat(32), Format::Site).unwrap();
+    for path in [
+        "notes/index.html",
+        "index.html",
+        "search.html",
+        "search-index.json",
+        "assets/site.css",
+    ] {
+        site.text(path, "payload").unwrap();
+    }
+    f.vault.root.write("图 A.png", [11_u8, 12]).unwrap();
+    site.images(&f.vault, vec!["图 A.png".into()]).unwrap();
+    let mut zip = zip::ZipArchive::new(site.finish().unwrap()).unwrap();
+    assert_eq!(zip.len(), 6);
+    assert_eq!(zip.by_name("notes/图 A.png").unwrap().size(), 2);
 }
 
 #[test]
@@ -442,6 +899,77 @@ fn daily_note_and_batch_reads_are_version_aware() {
 }
 
 #[test]
+fn shared_folder_moves_require_a_new_name_and_verified_bytes() {
+    let f = Fixture::new();
+    let root = &f.vault.root;
+    root.create_dir("sub").unwrap();
+    let dest = root.open_dir("sub").unwrap();
+    let source = "移动样本.md";
+    f.save(source, "Chinese 中文\r\n", None).unwrap();
+    let meta = root.symlink_metadata(source).unwrap();
+    dest.write("keep.md", "existing").unwrap();
+    assert_eq!(
+        files::move_exclusive(root, source, &dest, "keep.md", &meta, || {}),
+        Err("exists")
+    );
+    assert_eq!(dest.read("keep.md").unwrap(), b"existing");
+    files::move_exclusive(root, source, &dest, "new.md", &meta, || {}).unwrap();
+    assert!(!root.exists(source));
+    assert_eq!(dest.read("new.md").unwrap(), "Chinese 中文\r\n".as_bytes());
+    assert_eq!(dest.entries().unwrap().count(), 2);
+}
+
+#[test]
+fn shared_folder_move_preserves_concurrent_edits_on_either_side() {
+    for change_source in [true, false] {
+        let f = Fixture::new();
+        let root = &f.vault.root;
+        f.save("a.md", "first", None).unwrap();
+        let meta = root.symlink_metadata("a.md").unwrap();
+        assert_eq!(
+            files::move_exclusive(root, "a.md", root, "b.md", &meta, || {
+                root.write(if change_source { "a.md" } else { "b.md" }, "other")
+                    .unwrap();
+            }),
+            Err("conflict")
+        );
+        assert_eq!(
+            root.read("a.md").unwrap(),
+            if change_source { b"other" } else { b"first" }
+        );
+        assert_eq!(
+            root.read("b.md").unwrap(),
+            if change_source { b"first" } else { b"other" }
+        );
+    }
+}
+
+#[test]
+fn directory_reservation_never_replaces_an_existing_or_populated_folder() {
+    let f = Fixture::new();
+    let root = &f.vault.root;
+    root.create_dir("a").unwrap();
+    root.create_dir("b").unwrap();
+    root.write("a/test.md", "original").unwrap();
+    let meta = root.symlink_metadata("a").unwrap();
+    assert_eq!(
+        files::move_exclusive(root, "a", root, "b", &meta, || {}),
+        Err("exists")
+    );
+    assert!(files::move_exclusive(root, "a", root, "c", &meta, || {
+        root.write("c/other.md", "other").unwrap();
+    })
+    .is_err());
+    assert_eq!(root.read("c/other.md").unwrap(), b"other");
+    assert_eq!(root.read("a/test.md").unwrap(), b"original");
+    #[cfg(unix)]
+    {
+        files::move_exclusive(root, "a", root, "d", &meta, || {}).unwrap();
+        assert_eq!(root.read("d/test.md").unwrap(), b"original");
+    }
+}
+
+#[test]
 fn canvas_versions_and_safe_moves() {
     let f = Fixture::new();
     let path = "例子/一.canvas";
@@ -471,6 +999,71 @@ fn canvas_versions_and_safe_moves() {
         .unwrap();
     assert!(f.vault.root.exists("笔记/一.canvas"));
     assert_eq!(f.vault.read("keep.md").unwrap().text, "safe");
+}
+
+#[test]
+fn vault_trash_restores_exactly_one_entry_and_never_overwrites() {
+    let f = Fixture::new();
+    let request = |r| f.request(r);
+    let list = || request(json!({"action":"listTrash"})).unwrap();
+    assert_eq!(list(), json!([]));
+    let path = "work/notes/一.md";
+    f.vault.make_dir("work/notes").unwrap();
+    f.save(path, "recover me", None).unwrap();
+    request(json!({"action":"trash","path":path})).unwrap();
+    let mut item = list()[0].clone();
+    assert_eq!(item["path"], path);
+    assert_eq!(item["folder"], false);
+    item["action"] = json!("restoreTrash");
+    let mut forged = item.clone();
+    forged["id"] = json!("../work");
+    assert_eq!(request(forged), Err("escape"));
+    for key in ["path", "stamp"] {
+        let mut forged = item.clone();
+        forged[key] = json!("other.md");
+        assert_eq!(request(forged), Err("conflict"));
+    }
+    f.save(path, "other", None).unwrap();
+    assert_eq!(request(item.clone()), Err("exists"));
+    assert_eq!(f.vault.read(path).unwrap().text, "other");
+    f.vault
+        .root
+        .rename(path, &f.vault.root, "other.md")
+        .unwrap();
+    f.vault.root.remove_dir("work/notes").unwrap();
+    request(item).unwrap();
+    assert_eq!(f.vault.read(path).unwrap().text, "recover me");
+    assert_eq!(list(), json!([]));
+    assert_eq!(f.vault.read("other.md").unwrap().text, "other");
+}
+
+#[test]
+fn vault_trash_treats_a_folder_as_one_item_and_leaves_unrelated_entries_alone() {
+    let f = Fixture::new();
+    let root = &f.vault.root;
+    f.vault.make_dir("nested/project/empty").unwrap();
+    f.save("nested/project/原稿.md", "folder contents", None)
+        .unwrap();
+    assert_eq!(
+        f.request(json!({"action":"trash","path":"nested/project"})),
+        Err("escape")
+    );
+    f.request(json!({"action":"trash","path":"nested/project","folder":true}))
+        .unwrap();
+    root.write(".trash/other.md", "unrelated").unwrap();
+    let items = f.request(json!({"action":"listTrash"})).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    let mut item = items[0].clone();
+    assert_eq!(item["folder"], true);
+    assert_eq!(item["path"], "nested/project");
+    item["action"] = json!("restoreTrash");
+    f.request(item).unwrap();
+    assert!(root.exists("nested/project/empty"));
+    assert_eq!(
+        f.vault.read("nested/project/原稿.md").unwrap().text,
+        "folder contents"
+    );
+    assert_eq!(root.read(".trash/other.md").unwrap(), b"unrelated");
 }
 
 #[test]

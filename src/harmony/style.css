@@ -2,7 +2,7 @@
    icons, settings and color variables all come from the desktop app. */
 html[data-tauri-platform=harmony] .win-btns,
 .nl-drag-corner, #oh-phone, #oh-library, #oh-shade, #oh-tools:empty,
-#app .toolbar [hidden], .panel:has(> #plugins),
+#app .toolbar [hidden], html[data-device=preview] .panel:has(> #plugins),
 html[data-device=preview] .panel:has(> #git),
 html[data-device=preview] #nl-menubar [data-group=git] { display: none !important; }
 #app .toolbar { padding: 7px 12px; }
@@ -18,12 +18,68 @@ html[data-device=preview] #nl-menubar [data-group=git] { display: none !importan
 #app .inspector { max-width: 29vw; }
 #app .filename { text-overflow: ellipsis; }
 #app .toolbar .side-corner { flex: none; }
+.oh-context { display: grid; gap: 8px; padding: 12px; margin: 12px 0; min-width: 0; color: var(--fg); border: 1px solid var(--border); border-radius: 8px; }
+.oh-context label { display: flex; gap: 8px; align-items: center; cursor: pointer; font-size: 14px; }
+.oh-context label:has(input:disabled) { opacity: .68; cursor: default; }
+.nl-ap:has(.oh-context) .nl-ap-label { flex: 0 0 26%; overflow-wrap: anywhere; }
+.nl-ap:has(.oh-context) .nl-ap-body { overscroll-behavior: contain; }
+.nl-ap:has(.oh-context) .nl-ap-hint, .oh-context p, .ai-empty { color: color-mix(in srgb, var(--fg) 66%, var(--bg-panel)); }
+.oh-clear-key { flex: none; }
+.oh-context input { width: 16px; height: 16px; accent-color: var(--accent); }
+.oh-context p { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 0; }
 #harmony-start-error { position: fixed; z-index: 10000; padding: 1em; bottom: 12px; left: 12px; right: 12px; color: var(--fg); background: var(--bg-panel); border: 1px solid var(--accent); border-radius: 8px; }
 dialog.oh-question { margin: auto; width: min(420px, 90vw); padding: 20px; background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border); border-radius: 12px; }
 dialog.oh-question::backdrop { background: #0007; }
 dialog.oh-question p { overflow-wrap: anywhere; white-space: pre-wrap; }
 dialog.oh-question .nl-prompt-row { flex-wrap: wrap; }
+#filetree :is(.tree-file, summary), #oh-library { user-select: none; -webkit-user-select: none; }
+#oh-trash { flex: none; display: grid; place-items: center; height: 26px; width: 28px; border: none; background: none; color: var(--muted); cursor: pointer; }
+#oh-trash:hover, #oh-trash:focus-visible { color: var(--accent); }
+#oh-location:not([hidden]) {
+  display: flex; align-items: center; gap: 4px; flex: none; margin: 0 0 8px;
+  padding: 5px 6px 5px 10px; color: var(--fg); background: var(--hover); border-radius: 6px;
+}
+#oh-location:has(+ .filetree.hidden) { display: none; }
+#oh-location bdi { flex: 1; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; max-height: 6em; overflow: auto; user-select: text; }
+#oh-location button { border: 0; background: transparent; color: var(--muted); min-height: 28px; width: 28px; cursor: pointer; }
+#oh-location button:hover, #oh-location button:focus-visible { color: var(--accent); }
+#filetree .oh-located { outline: 1px solid var(--accent); outline-offset: -1px; border-radius: 4px; background: var(--hover); }
+html[data-form-factor=phone] #oh-location button { min-height: 40px; width: 40px; }
+#oh-trash-list { width: min(520px, 92vw); max-height: calc(var(--oh-viewport, 100dvh) - 32px); box-sizing: border-box; }
+#oh-trash-list[open] { display: flex; flex-direction: column; gap: 12px; }
+#oh-trash-list :is(h2,p) { margin: 0; }
+#oh-trash-list :is(p,small) { color: var(--muted); font-size: 13px; }
+#oh-trash-list > button { align-self: flex-end; }
+.oh-trash-items { overflow-y: auto; overscroll-behavior: contain; }
+.oh-trash-items > div { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border); padding: 12px 0; }
+.oh-trash-items span:nth-child(2) { overflow-wrap: anywhere; flex: 1; }
+.oh-trash-items small { display: block; margin-top: 4px; }
+html[data-form-factor=phone] #oh-trash, html[data-form-factor=phone] #oh-trash-list button { min-width: 38px; min-height: 38px; }
 html[data-access-lost] :is(#filetree,#search-results,#backlinks,#outgoing,#snapshots) { visibility: hidden; }
+html[data-access-lost] :is(#git,#plugins,#outline,#tags,#tags-global,#tags-global-docs) { visibility: hidden; }
+.oh-plugin-consent { width: min(640px, 94vw); }
+.oh-plugin-body { overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; }
+.oh-plugin-body summary { cursor: pointer; color: var(--accent); }
+.oh-plugin-body pre { white-space: pre-wrap; background: var(--bg-panel); padding: 10px; border-radius: 6px; }
+#plugins .plugin-status.err { white-space: normal; overflow-wrap: anywhere; }
+#plugins .plugin-cmds { padding-left: 0; }
+#plugins .plugin-cmd { white-space: normal; overflow-wrap: anywhere; min-height: 28px; }
+html[data-form-factor=phone] :is(#plugins, .oh-plugin-consent) button { min-height: 38px; }
+#oh-reconnect {
+  display: none;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  padding: 8px 14px;
+  min-height: 40px;
+  text-align: center;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+html[data-access-lost] #oh-reconnect { display: block; }
 @media (min-width: 1130px) {
   #btn-tools { display: none; }
 }
@@ -34,7 +90,7 @@ html[data-access-lost] :is(#filetree,#search-results,#backlinks,#outgoing,#snaps
   #app .editor { padding-right: 22px; }
 }
 html[data-form-factor=phone] { --oh-bar: 48px; }
-html[data-form-factor=phone] #app {
+#app {
   position: fixed;
   top: var(--oh-top, 0);
   left: 0;
@@ -44,7 +100,8 @@ html[data-form-factor=phone] #app {
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
 }
 html[data-form-factor=phone] #app .toolbar { gap: 0; padding: 2px 6px; min-width: 0; flex-wrap: nowrap; }
-html[data-form-factor=phone] #app :is(#docstats,#filename,#oh-brand,.nl-gutter,.nl-resizer,.nl-pane-strip-btns,.nl-outline-rail),
+html[data-form-factor=phone] #app :is(#docstats,#filename,#oh-brand,.nl-gutter,.nl-resizer,.nl-pane-strip-btns,.nl-rail),
+#editor-pane:has(.nl-pane.focused #canvas-mount:not(.hidden)) .nl-rail,
 html[data-form-factor=phone] #nl-menubar button:not([data-group=file]) { display: none !important; }
 html[data-form-factor=phone] #app .toolbar button { min-width: 36px; min-height: 40px; padding: 6px; flex: none; }
 html[data-form-factor=phone] #app .toolbar button .nl-ico { width: 17px; height: 17px; }
@@ -55,14 +112,17 @@ html[data-form-factor=phone] #app .toolbar .side-corner-btn[aria-expanded=true] 
 html[data-form-factor=phone] #app .toolbar .side-corner-btn[data-tab=outline] { display: none; }
 html[data-form-factor=phone] #app #note-warning:not([hidden]) {
   position: absolute;
-  z-index: 9;
-  right: 8px;
+  z-index: 24;
+  left: 8px;
+  margin: 0;
   bottom: 12px;
   background: var(--bg-panel);
   color: var(--accent);
   border: 1px solid var(--accent);
   border-radius: 9px;
-  max-width: 90vw;
+  max-width: calc(100% - 20px);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 html[data-form-factor=phone] #app :is(.sidebar,.inspector) {
   display: none !important;
@@ -82,14 +142,169 @@ html[data-form-factor=phone]:is([data-drawer=inspector],[data-drawer=ai]) #app #
 html[data-form-factor=phone][data-drawer=inspector] #ai-panel,
 html[data-form-factor=phone][data-drawer=ai] #insp-body { display: none !important; }
 html[data-form-factor=phone][data-drawer=ai] #app #ai-panel { flex: 1; border-top: 0; }
+html[data-form-factor=phone][data-drawer=ai] #app #inspector { width: 100%; }
+html[data-form-factor=phone] :is(.ai-icon-btn, .ai-send, .nl-ap .nl-ks-btn) { min-width: 36px; min-height: 36px; }
+:is(.nl-prompt-overlay, .nl-docx-overlay, .nl-daily-overlay) {
+  top: var(--oh-top, 0px);
+  bottom: auto;
+  height: var(--oh-viewport, 100dvh);
+  box-sizing: border-box;
+}
+.nl-prompt-overlay { padding: 8px; }
+.nl-prompt-overlay .nl-prompt { max-height: 100%; overflow-y: auto; overscroll-behavior: contain; }
+/* Floating PC keyboards can cover the lower half without a resize or a
+   system inset. Keep short filename prompts in the upper part throughout
+   the interaction, including the pointer-down that blurs their input. */
+.nl-prompt-overlay:has(> .nl-prompt > .nl-prompt-input) {
+  align-items: flex-start;
+  padding-top: clamp(8px, calc((var(--oh-viewport, 100dvh) - 180px) * .22), 16vh);
+}
+dialog.oh-question, dialog.nl-note-dialog {
+  top: var(--oh-top, 0px);
+  bottom: max(0px, calc(100% - var(--oh-top, 0px) - var(--oh-viewport, 100dvh)));
+  max-height: calc(var(--oh-viewport, 100dvh) - 24px);
+  box-sizing: border-box;
+}
+dialog.oh-question:has(form) {
+  margin-top: clamp(8px, calc((var(--oh-viewport, 100dvh) - 180px) * .22), 16vh);
+}
+dialog.oh-question form { display: flex; flex-direction: column; gap: 12px; }
+dialog.oh-question form h2 { margin: 0; overflow-wrap: anywhere; }
+dialog.oh-external {
+  width: min(760px, 94vw);
+  height: min(740px, calc(var(--oh-viewport, 100dvh) - 32px));
+  color: var(--fg);
+}
+.oh-external-head { display: flex; align-items: center; gap: 12px; justify-content: space-between; }
+.oh-external-head strong, .oh-external-target { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oh-external-head span, .oh-external-target { color: var(--muted); font-size: 13px; }
+.oh-external-head span { flex: none; }
+.oh-external-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 20px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  border-block: 1px solid var(--border);
+}
+.oh-external-body h1 { font-size: 1.75em; }
+.oh-preview-hint { color: var(--accent); font-size: 14px; }
+.oh-skill strong, .oh-skill-notice { overflow-wrap: anywhere; }
+.oh-skill-notice { white-space: pre-line; font-size: 13px; max-height: 28%; overflow-y: auto; }
+.oh-skill pre { white-space: pre-wrap; margin: 0; padding-block: 12px; }
+.oh-skill .nl-note-actions { flex-wrap: wrap; }
+#ai-panel .ai-composer-bar { gap: 4px; }
+#ai-panel .ai-model-pill { min-width: 0; }
+#ai-panel .ai-skill-chips { max-height: 88px; overflow-y: auto; }
+.oh-external-body :is(pre,.oh-external-card) { white-space: pre-wrap; }
+.oh-external-card { padding: 16px; border: 1px solid var(--border); border-radius: 8px; margin: 12px 0; }
+#oh-clip-inbox:not([hidden]) {
+  flex: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  background: var(--bg-panel);
+  padding: 8px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+dialog.oh-clip[open] {
+  color: var(--fg);
+  width: min(680px, 94vw);
+  height: min(636px, calc(var(--oh-viewport, 100dvh) - 32px));
+  gap: 12px;
+  overflow: hidden;
+}
+.oh-clip header, .oh-clip footer, .oh-clip-attachment:not([hidden]), .oh-clip-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+.oh-clip header strong { flex: none; font-size: 16px; }
+.oh-clip header .nl-ico, .oh-clip-target, .oh-clip-status { color: var(--accent); }
+.oh-clip-vault { font-size: 13px; margin-left: auto; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.oh-clip-form:not([hidden]), .oh-clip-preview:not([hidden]) {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
+}
+.oh-clip-form:not([hidden]) { display: flex; flex-direction: column; gap: 12px; }
+.oh-clip-fields { display: grid; flex: 1 0 auto; grid-template-columns: 1fr 1fr; grid-template-rows: auto auto 1fr auto auto; gap: 10px 14px; }
+.oh-clip-fields label { display: grid; gap: 5px; min-width: 0; }
+.oh-clip-fields label > span { font-size: 12px; color: color-mix(in srgb, var(--fg) 76%, var(--bg)); }
+.oh-clip-fields label :is(input,select) { min-width: 0; font-family: inherit; color: var(--fg); }
+.oh-clip-fields option { background: var(--bg); }
+.oh-clip-fields :is(.oh-clip-title,.oh-clip-url) { grid-column: 1/-1; }
+.oh-clip textarea.nl-prompt-input { grid-column: 1/-1; min-height: 100px; resize: none; font: inherit; font-size: 14px; line-height: 1.6; }
+.oh-clip-bar { justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.oh-clip-bar button { flex: none; }
+.oh-clip-article { padding: 0 10px; line-height: 1.7; overflow-wrap: anywhere; }
+.oh-clip-article h1 { font-size: 1.65em; }
+.oh-clip-article img { max-height: 260px; max-width: 100%; border-radius: 6px; object-fit: contain; }
+.oh-clip-article blockquote { border-left: 3px solid var(--accent); margin-left: 0; padding-left: 14px; }
+.oh-clip-article table { border-collapse: collapse; }
+.oh-clip-article :is(td,th) { padding: 4px 8px; border: 1px solid var(--border); }
+.oh-clip-link { color: var(--accent); }
+.oh-clip-attachment img { max-height: 60px; max-width: 54%; object-fit: contain; }
+.oh-clip-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.6; margin: 10px 0 0; }
+.oh-clip-status:empty { display: none; }
+.oh-clip-target, .oh-clip-status { font-size: 13px; overflow-wrap: anywhere; }
+.oh-clip-status { max-height: 20%; overflow-y: auto; }
+.oh-clip-target { min-width: 0; }
+.oh-clip footer { justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
+.oh-clip footer button:first-child { margin-right: auto; }
+.oh-clip-settings .nl-ap-body { overscroll-behavior: contain; min-height: 0; }
+.oh-clip-settings .nl-ap-select { max-width: 60%; }
+.oh-clip-settings input[type=checkbox] { accent-color: var(--accent); width: 18px; height: 18px; }
+html[data-form-factor=phone] dialog.oh-clip[open] { padding: 12px; gap: 8px; }
+html[data-form-factor=phone] .oh-clip .nl-prompt-input { min-height: 40px; font-size: 16px; }
+html[data-form-factor=phone] .oh-clip textarea.nl-prompt-input { min-height: 112px; }
+html[data-form-factor=phone] :is(.oh-clip, .oh-clip-settings) button { min-height: 38px; padding-inline: 9px; }
+html[data-form-factor=phone] .oh-clip-settings .nl-ap-label { flex: 1 0 100%; }
+html[data-form-factor=phone] .oh-clip-settings .nl-ap-row:has(input[type=checkbox]) .nl-ap-label { flex: 1; }
+html[data-form-factor=phone] .oh-clip-settings .nl-ap-select { max-width: 100%; min-height: 38px; }
+@media (max-width: 420px) {
+  .oh-clip-fields { gap: 10px 8px; }
+  .oh-clip-fields label :is(input,select) { padding-inline: 6px; }
+  .oh-clip footer button { max-width: 46%; overflow-wrap: anywhere; }
+}
+.oh-external-body table { border-collapse: collapse; }
+.oh-external-body :is(th,td) { border: 1px solid var(--border); padding: 4px 8px; }
+html[data-form-factor=phone] .oh-external-body { padding-inline: 4px; }
+html[data-form-factor=phone] .oh-external .nl-prompt-btn { min-height: 38px; }
+.nl-ap:has(.oh-context) .nl-ap-body { max-height: min(62vh, max(90px, calc(var(--oh-viewport, 100dvh) - 136px))); }
+.nl-docx-overlay .nl-docx { max-height: calc(100% - 12px); overflow-y: auto; }
+.nl-docx-overlay { container: word-review / size; }
+.nl-daily-overlay { padding-block: min(8vh, 5%) min(4vh, 3%); }
+.nl-daily-overlay .nl-daily { max-height: 100%; }
+.nl-daily .nl-daily-ta { min-height: min(42vh, max(60px, calc(var(--oh-viewport,100dvh) - 160px))); }
+html[data-form-factor=phone] .nl-ap { width: 100%; padding: 12px; }
+html[data-form-factor=phone] .nl-ap-row { flex-wrap: wrap; gap: 6px; }
+html[data-form-factor=phone] .nl-ap-text { min-width: 0; min-height: 38px; font-size: 16px; }
+html[data-form-factor=phone] .nl-ap-hint { overflow-wrap: anywhere; }
+html[data-form-factor=phone] .nl-ap:has(.oh-context) .nl-ap-label { flex-basis: 100%; }
+html[data-form-factor=phone] .nl-ap:has(.oh-context) .nl-ap-select { max-width: 100%; }
+html[data-form-factor=phone] .oh-context label { min-height: 36px; }
+html[data-form-factor=phone] .ai-input { font-size: 16px; }
 html[data-form-factor=phone][data-drawer] #app #oh-shade { display: block !important; position: absolute; inset: 0; z-index: 40; background: #0006; }
-html[data-form-factor=phone] #app #oh-library { display: flex !important; align-items: center; margin: 0 0 9px; }
+html[data-form-factor=phone] #app #oh-library,
+#app #oh-library[data-temporary] { display: flex !important; align-items: center; gap: 4px; margin: 0 0 9px; }
+#oh-library small { padding: 2px 5px; border: 1px solid var(--border); border-radius: 5px; font-size: 11px; color: var(--accent); }
+html[data-form-factor=pc] #oh-library #oh-create { display: none; }
+html[data-form-factor=pc] #oh-library #oh-open { width: 28px; height: 28px; }
 #oh-library span { flex: 1; font-weight: bold; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 #oh-library button { width: 42px; height: 40px; background: transparent; border: 0; color: var(--fg); }
 #oh-library .nl-ico { width: 18px; height: 18px; }
 html[data-form-factor=phone] #app :is(.side-tab,.tree-file,.outline-item,.search-input) { min-height: 38px; font-size: 15px; }
 html[data-form-factor=phone] #app .tree-file { display: flex; align-items: center; }
-html[data-form-factor=phone] #app .nl-pane-strip { height: 38px; }
+html[data-form-factor=phone] #app .nl-pane-strip { flex: none; height: 38px; }
+html[data-form-factor=phone] #app .nl-pane-strip:not(.tabbar-hidden, .hidden) + .nl-fmt-bar { top: 38px; }
 html[data-form-factor=phone] #app .tab { font-size: 14px; height: 37px; min-width: 0; max-width: 75vw; }
 html[data-form-factor=phone] #app .tab-x { width: 28px; height: 30px; }
 html[data-form-factor=phone] #app .nl-fmt-bar { overflow-x: auto; min-height: 36px; }
@@ -97,6 +312,39 @@ html[data-form-factor=phone] #app .nl-fmt-bar button { width: 38px; height: 34px
 html[data-form-factor=phone] #app .nl-split { display: contents; }
 html[data-form-factor=phone] #app .nl-split .nl-pane:not(.focused) { display: none; }
 html[data-form-factor=phone] #app .nl-pane { flex: 1 1 auto !important; width: 100% !important; }
+/* Keep the board in the remaining pane space, below any visible tab strip. */
+.nl-pane-body:has(> #canvas-mount:not(.hidden)) { flex: 1; min-height: 0; position: relative; }
+#canvas-mount .cv-toolbar { gap: 4px; padding: 5px 8px; }
+#canvas-mount .cv-toolbar button:not(.cv-swatch) { padding-inline: 7px; white-space: nowrap; }
+#canvas-mount .cv-toolbar .cv-swatch { padding: 0; }
+#canvas-mount .cv-edit { overscroll-behavior: contain; }
+html[data-form-factor=phone] #canvas-mount .cv-toolbar {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  scrollbar-width: none;
+}
+html[data-form-factor=phone] .cv-toolbar::-webkit-scrollbar { height: 0; }
+html[data-form-factor=phone] .cv-toolbar > * { flex: none; }
+html[data-form-factor=phone] .cv-toolbar button:not(.cv-swatch) { min-width: 36px; min-height: 36px; }
+html[data-form-factor=phone] .cv-toolbar .cv-swatch { width: 28px; height: 28px; }
+html[data-form-factor=phone] .cv-toolbar .cv-hint {
+  position: absolute;
+  z-index: 3;
+  inset: 56px 12px auto;
+  pointer-events: none;
+  white-space: normal;
+  text-align: center;
+  background: var(--bg-panel);
+  border-radius: 6px;
+}
+html[data-form-factor=phone] .cv-minimap { width: 108px; height: 72px; bottom: 8px; right: 8px; }
+html[data-form-factor=phone] .cv-edit { font-size: 16px; }
+html[data-form-factor=phone] .cv-surface:has(.cv-edit) .cv-minimap { visibility: hidden; }
+@media (max-height: 420px) {
+  html[data-form-factor=phone] .cv-minimap { width: 72px; height: 48px; }
+}
 html[data-form-factor=phone] #app .editor { padding: 24px 18px 84px; }
 html[data-form-factor=phone] #app .editor.nl-has-gutter { padding-left: 32px; }
 html[data-form-factor=phone] #app .nl-ln-gutter { width: 28px; }
@@ -112,6 +360,75 @@ html[data-form-factor=phone] :is(.nl-prompt,.nl-note-dialog,.nl-palette,.nl-menu
   overflow-y: auto;
 }
 html[data-form-factor=phone] .nl-prompt-row { flex-wrap: wrap; }
+html[data-form-factor=phone] .nl-daily-overlay { padding: 10px; }
+html[data-form-factor=phone] .nl-daily { height: 100%; max-height: 100%; }
+html[data-form-factor=phone] .nl-daily-head { flex-wrap: wrap; padding: 4px 10px; gap: 4px; }
+html[data-form-factor=phone] .nl-daily-head button { min-height: 38px; min-width: 38px; }
+html[data-form-factor=phone] .nl-daily-ta { min-height: 0; flex: 1; font-size: 16px; }
+.nl-docx-switch { display: none; }
+html[data-form-factor=phone] .nl-docx {
+  width: calc(100vw - 12px);
+  height: calc(100% - 12px);
+  padding: 10px;
+  gap: 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+html[data-form-factor=phone] .nl-docx-head { gap: 6px; }
+html[data-form-factor=phone] .nl-docx-namerow { flex: 1 1 220px; min-width: 0; }
+html[data-form-factor=phone] .nl-docx-name { font-size: 16px; flex: 1; width: 0; min-width: 0; }
+html[data-form-factor=phone] .nl-docx-warn { flex: none; max-height: min(14vh, 80px); }
+html[data-form-factor=phone] .nl-docx-switch { display: flex; gap: 4px; }
+html[data-form-factor=phone] .nl-docx-switch button {
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  min-height: 36px;
+  flex: 1;
+  font-size: 12px;
+}
+html[data-form-factor=phone] .nl-docx-switch [aria-pressed=true] {
+  color: var(--fg);
+  border-color: var(--accent);
+  background: var(--hover);
+}
+html[data-form-factor=phone] .nl-docx-body { min-height: 100px; }
+html[data-form-factor=phone] .nl-docx :is(.nl-docx-pane-h, [data-pane=preview] .nl-docx-src, [data-pane=source] .nl-docx-preview) { display: none; }
+html[data-form-factor=phone] .nl-docx-render { padding: 6px 12px; overflow-wrap: anywhere; }
+html[data-form-factor=phone] .nl-docx-btn { flex: 1; min-height: 38px; padding: 4px 6px; }
+@container word-review (max-height: 375px) {
+  html[data-form-factor=phone] .nl-docx { padding: 6px 8px; gap: 5px; }
+  html[data-form-factor=phone] .nl-docx-body { min-height: 52px; }
+  html[data-form-factor=phone] .nl-docx-head { gap: 3px 6px; }
+  html[data-form-factor=phone] .nl-docx-warn { max-height: 24px; padding: 2px 6px; }
+  html[data-form-factor=phone] .nl-docx-row { flex: none; position: sticky; bottom: 0; background: var(--bg); }
+}
+html[data-form-factor=phone] .cv-menu.nl-menu-pop {
+  width: min(340px, calc(100vw - 20px));
+  max-height: calc(var(--oh-viewport, 100dvh) - 60px);
+  top: calc(var(--oh-top, 0px) + 48px) !important;
+  left: 50% !important;
+  transform: translateX(-50%);
+  z-index: 60;
+  overscroll-behavior: contain;
+}
+html[data-form-factor=phone] .nl-menu-pop:has(> [aria-expanded=true]) { visibility: hidden; }
+html[data-form-factor=phone] .cv-menu .cv-menu-item {
+  flex: none;
+  min-height: 40px;
+  font-size: 14px;
+  touch-action: manipulation;
+}
+html[data-form-factor=phone] .nl-menu-pop .cv-menu-label { white-space: normal; overflow-wrap: anywhere; }
+html[data-form-factor=phone] .cv-menu .nl-menu-back {
+  background: var(--bg-panel);
+  color: var(--accent);
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
 @media (max-width: 367px) {
   html[data-form-factor=phone] #app .toolbar button { min-width: 33px; padding: 4px; }
   html[data-form-factor=phone] #app #oh-commands { display: none; }
@@ -119,4 +436,17 @@ html[data-form-factor=phone] .nl-prompt-row { flex-wrap: wrap; }
 @media (max-height: 480px) {
   html[data-form-factor=phone] #app .toolbar button { min-height: 32px; }
   html[data-form-factor=phone] #app .editor { padding-top: 14px; }
+}
+
+html[data-form-factor=phone] .nl-print-opt { display: flex; align-items: center; min-height: 38px; }
+html[data-form-factor=phone] .nl-print-opt input { width: 17px; height: 17px; }
+.oh-printing .nl-prompt { width: auto; min-width: 160px; text-align: center; }
+.oh-printing .nl-prompt-btn { margin-top: 12px; min-height: 38px; }
+@media print {
+  /* The shared print rules hide every non-app child. Print only the
+     detached page layout and keep drawers, notes and prompts off paper. */
+  html, body[data-paged-print] { margin: 0 !important; padding: 0 !important; overflow: visible !important; height: auto !important; }
+  body[data-paged-print] > #print-root { background: white; color: #202124; }
+  #print-root .oh-print-board { margin: 12mm auto 0; background: white; }
+  #print-root :is(.nl-fold-toggle, .nl-ln-gutter, .nl-block-actions, .nl-code-lang) { display: none !important; }
 }

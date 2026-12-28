@@ -85,15 +85,39 @@ export function createSettingsStore(normalizers = {}) {
     return doc
   }
 
-  function update(patch) {
+  function notify(patch) {
     doc = { ...doc, ...(isRecord(patch) ? patch : {}) }
     for (const fn of [...listeners]) {
       try { fn(doc) } catch (e) { console.warn('[settings] 订阅方处理失败', e) }
     }
+  }
+
+  function update(patch) {
+    notify(patch)
     clearTimeout(timer)
     if (hasTauri()) timer = setTimeout(flush, DEBOUNCE_MS)
     else flush()
     return doc
+  }
+
+  // For a mutually dependent set of sections (e.g. a secure credential
+  // reference and its consent), publish only after the entire patch commits.
+  // Updates to other sections while I/O is pending remain in the normal queue.
+  async function commitSections(patch) {
+    const next = snapshot(patch)
+    const changes = Object.entries(next).map(([key, value]) => ({ path: [key], value }))
+    if (!changes.length) return true
+    if (!await flush()) return false
+    if (inFlight) return commitSections(next)
+    const write = async () => {
+      if (hasTauri()) await patchSettingsJson(changes)
+      else applyLs(changes)
+      saved = { ...saved, ...next }
+      notify(snapshot(next))
+      return true
+    }
+    inFlight = write().catch(failure).finally(() => { inFlight = null })
+    return inFlight
   }
 
   function failure(error) {
@@ -139,5 +163,5 @@ export function createSettingsStore(normalizers = {}) {
   }
 
   const hasPendingChanges = () => !!inFlight || timer !== null || !!lastError
-  return { load, get: () => doc, update, flush, onChange, hasPendingChanges, getLastError: () => lastError }
+  return { load, get: () => doc, update, flush, commitSections, onChange, hasPendingChanges, getLastError: () => lastError }
 }

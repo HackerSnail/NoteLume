@@ -7,7 +7,7 @@
 //  · 光标不在区域内 → 成员节点隐藏（.nl-qd-source），区域尾挂快照 widget：
 //    区域源码经 evalQd（Rust qd_eval）展开，展开文本本地 markdown-it 渲染；诊断出灰字条。
 //  · 光标进入区域 → 源码可见可编辑，摘快照；Esc / 点别处回快照态。
-//  · 缓存键 = 区域源码：源码不变不重求值。features.quarkdown 关闭时不挂装饰（标准模式）。
+//  · 快照按文档和授权代次隔离。features.quarkdown 关闭时不挂装饰（标准模式）。
 //  · 导出（site / slides / 单篇 HTML）在渲染前对整篇调 evalQd 展开，不经此插件。
 
 import { Plugin, PluginKey, TextSelection } from 'prosemirror-state'
@@ -90,8 +90,10 @@ function serializeList(list) {
 
 const qdKey = new PluginKey('nl-qd')
 
-// 区域源码 → 渲染后的快照 HTML（含诊断条），跨区域共享
+// Identical .read or .include instructions may resolve to different data in
+// each pane. Refreshing permission must also invalidate existing widgets.
 const snapshotCache = new Map()
+let revision = 0
 
 function renderSnapshotHtml(expanded, diagnostics) {
   let html = snapshotMd.render(expanded)
@@ -115,14 +117,16 @@ function regionAt(regions, doc, sel) {
   return regions.findIndex((r) => pos >= r.from && pos < r.to)
 }
 
-function buildQdDecos(doc, getFeatures, evalQd, editingIdx) {
+function buildQdDecos(doc, getFeatures, evalQd, editingIdx, getScope) {
   const flags = getFeatures ? getFeatures() : null
   if (flags && flags.quarkdown === false) return DecorationSet.empty
   const regions = collectQdRegions(doc)
+  const scope = getScope?.() || ''
   const decos = []
   regions.forEach((region, idx) => {
     // 成员节点全部隐藏（快照态）；编辑态全部可见
     if (idx !== editingIdx) {
+      const key = JSON.stringify([revision, scope, region.source])
       doc.nodesBetween(region.from, region.to, (n, p) => {
         if (n.isTextblock || n.type.name === 'code_block') {
           decos.push(Decoration.node(p, p + n.nodeSize, { class: 'nl-qd-source' }))
@@ -130,9 +134,9 @@ function buildQdDecos(doc, getFeatures, evalQd, editingIdx) {
         return false
       })
       decos.push(
-        Decoration.widget(region.to, (view, getPos) => makeSnapshotWidget(region, view, getPos, evalQd, idx), {
+        Decoration.widget(region.to, (view, getPos) => makeSnapshotWidget(region, view, getPos, evalQd, key), {
           side: 1,
-          key: 'nlqd:' + region.source,
+          key: 'nlqd:' + key,
           stopEvent: () => true,
         }),
       )
@@ -144,7 +148,7 @@ function buildQdDecos(doc, getFeatures, evalQd, editingIdx) {
 }
 
 /** 快照 widget：先占位，异步求值回来后原位填充（过期回写用 document.contains 挡掉） */
-function makeSnapshotWidget(region, view, getPos, evalQd, idx) {
+function makeSnapshotWidget(region, view, getPos, evalQd, key) {
   const wrap = document.createElement('div')
   wrap.className = 'nl-qd'
   wrap.setAttribute('contenteditable', 'false')
@@ -160,18 +164,23 @@ function makeSnapshotWidget(region, view, getPos, evalQd, idx) {
     view.dispatch(tr.scrollIntoView())
     view.focus()
   })
-  const cached = snapshotCache.get(region.source)
+  const cached = snapshotCache.get(key)
   if (cached != null) {
     wrap.innerHTML = cached
     return wrap
   }
   wrap.textContent = t('qd.evaling')
+  const started = revision
   Promise.resolve()
-    .then(() => evalQd(region.source))
+    .then(() => started === revision && document.contains(wrap) ? evalQd(region.source) : null)
     .then((res) => {
+      if (!res || started !== revision || !document.contains(wrap)) return
       const html = renderSnapshotHtml(res.expanded, res.diagnostics)
-      snapshotCache.set(region.source, html)
-      if (document.contains(wrap)) wrap.innerHTML = html
+      if (html.length < 128 * 1024) {
+        if (snapshotCache.size >= 128) snapshotCache.delete(snapshotCache.keys().next().value)
+        snapshotCache.set(key, html)
+      }
+      wrap.innerHTML = html
     })
     .catch((err) => {
       if (document.contains(wrap)) {
@@ -189,13 +198,13 @@ function editingRegionIndex(doc, sel, regions) {
   return regions.findIndex((r) => pos >= r.from && pos < r.to)
 }
 
-export function qdPlugin(getFeatures, evalQd) {
+export function qdPlugin(getFeatures, evalQd, getScope) {
   return new Plugin({
     key: qdKey,
     state: {
       init(_, state) {
         const regions = collectQdRegions(state.doc)
-        return { set: buildQdDecos(state.doc, getFeatures, evalQd, -1), editing: -1, regions }
+        return { set: buildQdDecos(state.doc, getFeatures, evalQd, -1, getScope), editing: -1, regions }
       },
       apply(tr, prev, oldState, newState) {
         const regions = collectQdRegions(tr.doc)
@@ -203,7 +212,7 @@ export function qdPlugin(getFeatures, evalQd) {
         if (!tr.docChanged && editing === prev.editing && !tr.getMeta('nl-features') && tr.getMeta(qdKey) !== 'refresh') {
           return { set: prev.set.map(tr.mapping, tr.doc), editing, regions }
         }
-        return { set: buildQdDecos(tr.doc, getFeatures, evalQd, editing), editing, regions }
+        return { set: buildQdDecos(tr.doc, getFeatures, evalQd, editing, getScope), editing, regions }
       },
     },
     props: {
@@ -226,7 +235,8 @@ export function qdPlugin(getFeatures, evalQd) {
   })
 }
 
-/** 供 main.js 在设置开关变化外手动刷新（预留） */
+/** Discard responses still in flight from an earlier grant or package set. */
 export function refreshQdCache() {
+  revision++
   snapshotCache.clear()
 }

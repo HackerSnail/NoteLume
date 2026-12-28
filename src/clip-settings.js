@@ -73,13 +73,15 @@ export function clipServerUrl(port) {
  * @param {() => string[]} [deps.listTemplates] 库内 Templates/ 下的模板相对路径；未开库返回空数组
  */
 export function createClipSettings(deps) {
-  const { getClip, apply, flush, setStatus, listTemplates } = deps
+  const { getClip, apply, flush, setStatus, listTemplates, receiver } = deps
   let overlay = null
   let bodyEl = null
   let offLocale = null
   let draft = null // 打开时拷一份；「保存」才apply + 重启服务，关闭不提交
   let extHintEl = null // 底部扩展地址行：端口随草稿 / 运行态变，不重开面板也要能刷新
   let statusEl = null // 保存结果在面板内可见（此前只进 console，界面无任何提示）
+  let saveButton = null
+  let saving = false
 
   function section(titleKey) {
     const head = document.createElement('div')
@@ -91,7 +93,7 @@ export function createClipSettings(deps) {
   function hint(key, vars) {
     const p = document.createElement('div')
     p.className = 'nl-ap-hint'
-    p.textContent = t(key, vars)
+    p.textContent = receiver && key.startsWith('clip_') ? receiver.label(key) : t(key, vars)
     bodyEl.appendChild(p)
   }
 
@@ -147,9 +149,10 @@ export function createClipSettings(deps) {
   }
 
   function renderServer() {
+    if (receiver && !receiver.available) return
     section('clip.sectionServer')
     checkRow('clip.enable', draft.enabled, (v) => { draft.enabled = v })
-    hint('clip.enableHint')
+    hint(receiver ? 'clip_review' : 'clip.enableHint')
     numRow('clip.port', draft.port, (v) => {
       draft.port = v
       if (extHintEl) extHintEl.textContent = t('clip.extHint', { url: clipServerUrl(draft.port) })
@@ -192,10 +195,12 @@ export function createClipSettings(deps) {
     hint('clip.filenameHint')
 
     // v2：图片本地化 / 整页兜底 / 默认 clip 标签三个开关（都在落盘这一步生效）
-    checkRow('clip.localizeImages', draft.localizeImages, (v) => { draft.localizeImages = v })
-    hint('clip.localizeImagesHint')
-    checkRow('clip.fullPageFallback', draft.fullPageFallback, (v) => { draft.fullPageFallback = v })
-    hint('clip.fullPageFallbackHint')
+    if (!receiver || receiver.available) {
+      checkRow('clip.localizeImages', draft.localizeImages, (v) => { draft.localizeImages = v })
+      hint(receiver ? 'clip_embedded' : 'clip.localizeImagesHint')
+      checkRow('clip.fullPageFallback', draft.fullPageFallback, (v) => { draft.fullPageFallback = v })
+      hint('clip.fullPageFallbackHint')
+    }
     checkRow('clip.defaultClipTag', draft.defaultClipTag, (v) => { draft.defaultClipTag = v })
     hint('clip.defaultClipTagHint')
   }
@@ -213,6 +218,7 @@ export function createClipSettings(deps) {
     renderServer()
     renderSave()
     renderLink()
+    if (receiver && !receiver.available) return
     // 扩展侧要填的地址说明（端口随草稿变）
     const p = document.createElement('div')
     p.className = 'nl-ap-hint'
@@ -223,7 +229,7 @@ export function createClipSettings(deps) {
 
   function buildDom() {
     overlay = document.createElement('div')
-    overlay.className = 'nl-prompt-overlay nl-ap-overlay'
+    overlay.className = 'nl-prompt-overlay nl-ap-overlay' + (receiver ? ' oh-clip-settings' : '')
 
     const box = document.createElement('div')
     box.className = 'nl-prompt nl-ap'
@@ -234,7 +240,7 @@ export function createClipSettings(deps) {
     title.className = 'nl-prompt-title'
     setIcon(title, 'clipboard', '')
     title.appendChild(document.createTextNode(t('clip.title')))
-    const saveBtn = document.createElement('button')
+    const saveBtn = saveButton = document.createElement('button')
     saveBtn.type = 'button'
     saveBtn.className = 'nl-ks-btn'
     saveBtn.textContent = t('common.save')
@@ -266,26 +272,50 @@ export function createClipSettings(deps) {
   }
 
   async function save() {
+    if (!overlay?.parentNode || saving || saveButton.disabled) return
+    const current = draft
+    saving = saveButton.disabled = bodyEl.inert = true
+    try {
+      await saveDraft(current)
+    } catch (e) {
+      if (draft === current) showStatus(e.message || String(e), true)
+    } finally {
+      saving = false
+      if (draft === current) saveButton.disabled = bodyEl.inert = false
+    }
+  }
+
+  async function saveDraft(current) {
     const next = normalizeClip(draft)
-    apply(next)
+    const approval = receiver ? await receiver.check(next) : true
+    if (!approval || draft !== current || !overlay.parentNode) return
+    // Enabling the Harmony extension inbox is scoped to this grant only.
+    apply(receiver ? { ...next, enabled: false } : next)
     if (flush && (await flush()) === false) {
-      showStatus(t('settings.writeFailed'), true)
+      if (draft === current) showStatus(t('settings.writeFailed'), true)
       return
     }
+    if (receiver && (draft !== current || !overlay.parentNode)) return
     try {
-      const st = await clipServerApply(next)
+      const st = receiver ? await receiver.apply(next, approval) : await clipServerApply(next)
+      if (draft !== current || !overlay.parentNode) return
+      if (receiver && !receiver.available) {
+        showStatus(receiver.label('clip_saved_settings'))
+        return
+      }
+      Object.assign(draft, next)
       if (st && st.port) draft.port = st.port // 端口被占顺延后，扩展地址行回显实际绑定值
       showStatus(st && st.running ? t('clip.statusRunning', { port: st.port }) : t('clip.statusStopped'))
       render()
       setStatus(st && st.running ? t('clip.statusRunning', { port: st.port }) : t('clip.statusStopped'))
     } catch (e) {
-      showStatus(t('clip.applyFailed', { err: (e && e.message) || e }), true)
+      if (draft === current) showStatus(t('clip.applyFailed', { err: (e && e.message) || e }), true)
     }
     // 不自动关面板：保存结果就写在面板底部，用户看完自己关（portHint 承诺「以保存后提示为准」）
   }
 
   function onEsc(e) {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.isComposing && !(receiver && document.querySelector('dialog[open]'))) {
       e.preventDefault()
       e.stopPropagation()
       close()
@@ -295,15 +325,23 @@ export function createClipSettings(deps) {
   async function open() {
     if (!overlay) buildDom()
     if (overlay.parentNode) return
-    draft = normalizeClip(getClip())
+    const current = draft = normalizeClip(getClip())
+    if (receiver) draft.enabled = false
+    bodyEl.replaceChildren()
+    saveButton.disabled = bodyEl.inert = true
+    showStatus('')
     document.body.appendChild(overlay)
     // 拉一次运行态：端口可能顺延过、令牌可能是 Rust 生成的，以运行态为准修正草稿
     try {
-      const st = await clipServerStatus()
+      const st = receiver ? await receiver.status() : await clipServerStatus()
+      if (current !== draft) return
+      if (receiver) draft.enabled = !!st?.running
       if (st && st.running && st.port) draft.port = st.port
     } catch {
       /* 纯 web 构建没有这条命令：用设置里的值 */
     }
+    if (!overlay.parentNode || current !== draft) return
+    saveButton.disabled = bodyEl.inert = false
     render()
     document.addEventListener('keydown', onEsc, true)
     offLocale = onLocaleChange(() => {
@@ -312,6 +350,7 @@ export function createClipSettings(deps) {
   }
 
   function close() {
+    draft = null
     document.removeEventListener('keydown', onEsc, true)
     if (offLocale) {
       offLocale()

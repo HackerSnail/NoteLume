@@ -4,6 +4,11 @@ use super::*;
 use git2::{BranchType, DiffOptions, ErrorCode, Oid, Repository, RepositoryState, Status};
 use serde_json::{json, Value};
 
+#[path = "git_remote.rs"]
+pub(super) mod remote;
+#[path = "git_transport.rs"]
+pub(super) mod transport;
+
 fn git_err(e: git2::Error) -> &'static str {
     match e.code() {
         ErrorCode::Exists => "exists",
@@ -352,6 +357,7 @@ fn valid_branch(name: &str) -> bool {
     git2::Branch::name_is_valid(name).unwrap_or(false)
         && !name.starts_with('-')
         && name.len() <= 200
+        && !name.chars().any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 fn clean(repo: &Repository) -> Result<()> {
@@ -466,7 +472,7 @@ fn revert(repo: &Repository, args: &Value) -> Result<Value> {
 }
 
 impl Vault {
-    pub fn git(&self, home: &Path, action: &str, args: Value) -> Result<Value> {
+    fn open_git(&self, home: &Path, create: bool) -> Result<Option<Repository>> {
         let scratch = home.join("scratch");
         let path = self.location.as_deref().unwrap_or(&scratch);
         same_dir(&self.root, path)?;
@@ -476,14 +482,8 @@ impl Vault {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(io_error(e)),
         };
-        if !exists && action == "git_open" {
-            return Ok(json!({"isRepo":false,"hasHead":false}));
-        }
-        if !exists && action == "git_config_identity" {
-            return Ok(Value::Null);
-        }
-        if !exists && action != "git_init" {
-            return Err("git_no_head");
+        if !exists && !create {
+            return Ok(None);
         }
         check_tree(&self.root, "", 0, &mut 0)?;
         #[cfg(target_env = "ohos")]
@@ -519,6 +519,17 @@ impl Vault {
         same_dir(&self.root, repo.workdir().ok_or("git_layout")?)?;
         repo.add_ignore_rule(".trash/\n.notelume-*.tmp\n.notelume-backup/\n.notelume-ai/\n")
             .map_err(git_err)?;
+        Ok(Some(repo))
+    }
+
+    pub fn git(&self, home: &Path, action: &str, args: Value) -> Result<Value> {
+        let Some(repo) = self.open_git(home, action == "git_init")? else {
+            return match action {
+                "git_open" => Ok(json!({"isRepo":false,"hasHead":false})),
+                "git_config_identity" => Ok(Value::Null),
+                _ => Err("git_no_head"),
+            };
+        };
         match action {
             "git_open" | "git_init" => Ok(info(&repo)),
             "git_status" => Ok(Value::Array(
@@ -537,16 +548,25 @@ impl Vault {
             ),
             "git_r_commit_files" => patch(&repo, None, string(&args, "hash")?),
             "git_r_merge_state" => Ok(json!(repo.state() == RepositoryState::Merge)),
+            "git_r_remote_list" => remote::list(&repo),
+            "git_r_remote_add" | "git_r_remote_set_url" =>
+                remote::configure(&repo, &args, action == "git_r_remote_add"),
+            "git_r_upstream" | "git_r_ahead_behind" =>
+                remote::tracking(&repo, action == "git_r_upstream"),
+            "git_r_plan" => remote::describe_plan(&repo, &args),
+            "git_r_finish" => remote::resolve_merge(&repo, &args),
             "git_r_branch_list" => {
                 let mut out = Vec::new();
                 for b in repo
-                    .branches(Some(BranchType::Local))
+                    .branches(None)
                     .map_err(git_err)?
                     .take(1000)
                 {
-                    let (branch, _) = b.map_err(git_err)?;
+                    let (branch, kind) = b.map_err(git_err)?;
                     let name = branch.name().map_err(git_err)?.ok_or("encoding")?;
-                    out.push(json!({"name":name,"remote":false,"current":branch.is_head()}));
+                    if valid_branch(name) && branch.get().symbolic_target().is_none() {
+                        out.push(json!({"name":name,"remote":kind == BranchType::Remote,"current":branch.is_head()}));
+                    }
                 }
                 Ok(Value::Array(out))
             }

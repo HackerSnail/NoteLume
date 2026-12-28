@@ -5,13 +5,21 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const MAX_IMAGE: usize = 24 * 1024 * 1024;
+#[path = "trash.rs"]
+mod trash;
+
+pub(super) const MAX_IMAGE: usize = 24 * 1024 * 1024;
 const MAX_BATCH: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum Request {
     Entries,
+    ListPlugins,
+    ReadPlugin {
+        path: String,
+        manifest: String,
+    },
     Batch {
         paths: Vec<String>,
     },
@@ -28,6 +36,14 @@ pub enum Request {
     Trash {
         path: String,
         stamp: Option<String>,
+        #[serde(default)]
+        folder: bool,
+    },
+    ListTrash,
+    RestoreTrash {
+        id: String,
+        path: String,
+        stamp: String,
     },
     ReadCanvas {
         path: String,
@@ -55,11 +71,27 @@ pub enum Request {
     },
 }
 
-fn safe(rel: &str) -> bool {
+impl Request {
+    pub fn private_daily(mut self, private: &Dir) -> Result<Value> {
+        let path = match &mut self {
+            Request::OpenDaily { path, .. } | Request::SaveDaily { path, .. } => path,
+            _ => return Err("operation"),
+        };
+        // Shared capture has a fixed root under the app's local notebook.
+        // A caller cannot select a private document or pass a relative path.
+        if !check_name(path) || !is_markdown(path) {
+            return Err("escape");
+        }
+        *path = format!("Daily/{path}");
+        Vault::scratch(private, 0)?.files(private, self)
+    }
+}
+
+pub(super) fn safe(rel: &str) -> bool {
     rel.len() <= 4096 && rel.split('/').count() <= MAX_DEPTH + 1 && rel.split('/').all(check_name)
 }
 
-fn image_mime(rel: &str) -> Option<&'static str> {
+pub(super) fn image_mime(rel: &str) -> Option<&'static str> {
     Some(
         match rel.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "png" => "image/png",
@@ -90,7 +122,7 @@ pub(super) fn kind(rel: &str) -> Result<&'static str> {
     }
 }
 
-fn stamp(meta: &cap_std::fs::Metadata) -> Result<String> {
+pub(super) fn stamp(meta: &cap_std::fs::Metadata) -> Result<String> {
     let time = meta
         .modified()
         .map_err(io_error)?
@@ -120,12 +152,88 @@ fn child(dir: &Dir, name: &str, create: bool) -> Result<Dir> {
     dir.open_dir_nofollow(name).map_err(io_error)
 }
 
-fn move_new(dir: &Dir, leaf: &str, dest: &Dir, new: &str) -> Result<()> {
+// Some Picker providers only implement plain rename. A check followed by
+// rename could overwrite a file created in between. Use an exclusive copy,
+// keeping both versions if either side changes before removal.
+#[cfg(any(target_env = "ohos", test))]
+pub(super) fn move_exclusive(
+    dir: &Dir,
+    leaf: &str,
+    dest: &Dir,
+    new: &str,
+    meta: &cap_std::fs::Metadata,
+    before_remove: impl FnOnce(),
+) -> Result<()> {
+    let source_stamp = stamp(meta)?;
+    let unchanged = || {
+        let current = dir.symlink_metadata(leaf).map_err(io_error)?;
+        if current.is_dir() != meta.is_dir()
+            || current.is_file() != meta.is_file()
+            || stamp(&current)? != source_stamp
+        {
+            return Err("conflict");
+        }
+        Ok(())
+    };
+    unchanged()?;
+    if meta.is_dir() {
+        // POSIX can only replace an empty directory with another directory.
+        // Reserve that name atomically. Never merge or recursively copy a tree.
+        dest.create_dir(new).map_err(io_error)?;
+        let reservation = dest.symlink_metadata(new).map_err(io_error)?;
+        let ours = || {
+            dest.symlink_metadata(new).is_ok_and(|m| {
+                m.is_dir() && (m.dev(), m.ino()) == (reservation.dev(), reservation.ino())
+            })
+        };
+        before_remove();
+        if !ours() {
+            return Err("conflict");
+        }
+        let result = unchanged().and_then(|()| dir.rename(leaf, dest, new).map_err(io_error));
+        if result.is_err() && ours() {
+            // Non-recursive: preserve any file another process added.
+            let _ = dest.remove_dir(new);
+        }
+        return result;
+    }
+    if !meta.is_file() {
+        return Err("escape");
+    }
+    let bytes = read_limited(dir, leaf, MAX_IMAGE)?;
+    unchanged()?;
+    Stage::prepare(dest, &bytes)?.copy_exclusive(new)?;
+    let written = identity(&open_regular(dest, new)?)?;
+    before_remove();
+    if read_limited(dest, new, MAX_IMAGE)? != bytes
+        || identity(&open_regular(dest, new)?)? != written
+        || read_limited(dir, leaf, MAX_IMAGE)? != bytes
+    {
+        return Err("conflict");
+    }
+    unchanged()?;
+    dir.remove_file(leaf).map_err(|_| "uncertain")
+}
+
+fn move_new(
+    dir: &Dir,
+    leaf: &str,
+    dest: &Dir,
+    new: &str,
+    meta: &cap_std::fs::Metadata,
+) -> Result<()> {
     #[cfg(target_env = "ohos")]
-    return rustix::fs::renameat_with(dir, leaf, dest, new, rustix::fs::RenameFlags::NOREPLACE)
-        .map_err(|e| io_error(e.into()));
+    return match rustix::fs::renameat_with(dir, leaf, dest, new, rustix::fs::RenameFlags::NOREPLACE)
+    {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            move_exclusive(dir, leaf, dest, new, meta, || {})
+        }
+        Err(err) => Err(io_error(err.into())),
+    };
     #[cfg(not(target_env = "ohos"))]
     {
+        let _ = meta;
         if dest.symlink_metadata(new).is_ok() {
             return Err("exists");
         }
@@ -161,6 +269,31 @@ impl Vault {
             dir = child(&dir, part, create)?;
         }
         Ok((dir, leaf))
+    }
+
+    /// Only ArkTS receives the returned directory. Never send a native path to
+    /// the WebView or accept a directory URI supplied by a note.
+    pub fn picker_directory(&self, rel: &str) -> Result<String> {
+        if self.is_scratch() {
+            return Err("unsupported");
+        }
+        if rel.is_empty() {
+            return Ok(String::new());
+        }
+        let (dir, leaf) = self.location(rel, false)?;
+        let item = dir.symlink_metadata(leaf).map_err(io_error)?;
+        if item.is_dir() {
+            child(&dir, leaf, false)?;
+            return Ok(rel.to_owned());
+        }
+        if !item.is_file() {
+            return Err("escape");
+        }
+        kind(rel)?;
+        Ok(rel
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent)
+            .to_owned())
     }
 
     fn entries(
@@ -245,6 +378,8 @@ impl Vault {
 
     pub fn files(&self, private: &Dir, request: Request) -> Result<Value> {
         match request {
+            Request::ListPlugins => self.list_plugins(),
+            Request::ReadPlugin { path, manifest } => self.read_plugin(&path, &manifest),
             Request::Entries => {
                 let mut out = Vec::new();
                 Self::entries(&self.root, "", 0, &mut 0, &mut out)?;
@@ -294,6 +429,7 @@ impl Vault {
                 Ok(Value::Null)
             }
             Request::Rename { from, to } => {
+                let _lock = self.lock(private, &from)?;
                 let (dir, leaf) = self.location(&from, false)?;
                 let (dest, new) = self.location(&to, false)?;
                 let meta = dir.symlink_metadata(leaf).map_err(io_error)?;
@@ -304,34 +440,22 @@ impl Vault {
                 } else if !meta.is_dir() || to.starts_with(&format!("{from}/")) {
                     return Err("escape");
                 }
-                move_new(&dir, leaf, &dest, new)?;
+                move_new(&dir, leaf, &dest, new, &meta)?;
                 Ok(Value::Null)
             }
             Request::Trash {
                 path,
                 stamp: expected,
+                folder,
             } => {
-                let k = kind(&path)?;
-                let (dir, leaf) = self.location(&path, false)?;
-                let meta = dir.symlink_metadata(leaf).map_err(io_error)?;
-                if !meta.is_file() {
-                    return Err("escape");
-                }
-                if k == "image" && expected.as_deref() != Some(&stamp(&meta)?) {
-                    return Err("conflict");
-                }
-                let trash = child(&self.root, ".trash", true)?;
-                let id = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| "io")?
-                    .as_nanos();
-                let mut dest = child(&trash, &id.to_string(), true)?;
-                if let Some((prefix, _)) = path.rsplit_once('/') {
-                    for part in prefix.split('/') {
-                        dest = child(&dest, part, true)?;
-                    }
-                }
-                move_new(&dir, leaf, &dest, leaf)?;
+                let _lock = self.lock(private, &path)?;
+                trash::put(self, &path, expected.as_deref(), folder)?;
+                Ok(Value::Null)
+            }
+            Request::ListTrash => trash::list(&self.root),
+            Request::RestoreTrash { id, path, stamp } => {
+                let _lock = self.lock(private, &path)?;
+                trash::restore(self, &id, &path, &stamp)?;
                 Ok(Value::Null)
             }
             Request::ReadCanvas { path } => {
