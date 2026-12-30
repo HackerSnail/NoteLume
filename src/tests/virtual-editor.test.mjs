@@ -185,6 +185,54 @@ function masterText(ve, a, b) {
   console.log('ok 全选删除与 spacer 剥离')
 }
 
+// 用户主动全选后，即使滚到最后一个窗口，替换和撤销也须覆盖整篇。
+{
+  const ve = makeVE(100)
+  const original = ve.doc
+  ve.applyWindowTr(ve.winState.tr.setSelection(new AllSelection(ve.winState.doc)))
+  ve.openWindow(95, 100)
+  assert.ok(ve.winState.selection instanceof AllSelection)
+  ve.applyWindowTr(ve.winState.tr.insertText('全部替换'))
+  assert.strictEqual(ve.doc.textContent, '全部替换')
+  assertConsistent(ve, '(末窗全选替换)')
+  assert.ok(ve.undo())
+  assert.ok(ve.doc.eq(original))
+  assert.ok(ve.winState.selection instanceof AllSelection)
+  assertConsistent(ve, '(全选替换后撤销)')
+  assert.ok(ve.redo())
+  assert.strictEqual(ve.doc.textContent, '全部替换')
+  assertConsistent(ve, '(全选替换后重做)')
+  assert.ok(ve.undo())
+  ve.applyWindowTr(ve.winState.tr.deleteSelection())
+  assert.strictEqual(ve.doc.textContent, '')
+  assertConsistent(ve, '(全文剪切)')
+  assert.ok(ve.undo())
+  assert.ok(ve.doc.eq(original))
+  assertConsistent(ve, '(全文剪切后撤销)')
+  console.log('ok 跨窗口全选、替换、剪切、撤销与重做')
+}
+
+{
+  const ve = makeVE(100)
+  ve.openWindow(95, 100)
+  const tr = ve.winState.tr.insertText('追加', ve.winState.doc.content.size - 2)
+  const before = tr.steps.map(s => s.toJSON())
+  ve.applyWindowTr(tr)
+  assert.deepStrictEqual(tr.steps.map(s => s.toJSON()), before)
+  assert.strictEqual(ve.masterState.selection.from, ve.winState.selection.from + ve.delta)
+  const pos = ve.blockAt(99).offset + 2
+  const replacement = ve.masterState.tr.insertText('末段', pos)
+  ve.applyMasterTr(replacement)
+  assert.strictEqual(replacement.steps[0].from, pos)
+  assertConsistent(ve, '(末窗双向坐标转换)')
+  ve.applyMasterTr(ve.masterState.tr.delete(0, ve.blockAt(99).offset))
+  assert.strictEqual(ve.blockCount, 1)
+  assertConsistent(ve, '(跨界删除后仅保留末段)')
+  assert.ok(ve.undo())
+  assertConsistent(ve, '(跨界删除后撤销)')
+  console.log('ok 末窗编辑保留原事务坐标，跨界删除不访问失效块号')
+}
+
 // ———— Case C：跨界删除触发整窗重建 ————
 
 {

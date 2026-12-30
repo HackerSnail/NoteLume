@@ -1,6 +1,7 @@
 // ArkUI owns the native window frame, UIAbility back handling and focus.
 import { system, explain } from './commands.js'
 import { message } from './dialog.js'
+import { t } from '../i18n.js'
 
 const windowAction = (operation, args) => system('window', { operation, ...args })
 const modal = () => document.querySelector('dialog[open],.nl-prompt-overlay,.nl-docx-overlay,.snapshot-modal:not(.hidden)')
@@ -9,8 +10,8 @@ const modal = () => document.querySelector('dialog[open],.nl-prompt-overlay,.nl-
 // close now, then complete its one-use ticket after the shared close guard
 // has finished the daily note, any dirty panes, and the settings flush.
 export function installCloseGuard(handler, send = windowAction) {
-  let reviewing = false
-  async function review(ticket) {
+  let reviewing = null
+  async function review(attempt) {
     let allow = false
     const app = document.getElementById('app')
     try {
@@ -23,20 +24,34 @@ export function installCloseGuard(handler, send = windowAction) {
     } catch (error) {
       void message(explain(error))
     }
-    if (app && allow) app.inert = true
+    attempt.sending = true
+    if (app && allow) {
+      app.inert = true
+      attempt.locked = app
+    }
     try {
-      await send('reviewed', { ticket, allow })
+      await send('reviewed', { ticket: attempt.ticket, allow })
     } catch (error) {
-      if (error !== 'cancelled') void message(explain(error))
+      if (reviewing === attempt && error !== 'cancelled') void message(explain(error))
     } finally {
-      if (app && allow) app.inert = false
-      reviewing = false
+      if (reviewing === attempt) {
+        if (attempt.locked) attempt.locked.inert = false
+        reviewing = null
+      }
     }
   }
   function request(ticket) {
-    if (typeof ticket !== 'string' || !ticket || reviewing) return true
-    reviewing = true
-    void review(ticket)
+    if (typeof ticket !== 'string' || !ticket || reviewing?.ticket === ticket) return true
+    if (reviewing && !reviewing.sending) {
+      // The user is already deciding. Only the latest native request can close.
+      reviewing.ticket = ticket
+      return true
+    }
+    // The previous answer was already sent, but native did not receive it.
+    // Its ticket is now invalid. Check the workspace again before retrying.
+    if (reviewing?.locked) reviewing.locked.inert = false
+    reviewing = { ticket, sending: false, locked: null }
+    void review(reviewing)
     return true
   }
   window.noteLumeRequestClose = request
@@ -72,4 +87,12 @@ export const getCurrentWebview = () => ({
 })
 export const join = async (...parts) => parts.join('/').replace(/\/{2,}/g, '/')
 export const tempDir = async () => '/NoteLume'
-export const readText = async () => navigator.clipboard.readText()
+export async function readText() {
+  if (document.hidden) return null
+  try {
+    return await system('requestPaste', { title: t('cmd.app.pastePlain'), cancel: t('common.cancel') })
+  } catch (code) {
+    if (code === 'cancelled') return null
+    throw new Error(explain(code))
+  }
+}

@@ -41,6 +41,8 @@ export function clipToBox(rects, box) {
 
 // 从编辑器 DOM 向上找滚动容器（.nl-pane）：虚拟化窗口按它的 scrollTop / clientHeight 取
 function findScroller(dom) {
+  const pane = dom.closest('.nl-pane')
+  if (pane) return pane
   let el = dom.parentElement
   while (el && el !== document.body) {
     const cs = getComputedStyle(el)
@@ -85,6 +87,9 @@ class GutterView {
     this.enabled = on
     if (on) {
       this.host.classList.add('nl-has-gutter')
+      // ProseMirror recreates plugin views when the virtual slice changes.
+      // Reserve the width before the scroller measures the new paragraphs.
+      this.reserveDigits(0)
       this.host.appendChild(this.overlay)
       if (this.scroller) this.scroller.addEventListener('scroll', this.onScroll, { passive: true })
       this.ro.observe(this.view.dom)
@@ -100,19 +105,22 @@ class GutterView {
     this.blocks = []
     this.overlay.remove()
     this.host.classList.remove('nl-has-gutter')
+    this.host.style.removeProperty('--nl-ln-extra')
+    this.extra = undefined
   }
 
-  update(update) {
-    // ViewUpdate 上没有本次事务（getMeta 只在 Transaction 上），逐次对一下开关即可，
-    // 读的是内存里的 settings，代价与 emoji / 目录块插件同量级
+  update(view, previous) {
     this.setEnabled(this.wanted())
-    if (this.enabled && update.docChanged) this.schedule()
+    if (this.enabled && view.state.doc !== previous.doc) this.schedule()
   }
 
   schedule() {
     if (!this.enabled || this.raf) return
     this.raf = requestAnimationFrame(() => {
       this.raf = 0
+      // A hidden rich editor has no measurable lines. Keep the last known
+      // width until it is shown again instead of collapsing to two digits.
+      if (!this.view.dom.clientWidth) return
       this.recompute()
       this.renderWindow()
     })
@@ -130,6 +138,7 @@ class GutterView {
     // 一次），不再对每块调 getClientRects（旧做法在 MB 级文档上每次编辑卡数分钟的根因）。
     // 逐行 top 在 renderWindow 里只对窗口内的块按 startN + i*lineHeight 展开。
     view.state.doc.forEach((node, offset) => {
+      if (node.type.name === 'nl_spacer') return
       const dom = view.nodeDOM(offset)
       if (!dom || dom.nodeType !== 1) return
       const rect = dom.getBoundingClientRect()
@@ -140,7 +149,19 @@ class GutterView {
       blocks.push({ top: rect.top - base, h: rect.height, lh: m.lh, count, startN: n })
       n += count
     })
+    this.reserveDigits(n - 1)
     this.blocks = blocks
+  }
+
+  reserveDigits(lastLine) {
+    const max = Math.max(1, lastLine, this.hooks?.estimatedLines?.() || 0)
+    const extra = Math.max(0, String(max).length - 2) * 7
+    if (extra !== this.extra) {
+      const restore = this.extra == null ? null : this.hooks?.beforeResize?.()
+      this.extra = extra
+      this.host.style.setProperty('--nl-ln-extra', extra + 'px')
+      restore?.()
+    }
   }
 
   // 块的行高与纵向内边距：按 tagName|class 缓存（每种块型只算一次）。line-height:normal
@@ -198,11 +219,7 @@ class GutterView {
   }
 
   destroy() {
-    if (this.raf) cancelAnimationFrame(this.raf)
-    this.ro.disconnect()
-    if (this.scroller) this.scroller.removeEventListener('scroll', this.onScroll)
-    this.overlay.remove()
-    this.host.classList.remove('nl-has-gutter')
+    this.setEnabled(false)
   }
 }
 

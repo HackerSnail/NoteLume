@@ -2,12 +2,31 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { pluginRuntime } from '../plugin-runtime.js'
-import { pluginEffects, registrations, snapshot } from '../plugin-host.js'
+import { inputReplacement, pluginEffects, registrations, snapshot } from '../plugin-host.js'
 
 const source = readFileSync(new URL('../../../examples/notelume-plugins/hello/main.js', import.meta.url), 'utf8')
 const selection = { from: 3, to: 7 }
 const doc = { text: 'hello world', ...selection, selected: 'ello', size: 13 }
 const init = { op: 'init', doc, id: 'hello', name: 'Hello', nodes: ['doc', 'text'], marks: ['strong'] }
+
+test('editor input rules can propose one replacement at the pre-input cursor only', async t => {
+  const vm = await pluginRuntime('export default {onInit(ctx){'+
+    'ctx.registerNodeSpec();ctx.registerMarkSpec();'+
+    'ctx.registerInputRule(v=>{ v.dispatch(v.state.tr.insertText("discard")); return false });'+
+    'ctx.registerInputRule((v,a,b,text)=>{if(text!=="~")return false;v.dispatch(v.state.tr.insertText("≈",a,b));return true})}}')
+  t.after(() => vm.dispose())
+  assert.deepEqual([...registrations(vm.execute(init), [], {}).hooks], ['inputRule'])
+  const cursor = {from:3,to:3,empty:true}
+  const job = {op:'inputRule',doc:{...doc,...cursor,selected:''}}
+  assert.equal(inputReplacement(vm.execute({...job,text:'x'}),cursor),null)
+  assert.equal(inputReplacement(vm.execute({...job,text:'~'}),cursor),'≈')
+  const valid = { kind:'insert',text:'≈',from:3,to:3 }
+  for (const effects of [[{...valid,from:2}],[{...valid,to:4}],[{...valid,text:''}],
+    [{...valid,text:'x'.repeat(513)}],[{...valid,text:'\n'}],[valid,valid],[{kind:'alert',text:'x'}]]) {
+    assert.throws(()=>inputReplacement({effects},cursor),/plugin_denied/)
+  }
+  assert.throws(()=>inputReplacement({effects:[valid]},selection),/plugin_denied/)
+})
 
 test('repository hello package registers its command, shortcut and lifecycle events in QuickJS', async t => {
   const vm = await pluginRuntime(source)

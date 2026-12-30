@@ -44,6 +44,7 @@ pub enum Request {
         id: String,
         path: String,
         stamp: String,
+        name: Option<String>,
     },
     ReadCanvas {
         path: String,
@@ -352,7 +353,12 @@ impl Vault {
         if bytes.len() > limit {
             return Err("too_large");
         }
-        if k != "image" {
+        if k == "image" {
+            let mime = image_mime(path)
+                .and_then(|m| m.strip_prefix("image/"))
+                .ok_or("image_format")?;
+            images::validate(mime, &bytes, false)?;
+        } else {
             std::str::from_utf8(&bytes).map_err(|_| "encoding")?;
         }
         let (dir, leaf) = self.location(path, true)?;
@@ -453,10 +459,14 @@ impl Vault {
                 Ok(Value::Null)
             }
             Request::ListTrash => trash::list(&self.root),
-            Request::RestoreTrash { id, path, stamp } => {
-                let _lock = self.lock(private, &path)?;
-                trash::restore(self, &id, &path, &stamp)?;
-                Ok(Value::Null)
+            Request::RestoreTrash {
+                id,
+                path,
+                stamp,
+                name,
+            } => {
+                let restored = trash::restore(self, private, &id, &path, &stamp, name.as_deref())?;
+                Ok(Value::String(restored))
             }
             Request::ReadCanvas { path } => {
                 if kind(&path)? != "canvas" {

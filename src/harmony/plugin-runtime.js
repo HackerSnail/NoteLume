@@ -8,6 +8,7 @@ const bootstrap = String.raw`
 (() => {
   'use strict'
   let plugin, ctx, state, effects, commands = new Map(), keys = new Map()
+  const inputRules = []
   let loading = false
   const emit = (kind, value) => {
     if (effects && effects.length < 8) effects.push({ kind, text: String(value).slice(0, 512) })
@@ -64,7 +65,13 @@ const bootstrap = String.raw`
         setStatus: text => emit('status', text),
         registerCommand: (name, fn) => add(commands, name, fn),
         registerKeymap: (name, fn) => add(keys, name, fn),
-        registerInputRule: unsupported, registerNodeSpec: unsupported, registerMarkSpec: unsupported
+        registerInputRule(fn) {
+          if (!loading || typeof fn !== 'function' || inputRules.length >= 32) throw new Error('registration')
+          inputRules.push(fn)
+        },
+        // The desktop also keeps the schema immutable. Do not reject the
+        // entire package just because it optionally registers these hooks.
+        registerNodeSpec: nothing, registerMarkSpec: nothing
       }
       loading = true
       plugin.onInit?.(ctx)
@@ -75,6 +82,12 @@ const bootstrap = String.raw`
       result.commands = Array.from(commands.keys())
       result.keys = Array.from(keys.keys())
       result.hooks = ['onFileOpen','onSave','onDocChange'].filter(name => typeof plugin[name] === 'function')
+      if (inputRules.length) result.hooks.push('inputRule')
+    } else if (job.op === 'inputRule') {
+      for (const fn of inputRules) {
+        if (fn(view, input.from, input.to, job.text) === true) break
+        effects = []
+      }
     } else if (job.op === 'command') {
       commands.get(job.name)(ctx)
     } else if (job.op === 'key') {

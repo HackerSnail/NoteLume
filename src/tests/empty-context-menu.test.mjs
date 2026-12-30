@@ -42,7 +42,7 @@ const { canEditPane, isReadOnlyTarget } = await import('../edit-state.js')
   assert.match(mainText, /makeMenuItem\(withKey\(t\('ctx\.paste'\), modKey\('V'\)\), clip\.paste, false, false, null, !canEdit\)/)
   assert.match(mainText, /makeMenuItem\(withKey\(t\('ctx\.paste'\), modKey\('V'\)\), clip\.paste, false, false, null, readOnly\)/)
   // 键盘路径也要挡住：Ctrl+Shift+V / 插入图片不能绕开只读编辑器写进去
-  assert.match(mainText, /app\.pastePlain[\s\S]{0,600}canEditPane\(state\.currentFile, editor\.view\.editable\)/)
+  assert.match(mainText, /app\.pastePlain[\s\S]{0,600}canEditPane\(state\.currentFile, inst\.view\.editable\)/)
   assert.match(mainText, /app\.insertImage[\s\S]{0,200}canEditPane\(state\.currentFile, editor\.view\.editable\)/)
   console.log('ok 两处菜单接线与键盘插入闸')
 }

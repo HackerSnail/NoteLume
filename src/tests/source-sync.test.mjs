@@ -22,4 +22,16 @@ ok('raw 为 null → 序列化')
 assert.strictEqual(resolveSourceText({ modelDirty: false, rawSource: '', serialized: 'SERIALIZED' }), '')
 ok('空串原文仍视为原文')
 
+for (const [rawSource, serialized, expected] of [
+  ['前\n', '新', '新\n'],
+  ['前\n\n\n', '新\n', '新\n\n\n'],
+  ['前\n', '新\n\n', '新\n\n'],
+  ['前', '新', '新'],
+  ['前\n', '', ''],
+  ['\n\n', '新', '新\n\n'],
+]) {
+  assert.strictEqual(resolveSourceText({ modelDirty: true, rawSource, serialized }), expected)
+}
+ok('富文本编辑保留原有末尾换行，不重叠补行，不给清空的正文添加空行')
+
 console.log('\n结果：' + pass + ' passed')

@@ -2,9 +2,10 @@ import { setIcon } from '../icons.js'
 import { t, onLocaleChange } from '../i18n.js'
 import { msg } from './messages.js'
 import { activeVault, local, ai, captureAccess, dirName, invoke, system } from './commands.js'
-import { revealEntry } from './tree-view.js'
+import { bindTreeKeys, revealEntry } from './tree-view.js'
 import { message } from './dialog.js'
 import { openTrash } from './trash.js'
+import { bindTouchMenus, openKeyboardMenu, openRootMenu } from './touch-menu.js'
 
 const $ = selector => document.querySelector(selector)
 const narrowWindow = matchMedia('(max-width: 799px)')
@@ -48,7 +49,37 @@ function button(id, icon, key, fn) {
   return node
 }
 
-export function mount(api) {
+function labelEmpty(hint) {
+  hint.querySelector('.oh-empty-tip').textContent = t('pn.emptyHint')
+  setIcon(hint.querySelector('.oh-empty-browse'), 'folder', msg('browseNotes'))
+  setIcon(hint.querySelector('.oh-empty-new'), 'file-plus', msg('newNote'))
+}
+
+export function populateEmpty(hint) {
+  const text = document.createElement('span')
+  text.className = 'oh-empty-tip'
+  hint.append(text)
+  for (const cls of ['oh-empty-browse', 'oh-empty-new']) {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = cls
+    hint.append(btn)
+  }
+  labelEmpty(hint)
+}
+
+export function mount(api, treeView) {
+  bindTouchMenus()
+  // A convertible can keep its wide layout while switching between fingers,
+  // a pen and a mouse. Follow the input that initiated navigation. Screen
+  // size and the presence of a touch digitizer alone cannot tell us which.
+  let directTouch = false
+  window.addEventListener('pointerdown', event => {
+    directTouch = event.pointerType === 'touch' || event.pointerType === 'pen'
+  }, true)
+  window.addEventListener('keydown', event => {
+    if (event.isTrusted && !event.isComposing) directTouch = false
+  }, true)
   if (['pc', '2in1', 'tablet'].includes(html.dataset.device)) {
     let marker = 0, timer
     const refresh = () => {
@@ -89,7 +120,14 @@ export function mount(api) {
   phone.append(newBtn, writeBtn, sourceBtn, palette)
   toolbar.insertBefore(phone, $('#btn-tools'))
   const openBtn = button('open', 'folder', 'cmd.app.openFolder', () => { close(); api.openFolder() })
-  const createBtn = button('create', 'file-plus', 'cmd.app.newFile', () => { close(); api.run('app.newFile') })
+  const createBtn = button('create', 'plus', 'cmd.app.newFile', openRootMenu)
+  const labelCreate = () => {
+    createBtn.title = [t('menu.newFileEllipsis'), t('menu.newFolderEllipsis')].join(' / ')
+    createBtn.setAttribute('aria-label', createBtn.title)
+    createBtn.setAttribute('aria-haspopup', 'dialog')
+  }
+  labelCreate()
+  onLocaleChange(labelCreate)
   const shelf = document.createElement('div')
   shelf.id = 'oh-library'
   shelf.append(document.createElement('span'), document.createElement('small'), openBtn, createBtn)
@@ -103,7 +141,7 @@ export function mount(api) {
   inline.id = 'oh-tools'
   const grouped = [...tools.children]
   toolbar.insertBefore(inline, corner)
-  const panesBtn = button('panes', 'window', 'cmd.app.splitH', () => {
+  const panesBtn = button('panes', 'window', 'switchPane', () => {
     const ids = [...document.querySelectorAll('.nl-pane')]
     const next = ids[(ids.indexOf($('.nl-pane.focused')) + 1) % ids.length]
     if (next) api.focus(next.dataset.paneId)
@@ -141,9 +179,46 @@ export function mount(api) {
     else api.setInspector(false)
     syncDrawer()
   }
+  onLocaleChange(() => document.querySelectorAll('.nl-pane-empty').forEach(labelEmpty))
+  $('#editor-pane').addEventListener('click', async event => {
+    const btn = event.target.closest('.nl-pane-empty button')
+    if (!btn || !isCompact()) return
+    const pane = btn.closest('.nl-pane')
+    if (!pane.classList.contains('focused')) await api.focus(pane.dataset.paneId)
+    if (!btn.isConnected || !pane.classList.contains('focused')) return
+    if (btn.classList.contains('oh-empty-browse')) show('files')
+    else api.run('app.newFile')
+  })
   // A scratch notebook has no public filesystem path. Locate the selected
   // item in both kinds of vault and offer a system picker only for real grants.
   const tree = $('#filetree'), location = document.createElement('div')
+  // Menus and filename prompts temporarily take focus. Keep their owner
+  // visible across layout changes. A rescan can replace the original node.
+  let pendingTreeAction
+  function holdTreeFocus() {
+    const row = document.activeElement
+    if (!tree.contains(row) || !row.matches('summary[data-path],.tree-file[data-path]')) return
+    const path = row.dataset.path, vault = activeVault()
+    function release() {
+      if (pendingTreeAction !== release) return
+      pendingTreeAction = null
+      if (document.activeElement === document.body && !document.hidden && vault === activeVault() && !vault?.revoked) {
+        treeView.focus(tree, path)
+      }
+    }
+    pendingTreeAction = release
+    return release
+  }
+  window.noteLumeFileActions = () => {
+    const row = document.activeElement
+    if (!tree.contains(row) || !row.matches('summary[data-path],.tree-file[data-path]') ||
+        document.hidden || row.closest('[inert]') || $('dialog[open],.nl-prompt-overlay,.nl-docx-overlay')) return
+    openKeyboardMenu(row, holdTreeFocus)
+  }
+  bindTreeKeys(tree, {
+    open(path) { close(); api.openFile(path, false, { edit: true }) },
+    actions: window.noteLumeFileActions,
+  })
   location.id = 'oh-location'
   location.hidden = true
   const path = document.createElement('bdi')
@@ -185,7 +260,7 @@ export function mount(api) {
       api.setSideTab('files')
     }
     $('#search-input').value = ''
-    $('#search-results').replaceChildren()
+    api.resetVaultResults()
     location.hidden = false
     nearby.hidden = local()
     path.textContent = path.title = rel || (local() ? msg('scratch') : vault.name)
@@ -216,27 +291,64 @@ export function mount(api) {
     if (tab) { html.dataset.drawer = tab.dataset.tab; syncDrawer() }
     if (e.target.closest('.tree-file,.outline-item,.search-hit,.search-result,.sr-item')) close()
   })
+  inspector.addEventListener('click', e => {
+    if (isCompact() && e.target.closest('.link-item,.tag-doc-item')) close()
+  })
   shade.addEventListener('click', close)
   function layout() {
     const next = isCompact() ? 'phone' : 'pc'
     const changed = html.dataset.formFactor !== next
-    if (changed) html.dataset.formFactor = next
+    if (changed) {
+      // Resolve ownership before changing display or inert. Hiding a focused
+      // tree row even briefly can redirect the next F2 to the open document.
+      const active = document.activeElement
+      // A mouse click also leaves focus on checkboxes and buttons. Do not
+      // turn that incidental focus into a drawer over the next editor tap.
+      const navigating = active?.matches(':focus-visible, #search-input, .ai-input')
+      const left = pendingTreeAction || (navigating && sidebar.contains(active))
+      const right = navigating && inspector.contains(active)
+      if (next === 'phone' && left) html.dataset.drawer = tree.classList.contains('hidden') ? 'outline' : 'files'
+      else if (next === 'phone' && right) html.dataset.drawer = active.closest('#ai-panel') ? 'ai' : 'inspector'
+      else if (next === 'pc' && left && sidebar.classList.contains('hidden')) api.setSidebar(false)
+      html.dataset.formFactor = next
+      if (next === 'phone' && (left || right)) syncDrawer()
+      else close()
+    }
     const dst = next === 'pc' && spacious.matches ? inline : tools
     if (grouped[0].parentElement !== dst) {
       tools.hidden = true
       $('#btn-tools').setAttribute('aria-expanded', 'false')
       dst.append(...grouped)
     }
-    if (changed) close()
   }
-  let keyboardLimit = 0
+  let keyboardLimit = 0, caretFrame = 0
+  function revealCaret() {
+    caretFrame = 0
+    const editor = document.activeElement
+    const selection = window.getSelection()
+    if (!editor?.matches('.ProseMirror,.cm-content') || !selection?.isCollapsed ||
+        !selection.rangeCount || !editor.contains(selection.focusNode)) return
+    const pane = editor.closest('.nl-pane')
+    const rect = selection.getRangeAt(0).getBoundingClientRect()
+    if (!pane || !rect.height) return
+    const bar = pane.querySelector(':scope > .nl-fmt-bar')
+    const bounds = pane.getBoundingClientRect()
+    const top = (bar?.offsetHeight ? bar.getBoundingClientRect().bottom : bounds.top) + 6
+    const bottom = bounds.bottom - 8
+    if (rect.bottom > bottom) pane.scrollTop += rect.bottom - bottom
+    else if (rect.top < top) pane.scrollTop -= top - rect.top
+  }
   function viewport() {
     const vv = window.visualViewport
     const top = vv?.offsetTop || 0
     const height = vv?.height || innerHeight
     const limit = keyboardLimit / (window.devicePixelRatio || 1) - top
-    html.style.setProperty('--oh-viewport', (limit > 0 ? Math.min(height, limit) : height) + 'px')
+    const available = limit > 0 ? Math.min(height, limit) : height
+    html.style.setProperty('--oh-viewport', available + 'px')
     html.style.setProperty('--oh-top', top + 'px')
+    html.toggleAttribute('data-short-viewport', available < 300)
+    html.toggleAttribute('data-keyboard-resized', limit > 0 || height < innerHeight - 1)
+    if (!caretFrame && isCompact()) caretFrame = requestAnimationFrame(revealCaret)
   }
   window.noteLumeKeyboardLimit = px => {
     keyboardLimit = Number.isFinite(px) && px > 0 ? px : 0
@@ -251,7 +363,9 @@ export function mount(api) {
   viewport()
   const dismissible = '.nl-prompt-overlay,.nl-docx-overlay,.ai-mode-menu,.cv-menu,.nl-palette-overlay,#tools-pop:not([hidden]),.snapshot-modal:not(.hidden)'
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && html.dataset.drawer && !$(dismissible + ',dialog[open],.nl-daily-overlay:not(.hidden)')) {
+    if (event.isComposing || event.keyCode === 229) return
+    if (event.target.id === 'search-input' && event.target.value) return
+    if (event.key === 'Escape' && html.dataset.drawer && !$(dismissible + ',dialog[open],.nl-daily-overlay:not(.hidden),.nl-imgv:not(.hidden)')) {
       event.preventDefault()
       event.stopPropagation()
       close()
@@ -263,6 +377,8 @@ export function mount(api) {
       if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close()
       return true
     }
+    const image = $('.nl-imgv:not(.hidden) .nl-imgv-close')
+    if (image) { image.click(); return true }
     if ($(dismissible)) {
       (document.activeElement || document).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
       return true
@@ -270,6 +386,12 @@ export function mount(api) {
     const daily = $('.nl-daily-overlay:not(.hidden) .nl-daily-close')
     if (daily) { daily.click(); return true }
     if (html.dataset.drawer) { close(); return true }
+    const findClose = $('.nl-pane.focused .nl-find-bar.show .nl-find-close')
+    if (findClose) { findClose.click(); return true }
+    if ($('.nl-pane.focused .nl-hl-bar.show')) {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      return true
+    }
     if (document.activeElement?.matches('input,textarea,[contenteditable=true]')) {
       document.activeElement.blur()
       return true
@@ -307,6 +429,15 @@ export function mount(api) {
   if (activeVault()?.revoked) showLost()
   html.setAttribute('data-workspace-ready', '')
   return {
+    close,
+    holdTreeFocus,
+    reading: () => directTouch || isCompact(),
+    touchInput: () => directTouch,
+    syncDocument({ opened, markdown, source, loading }) {
+      writeBtn.disabled = loading || !opened
+      sourceBtn.disabled = loading || !markdown
+      sourceBtn.setAttribute('aria-pressed', String(markdown && source))
+    },
     toggle(name) {
       if (!isCompact()) return false
       if (name === 'files' && leftVisible()) close()

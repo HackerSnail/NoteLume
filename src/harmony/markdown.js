@@ -1,3 +1,18 @@
+// Mirrors the native vault's MAX_NOTE and encodeNote(text, format, true).
+// Check the inserted bytes before building a potentially enormous repeat,
+// then check the serialized result including the original BOM and line ends.
+const maxNote = 8 * 1024 * 1024
+export function fitsNote(text, format, copies = 1) {
+  const normalized = text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text
+  const available = maxNote - (format?.bom ? 3 : 0)
+  if (normalized.length * copies > available) return false
+  let size = new TextEncoder().encode(normalized).byteLength
+  if (format?.eol === '\r\n') {
+    for (let i = normalized.indexOf('\n'); i >= 0; i = normalized.indexOf('\n', i + 1)) size++
+  }
+  return size * copies <= available
+}
+
 // Markdown parsing drops a lone space after a paragraph. Keep it if a
 // different paragraph was edited. Never guess across structural changes,
 // add hard breaks, or rewrite whitespace inside code, math or HTML blocks.

@@ -1,4 +1,8 @@
 import { isMdDocName, stripMarkdownExtension } from '../doc-name.js'
+import { splitFrontmatter } from '../frontmatter.js'
+import { tokenizer } from '../editor-schema.js'
+import { slugAllInOrder } from '../heading-anchor.js'
+import { load as loadYaml } from 'js-yaml'
 
 export const stem = rel => stripMarkdownExtension(rel.split('/').at(-1))
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
@@ -34,19 +38,100 @@ export function relativeTo(from, target) {
   return dirs.join('/')
 }
 
+function propertyTags(yaml, tags) {
+  if (!yaml) return
+  try {
+    const fields = loadYaml(yaml)
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return
+    for (const [key, value] of Object.entries(fields)) {
+      if (!/^tags?$/i.test(key)) continue
+      for (const item of Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [value]) {
+        if (typeof item !== 'string' && typeof item !== 'number') continue
+        const name = String(item).trim().replace(/^#+/, '')
+        if (name) tags.add(name)
+      }
+    }
+  } catch {
+    // Invalid YAML must not hide the note or its Markdown from the index.
+  }
+}
+
+// Source offsets belong to CodeMirror, not the hidden ProseMirror document.
+// Use the editor's block and inline rules so code examples, quoted Markdown
+// and YAML comments do not turn into navigable headings.
+export function sourceMeta(text) {
+  const { body } = splitFrontmatter(text)
+  const outline = [], tags = new Set(), anchors = new Map()
+  if (!body.includes('#') && !body.includes('<a ') && !/^ {0,3}(?:=+|-+)[ \t]*\r?$/m.test(body)) {
+    return { outline, tags: [], anchors }
+  }
+  const tokens = tokenizer.parse(body, {})
+  const headings = [], explicit = []
+  const start = text.length - body.length
+  let line = 0, pos = start
+  function lineStart(n) {
+    // Footnote tokens may be moved to the end of the parsed stream.
+    if (n < line) { line = 0; pos = start }
+    while (line < n) {
+      const next = text.indexOf('\n', pos)
+      if (next < 0) return text.length
+      pos = next + 1
+      line++
+    }
+    return pos
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (token.type !== 'inline') continue
+    const before = tokens[i - 1]
+    const heading = before?.type === 'heading_open' && before.level === 0
+    let title = ''
+    for (const child of token.children || []) {
+      if (child.type === 'tag') tags.add(child.attrGet('tag'))
+      if (child.type === 'anchor' && token.map) explicit.push([child.attrGet('id'), lineStart(token.map[0])])
+      if (heading && (child.type === 'text' || child.type === 'code_inline')) title += child.content
+    }
+    if (heading) headings.push({ level: Number(before.tag.slice(1)), text: title, pos: lineStart(before.map[0]) })
+  }
+  const slugs = slugAllInOrder(headings.map(h => h.text))
+  headings.forEach((h, i) => {
+    // An outline row can outlive its source offsets until the next debounced
+    // update. Resolve it by the same duplicate-aware anchor as a wiki link.
+    if (h.text.trim()) outline.push({ ...h, sourceAnchor: slugs[i] })
+    if (slugs[i]) anchors.set(slugs[i], h.pos)
+  })
+  for (const [id, start] of explicit) if (id && !anchors.has(id)) anchors.set(id, start)
+  return { outline, tags: [...tags], anchors }
+}
+
 function parseDoc(path, content) {
-  const title = content.match(/^#\s+(.+?)\s*$/m)?.[1] || stem(path)
-  const body = content.replace(/^---\r?\n[\s\S]*?\n---\s*(?:\n|$)/, '')
-  const tags = new Set(Array.from(body.matchAll(/(?:^|[\s([，。；、：])#([\p{L}\p{M}\p{N}_-]+(?:\/[\p{L}\p{M}\p{N}_-]+)*)/gu), m => m[1]))
-  if (body !== content) {
-    const raw = content.slice(0, content.length - body.length).match(/^tags?:[ \t]*(.+(?:\r?\n[ \t]+-[ \t]+.+)*|(?:\r?\n[ \t]+-[ \t]+.+)+)/mi)?.[1]
-    for (const tag of (raw || '').replace(/^\s*-\s+/gm, '').split(/[,\n]/)) {
-      const name = tag.trim().replace(/^[\s["'#]+|[\s\]"']+$/g, '')
-      if (name) tags.add(name)
+  const { body, yaml } = splitFrontmatter(content)
+  const tags = new Set(), links = new Set()
+  let title, heading
+  // Use the same Markdown tokens as the editor. Code, link destinations and
+  // embedded images are not tags or outgoing note references. Keep the full
+  // target (including #section) because the site exporter looks it up verbatim.
+  if (body.includes('#') || body.includes('[[') || /\n {0,3}(?:=+|-+)[ \t]*\r?$/m.test(body)) {
+    const tokens = tokenizer.parse(body, {})
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (token.type !== 'inline') continue
+      if (tokens[i - 1]?.type === 'heading_open' && token.content.trim()) {
+        heading ??= token.content.trim()
+        if (tokens[i - 1].tag === 'h1') title ??= token.content.trim()
+      }
+      for (const child of token.children || []) {
+        if (child.type === 'tag') tags.add(child.attrGet('tag'))
+        if (child.type === 'wiki_link') {
+          const target = child.attrGet('target')
+          if (target && !target.startsWith('#')) links.add(target)
+        }
+      }
     }
   }
-  const links = Array.from(body.matchAll(/\[\[([^\]\n]+)\]\]/g), m => m[1].split(/[|#]/)[0].trim()).filter(Boolean)
-  return { path, title, tags: [...tags], links, content, summary: body.replace(/\s+/g, ' ').trim().slice(0, 240) }
+  propertyTags(yaml, tags)
+  const summary = body.slice(0, 1024).replace(/\s+/g, ' ').trim().slice(0, 240)
+  return { path, title: title || heading || stem(path), tags: [...tags], links: [...links], content, summary }
 }
 
 const hit = ({ path, title }) => ({ path, title })
@@ -63,9 +148,13 @@ export class NotebookIndex {
   }
 
   resolve(from, link) {
-    const name = stripMarkdownExtension(link.split(/[|#]/)[0].trim())
+    const target = link.split(/[|#]/)[0].trim()
+    const name = stripMarkdownExtension(target)
     if (!name) return null
-    return this.paths.get(relativeTo(from, name)) || this.paths.get(name) || this.aliases.get(name) || null
+    const relative = relativeTo(from, target)
+    if (!relative) return null
+    return (this.docs.has(relative) && relative) || this.paths.get(stripMarkdownExtension(relative)) ||
+      (this.docs.has(target) && target) || this.paths.get(name) || this.aliases.get(name) || null
   }
 
   rebuild() {
@@ -73,17 +162,18 @@ export class NotebookIndex {
     this.aliases.clear()
     this.back.clear()
     for (const path of this.docs.keys()) {
-      this.paths.set(stripMarkdownExtension(path), path)
+      const key = stripMarkdownExtension(path)
+      if (!this.paths.has(key) || /\.md$/i.test(path)) this.paths.set(key, path)
       const name = stem(path)
       this.aliases.set(name, this.aliases.has(name) ? null : path)
     }
     for (const doc of this.docs.values()) {
       doc.outgoing = []
       doc.unresolved = []
-      for (const name of new Set(doc.links)) {
+      for (const name of doc.links) {
         const path = this.resolve(doc.path, name)
         if (!path) { doc.unresolved.push(name); continue }
-        if (doc.outgoing.includes(path)) continue
+        if (path === doc.path || doc.outgoing.includes(path)) continue
         doc.outgoing.push(path)
         if (!this.back.has(path)) this.back.set(path, [])
         this.back.get(path).push(hit(doc))
@@ -94,10 +184,11 @@ export class NotebookIndex {
 
   search(query, limit = 60) {
     const q = query.trim().toLowerCase()
-    if (!q) return []
+    if (!q || limit <= 0) return []
+    const tagTerm = q.replace(/^#+/, '')
     const hits = { title: [], tag: [], content: [] }
     for (const doc of this.docs.values()) {
-      const tag = doc.tags.some(t => t.toLowerCase().includes(q.replace(/^#/, '')))
+      const tag = tagTerm && doc.tags.some(t => t.toLowerCase().includes(tagTerm))
       const offset = doc.content.toLowerCase().indexOf(q)
       const matchedBy = doc.title.toLowerCase().includes(q) ? 'title' : tag ? 'tag' : offset >= 0 ? 'content' : null
       if (!matchedBy) continue
@@ -105,7 +196,7 @@ export class NotebookIndex {
       const snippet = (start ? '…' : '') + doc.content.slice(start, start + 90).replace(/\s+/g, ' ')
       hits[matchedBy].push({ ...hit(doc), matchedBy, snippet })
     }
-    return Object.values(hits).flat().slice(0, limit)
+    return Object.values(hits).flatMap(group => group.sort((a, b) => byName.compare(a.path, b.path))).slice(0, limit)
   }
 
   query(cmd, args) {
@@ -131,7 +222,11 @@ export class NotebookIndex {
         for (const { tags } of this.docs.values()) for (const tag of tags) counts.set(tag, (counts.get(tag) || 0) + 1)
         return Array.from(counts, ([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count || byName.compare(a.tag, b.tag))
       }
-      case 'query_tag': return [...this.docs.values()].filter(d => d.tags.includes(args.tag)).map(hit)
+      case 'query_tag': {
+        const tag = args.tag.trim().replace(/^#+/, '').toLowerCase()
+        return [...this.docs.values()].filter(d => d.tags.some(t => t.toLowerCase() === tag))
+          .map(hit).sort((a, b) => byName.compare(a.path, b.path))
+      }
       case 'search_vault': return this.search(args.query, args.limit)
       case 'get_graph_data': {
         const edges = new Map()

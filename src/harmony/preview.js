@@ -9,6 +9,10 @@ const active = new Set()
 const session = { vaultId: 'scratch', generation: 1 }
 const time = () => Date.now()
 const entry = (text, name) => ({ text, name, modified: time() })
+const below = (name, path) => name === path || name.startsWith(path + '/')
+const occupied = (data, path) => data.docs.some(d => below(d.name, path)) ||
+  data.folders.some(folder => below(folder, path)) || Object.keys(data.images || {}).some(name => below(name, path))
+const moveImages = (images, move) => Object.fromEntries(Object.entries(images || {}).map(([name, bytes]) => [move(name), bytes]))
 function find(data, rel) {
   const file = data.docs.find(d => d.name === rel)
   if (!file) throw 'not_found'
@@ -44,7 +48,7 @@ async function handle(cmd, a) {
       return { text: file.text, diskVersion: await sha(file.text) }
     }
     case 'write_md_file': {
-      if (data.docs.find(d => d.name === a.input.rel)) throw 'exists'
+      if (occupied(data, a.input.rel)) throw 'exists'
       data.docs.push(entry(a.input.text, a.input.rel))
       save(data)
       return { diskVersion: await sha(a.input.text) }
@@ -54,7 +58,7 @@ async function handle(cmd, a) {
       const folder = path.slice(0, path.lastIndexOf('/'))
       if (a.id != null || !folder || !path.endsWith('.md') || path.split('/').some(p => !p || p.startsWith('.'))) throw 'escape'
       let dest = path
-      for (let n = 2; data.docs.some(d => d.name === dest) || data.folders.includes(dest); n++) {
+      for (let n = 2; occupied(data, dest); n++) {
         dest = path.slice(0, -3) + '-' + n + '.md'
       }
       data.images ??= {}
@@ -64,6 +68,7 @@ async function handle(cmd, a) {
         data.images[key] = image.data
       }
       if (!data.folders.includes(folder)) data.folders.push(folder)
+      if (assets.length && !data.folders.includes(folder + '/assets')) data.folders.push(folder + '/assets')
       data.docs.push(entry(content, dest))
       save(data)
       return dest
@@ -134,7 +139,7 @@ async function handle(cmd, a) {
         case 'readImage': {
           const value = data.images?.[path]
           if (!value) throw 'not_found'
-          return 'data:image/' + path.split('.').at(-1).replace(/^jpg$/, 'jpeg') + ';base64,' + value
+          return 'data:image/' + path.split('.').at(-1).toLowerCase().replace(/^jpg$/, 'jpeg') + ';base64,' + value
         }
         case 'openDaily': {
           const old = data.docs.find(d => d.name === path)
@@ -153,27 +158,35 @@ async function handle(cmd, a) {
           return true
         }
         case 'entries': return [...data.folders.map(path => ({ type: 'folder', path })),
-          ...data.docs.map(d => ({ type: 'file', fileKind: d.name.endsWith('.canvas') ? 'canvas' : 'md',
-            path: d.name, stamp: String(d.modified) }))]
+          ...data.docs.map(d => ({ type: 'file', fileKind: /\.canvas$/i.test(d.name) ? 'canvas' : 'md',
+            path: d.name, stamp: String(d.modified) })),
+          ...await Promise.all(Object.entries(data.images || {}).map(async ([path, bytes]) =>
+            ({ path, type: 'file', fileKind: 'image', stamp: await sha(bytes) })))]
         case 'batch': return paths.map(path => ({ path, content: find(data, path).text }))
         case 'metadata': return { modified: find(data, path).modified }
         case 'mkdir': if (!data.folders.includes(path)) data.folders.push(path); save(data); return
         case 'rename': {
-          if (data.docs.some(d => d.name === to) || data.folders.includes(to)) throw 'exists'
+          if (occupied(data, to)) throw 'exists'
+          if (below(to, from)) throw 'escape'
           const move = n => n === from || n.startsWith(from + '/') ? to + n.slice(from.length) : n
           data.folders = data.folders.map(move)
           for (const d of data.docs) d.name = move(d.name)
+          data.images = moveImages(data.images, move)
           save(data)
           return
         }
         case 'trash': {
           const folder = !!a.request.folder
           const matches = n => n === path || (folder && n.startsWith(path + '/'))
-          if (folder ? !data.folders.includes(path) : !data.docs.some(d => d.name === path)) throw 'not_found'
+          const image = Object.hasOwn(data.images || {}, path)
+          if (folder ? !data.folders.includes(path) : !image && !data.docs.some(d => d.name === path)) throw 'not_found'
+          if (image && a.request.stamp !== await sha(data.images[path])) throw 'conflict'
           const id = crypto.randomUUID()
           const item = { id, stamp: id, time: time(), path, folder }
           data.trash ??= []
-          data.trash.unshift({ item, docs: data.docs.filter(d => matches(d.name)), folders: data.folders.filter(matches) })
+          const images = Object.fromEntries(Object.entries(data.images || {}).filter(([name]) => matches(name)))
+          data.trash.unshift({ item, images, docs: data.docs.filter(d => matches(d.name)), folders: data.folders.filter(matches) })
+          for (const name of Object.keys(images)) delete data.images[name]
           data.docs = data.docs.filter(d => !matches(d.name))
           data.folders = data.folders.filter(n => !matches(n))
           save(data)
@@ -183,12 +196,20 @@ async function handle(cmd, a) {
         case 'restoreTrash': {
           const found = data.trash?.find(({ item }) => item.path === path && item.id === a.request.id && item.stamp === a.request.stamp)
           if (!found) throw 'conflict'
-          if (data.docs.some(d => d.name === path || d.name.startsWith(path + '/')) || data.folders.includes(path)) throw 'exists'
-          data.docs.push(...found.docs)
-          data.folders.push(...found.folders)
+          const leaf = path.split('/').at(-1)
+          const name = a.request.name ?? leaf
+          if (!name || typeof name !== 'string' || /^[.]|[\\\/:\p{Cc}]/u.test(name) || new TextEncoder().encode(name).length > 255) throw 'escape'
+          if (!found.item.folder && !name.toLowerCase().endsWith(leaf.slice(leaf.lastIndexOf('.')).toLowerCase())) throw 'unsupported'
+          const target = path.slice(0, -leaf.length) + name
+          if (new TextEncoder().encode(target).length > 4096) throw 'escape'
+          if (occupied(data, target)) throw 'exists'
+          const move = original => target + original.slice(path.length)
+          data.docs.push(...found.docs.map(d => ({ ...d, name: move(d.name) })))
+          data.folders.push(...found.folders.map(move))
+          data.images = { ...data.images, ...moveImages(found.images, move) }
           data.trash.splice(data.trash.indexOf(found), 1)
           save(data)
-          return
+          return target
         }
         case 'readCanvas': return { content: find(data, path).text, revision: await sha(find(data, path).text) }
         case 'writeCanvas': {

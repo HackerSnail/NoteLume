@@ -1,27 +1,50 @@
-import { root, activeVault, local, switchVault, native, invoke, privateDaily, canvasRevision, captureAccess } from './commands.js'
+import { root, activeVault, local, switchVault, native, invoke, privateDaily, canvasRevision, captureAccess, readCanvasForEdit } from './commands.js'
 import { seedNotes, msg } from './messages.js'
-import { ask, confirm, message, save } from './dialog.js'
+import { ask, confirm, grantEvents, message, save } from './dialog.js'
 import { t } from '../i18n.js'
-import { mount, updateLibrary } from './ui.js'
+import { mount, populateEmpty, updateLibrary } from './ui.js'
 import { aiPreferences } from './ai-preferences.js'
 import { exportBundle, exportPage } from './export.js'
 import { exportPdf } from './pdf.js'
-import { preserveParagraphSpaces } from './markdown.js'
+import { fitsNote, preserveParagraphSpaces } from './markdown.js'
+import { sourceMeta } from './notebook.js'
+import { mountOutlineWindow } from './outline.js'
+import { watchReading } from './reading.js'
 import { reviewExternal, bindDocumentDrop, bindDocumentOpen } from './external.js'
 import { createTreeView } from './tree-view.js'
 import { createHarmonyClips } from './clips.js'
+import { images } from './images.js'
+import { presentTouchMenu } from './touch-menu.js'
+export { writeClipboardText } from './commands.js'
 
 export const platform = {
   treeView: createTreeView(),
+  populateEmpty,
+  images,
+  presentTouchMenu,
   createClipSettings: createHarmonyClips,
   captureAccess,
+  grantEvents,
+  reviewGitSync: true,
   accessLost: () => !!activeVault()?.revoked,
+  retryIndexLabel: () => msg('retry_index'),
+  largeNotePrompt: () => msg('large_note_switch'),
+  onLargeFallback: failed => { void message(msg(failed ? 'large_note_failed' : 'large_note_source')) },
+  allowReplacement(text, format, copies) {
+    if (fitsNote(text, format, copies)) return true
+    void message(msg('replace_too_large'))
+    return false
+  },
   reviewExternal,
   bindDocumentDrop,
   bindDocumentOpen,
   preserveParagraphSpaces,
+  sourceMeta,
+  mountOutlineWindow,
+  watchReading,
   exportPdf,
   canvas: {
+    readForEdit: readCanvasForEdit,
     snapshot: path => ({ rootId: activeVault().session.vaultId, revision: canvasRevision(path), content: '' }),
     read: (vaultRoot, path) => invoke('peek_canvas', { vaultRoot, path }),
     async saveCopy(defaultPath, content) {
@@ -83,7 +106,10 @@ export const platform = {
   },
   supports(id) {
     if (['app.qdInstallPackage', 'app.qdVaultFiles'].includes(id)) return native
-    return !id.startsWith('app.git.') || (native && ['app.git.refresh', 'app.git.commit', 'app.git.init'].includes(id))
+    return !id.startsWith('app.git.') || (native && [
+      'app.git.refresh', 'app.git.commit', 'app.git.init', 'app.git.fetch', 'app.git.pull',
+      'app.git.pullMerge', 'app.git.push', 'app.git.remote',
+    ].includes(id))
   },
   async restore(store) {
     aiPreferences.init(store)
@@ -118,7 +144,10 @@ export const platform = {
       this.selecting = false
     }
   },
-  ready(api) { this.drawers = mount(api) },
+  ready(api) {
+    images.install()
+    this.drawers = mount(api, this.treeView)
+  },
 }
 
 async function choose(isClean, reconnect) {

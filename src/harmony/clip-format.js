@@ -51,6 +51,24 @@ export function clipUrl(input) {
   return { site: parsed.hostname, url: parsed.href.replaceAll('(', '%28').replaceAll(')', '%29') }
 }
 
+// Ignore every field other than text, optional title and the link flag.
+// A share must never supply a template, destination or receiver queue ID.
+export function sharedClip(input) {
+  const text = input?.text
+  if (typeof text !== 'string' || !text.trim() || text.includes('\0')) fail('clip_empty')
+  const title = typeof input.title === 'string' ? clean(input.title) : ''
+  if (size(title) + size(text) > 200 * 1024) fail('too_large')
+  const raw = text.trim()
+  const link = input.link === true || /^https?:\/\/\S+$/i.test(raw)
+  const url = link ? clipUrl(raw) : null
+  const fallback = url?.site || clean(raw.split(/\r?\n/, 1)[0]).replace(/^#+\s*/, '')
+  const heading = Array.from(title && title !== raw ? title : fallback).slice(0, 80).join('')
+  return {
+    title: heading, url: url?.url || '', markdown: url ? '' : text,
+    clipType: url ? 'page' : 'selection',
+  }
+}
+
 function fileName(pattern, vars) {
   if (pattern.length > 1024) fail('too_large')
   const result = render(pattern, vars).split(/[\\/]/).at(-1).replace(/\.md$/i, '')

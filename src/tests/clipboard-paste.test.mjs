@@ -6,7 +6,7 @@
 // tauri-bridge.js 的 readClipboardText() 改成有 IPC 通道时懒加载 clipboard-manager 插件
 // （Rust 侧 arboard 直读，不进网页权限模型），只有纯 web 预览才落回 navigator.clipboard。
 // 这里钉四面：桌面分支真的只发那条 IPC 命令、剪贴板无文字时归一成空串、其它错误不吞、
-// 三个读取点与插件接线到位。写入方向不在本条改动内，另用一条守住「只改读不改写」。
+// 三个入口共享一次读取，桌面文本写入仍使用网页 Clipboard API。
 
 import assert from 'node:assert'
 import fs from 'node:fs'
@@ -149,18 +149,30 @@ await check('异常：web 分支里 clipboard 不可用（非安全上下文）�
 })
 
 // —— 接线与调用点（静态取证）——
-await check('接线：三个读取点全部换成 readClipboardText，读方向不再留网页调用', async () => {
+await check('接线：两个菜单和纯文本粘贴共用 readClip，读方向不再留网页调用', async () => {
   const js = fs.readFileSync(path.join(SRC, 'main.js'), 'utf8')
   const reads = [...js.matchAll(/await readClipboardText\(\)/g)].length
-  assert.equal(reads, 3, `readClipboardText 读取点 ${reads} 处，应为 3 处`)
+  assert.equal(reads, 1)
+  assert.match(js, /async function readClip\(\)[\s\S]{0,100}await readClipboardText\(\)/)
+  assert.match(js, /function editorClipboardOps\(inst\)[\s\S]*?paste: async[\s\S]{0,300}await readClip\(\)/)
+  assert.match(js, /function boxClipboardOps\(editable\)[\s\S]*?paste: async[\s\S]{0,300}await readClip\(\)/)
+  assert.match(js, /app\('app\.pastePlain'[\s\S]{0,700}editorClipboardOps\(inst\)\.paste\(\)/)
   const leftover = [...js.matchAll(/navigator\.clipboard\.readText/g)].length
   assert.equal(leftover, 0, `main.js 仍有 ${leftover} 处 navigator.clipboard.readText`)
 })
 
-await check('范围：写方向（writeText / write）不动，改动只覆盖读', async () => {
+await check('桌面：文本写入仍使用 navigator.clipboard，写入失败原样返回', async () => {
+  const { writeClipboardText } = await import('../platform.js')
+  const calls = []
+  installWebClipboard({ async writeText(text) { calls.push(text) } })
+  await writeClipboardText('原文\n一行')
+  assert.deepStrictEqual(calls, ['原文\n一行'])
+  installWebClipboard({ async writeText() { throw new Error('denied') } })
+  await assert.rejects(() => writeClipboardText('测试'), /denied/)
+  assert.equal(ipcCalls.length, 0)
   const js = fs.readFileSync(path.join(SRC, 'main.js'), 'utf8')
-  const writes = [...js.matchAll(/navigator\.clipboard\.(writeText|write)\(/g)].length
-  assert.ok(writes >= 3, `main.js 的网页写入调用 ${writes} 处，写方向本不该被改没`)
+  assert.equal([...js.matchAll(/await writeClipboardText\(/g)].length, 3)
+  assert.match(js, /navigator\.clipboard\.write\(\[new ClipboardItem/)
 })
 
 await check('接线：插件 JS 包在依赖里且通道名与 Rust 侧命令一致', async () => {

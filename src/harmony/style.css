@@ -1,3 +1,23 @@
+#oh-index-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 5px;
+  font-size: 13px;
+  color: var(--fg);
+}
+#oh-index-problem button {
+  min-height: 36px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--hover);
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+
 /* Only the Harmony entry loads these rules. The editor, inspector, menus,
    icons, settings and color variables all come from the desktop app. */
 html[data-tauri-platform=harmony] .win-btns,
@@ -23,16 +43,341 @@ html[data-device=preview] #nl-menubar [data-group=git] { display: none !importan
 .oh-context label:has(input:disabled) { opacity: .68; cursor: default; }
 .nl-ap:has(.oh-context) .nl-ap-label { flex: 0 0 26%; overflow-wrap: anywhere; }
 .nl-ap:has(.oh-context) .nl-ap-body { overscroll-behavior: contain; }
-.nl-ap:has(.oh-context) .nl-ap-hint, .oh-context p, .ai-empty { color: color-mix(in srgb, var(--fg) 66%, var(--bg-panel)); }
+.nl-ap:has(.oh-context) .nl-ap-hint:not(.err), .oh-context p, .ai-empty,
+.nl-att-overlay :is(.nl-ap-hint, .nl-panel-status):not(.err) { color: color-mix(in srgb, var(--fg) 74%, var(--bg-panel)); }
+.oh-local-models [role=status] { overflow-wrap: anywhere; }
+.oh-local-models progress { display: block; width: 100%; height: 8px; accent-color: var(--accent); }
 .oh-clear-key { flex: none; }
 .oh-context input { width: 16px; height: 16px; accent-color: var(--accent); }
-.oh-context p { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 0; }
+.oh-context p { font-size: 13px; line-height: 1.5; margin: 0; }
 #harmony-start-error { position: fixed; z-index: 10000; padding: 1em; bottom: 12px; left: 12px; right: 12px; color: var(--fg); background: var(--bg-panel); border: 1px solid var(--accent); border-radius: 8px; }
 dialog.oh-question { margin: auto; width: min(420px, 90vw); padding: 20px; background: var(--bg-panel); color: var(--fg); border: 1px solid var(--border); border-radius: 12px; }
 dialog.oh-question::backdrop { background: #0007; }
-dialog.oh-question p { overflow-wrap: anywhere; white-space: pre-wrap; }
+dialog.oh-question p { overflow-wrap: anywhere; white-space: pre-wrap; color: color-mix(in srgb, var(--fg) 82%, var(--bg-panel)); }
+html[data-theme=vampire] dialog.oh-question .nl-prompt-btn.primary { color: var(--bg); }
 dialog.oh-question .nl-prompt-row { flex-wrap: wrap; }
+dialog.oh-question .nl-prompt-title { overflow-wrap: anywhere; white-space: pre-line; }
+dialog.oh-question form .nl-prompt-input { min-width: 0; width: 100%; box-sizing: border-box; }
+dialog.oh-question form [role=alert] { color: color-mix(in srgb, #e5484d 72%, var(--fg)); }
+html[data-form-factor=phone] dialog.oh-question :is(.nl-prompt-btn,.nl-prompt-input) { min-height: 42px; }
+html[data-form-factor=phone] dialog.oh-question .nl-prompt-input { font-size: 16px; }
+dialog.oh-question { max-height: calc(var(--oh-viewport, 100vh) - 24px); overflow-y: auto; }
+.ProseMirror img.oh-image-hidden, .nl-img-host:has(.oh-image-load) .nl-img-grip { display: none; }
+.ProseMirror button.oh-image-load {
+  display: inline-flex;
+  align-items: center;
+  text-align: left;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.oh-image-load .nl-ico { flex-shrink: 0; }
+.oh-image-load:disabled, .nl-imgv-action:disabled { opacity: .6; }
+.oh-image-notice {
+  position: fixed;
+  z-index: 4200;
+  bottom: max(24px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--bg-panel);
+  color: var(--fg);
+  padding: 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 4px 18px #0003;
+  pointer-events: none;
+  width: max-content;
+  max-width: calc(100vw - 48px);
+  overflow-wrap: anywhere;
+}
+.nl-imgv .nl-imgv-title { min-width: 0; }
+.nl-imgv .nl-imgv-action { flex: none; }
+.nl-imgv:not(.hidden) { background: rgba(14,15,22,.96); z-index: 1900; }
+.nl-att-overlay .nl-ap-body { min-height: 0; overscroll-behavior: contain; padding-right: 0; }
+.nl-att-overlay :is(.nl-ap-label, .nl-panel-status) { overflow-wrap: anywhere; }
+.nl-att-overlay .nl-ap-row { flex: none; border-bottom: 1px solid var(--border); }
+.nl-att-overlay .nl-att-select {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+  cursor: pointer;
+  min-height: 36px;
+}
+.nl-att-overlay input { flex: none; accent-color: var(--accent); width: 17px; height: 17px; }
+.nl-att-overlay .nl-git-mini { flex: none; min-height: 32px; min-width: 32px; }
+.nl-att-overlay .nl-ap-hint { font-size: 13px; margin: 4px 0; }
+.nl-att-overlay .nl-prompt-row { flex: none; position: sticky; bottom: 0; background: var(--bg); padding-block: 8px 2px; }
+html[data-form-factor=phone] .nl-att-overlay .nl-git-mini { min-width: 40px; min-height: 40px; }
+html[data-form-factor=phone] .nl-att-overlay .nl-ap-row:has(.nl-att-select) { flex-wrap: nowrap; }
+html[data-form-factor=phone] .nl-att-overlay .nl-prompt-row { gap: 6px; margin-top: 6px; }
+.nl-imgv .nl-imgv-stage { display: flex; }
+.nl-imgv .nl-imgv-img { flex: none; margin: auto; }
+.nl-imgv .nl-imgv-img:not([src]) { display: none; }
+.nl-imgv .nl-imgv-hint { margin: auto; }
+.nl-imgv .nl-imgv-bar { background: #181920; }
+@media (max-width: 700px), (pointer: coarse) {
+  .nl-imgv .nl-imgv-bar {
+    display: grid;
+    grid-template-columns: repeat(5,minmax(0,1fr));
+    padding: 8px;
+    gap: 6px;
+  }
+  .nl-imgv .nl-imgv-spacer { display: none; }
+  .nl-imgv .nl-imgv-title { grid-column: span 5; max-width: 100%; }
+  .nl-imgv .nl-imgv-btn, .nl-imgv .nl-imgv-close {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    min-width: 0;
+    min-height: 40px;
+  }
+  .nl-imgv .nl-imgv-action { grid-column: span 2; grid-row: 2; }
+  .nl-imgv .nl-imgv-close { grid-row: 2; grid-column: 5; }
+  .nl-imgv .nl-imgv-btn[data-act=actual] { grid-column: span 2; }
+  .nl-imgv .nl-imgv-stage { padding: 8px; }
+}
+.nl-git-sync-actions, .nl-git-graph-bar { flex-wrap: wrap; }
+.nl-git-sync-actions .nl-git-btn { min-height: 28px; }
+.nl-git-sync-row .nl-git-btn { white-space: nowrap; }
+.nl-git-sync-row .nl-git-sync-remote { flex-basis: 0; }
+html[data-form-factor=phone] #insp-body { padding-inline-end: 8px; }
+html[data-form-factor=phone] #git :is(.nl-git-btn,.nl-git-fold-bar) { min-height: 36px; }
+html[data-form-factor=phone] #git .nl-git-tool-btn { min-width: 34px; justify-content: center; }
+html[data-form-factor=phone] #git .nl-git-sync-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+html[data-form-factor=phone] .nl-git-sync-actions .nl-git-btn {
+  justify-content: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-form-factor=phone] .nl-git-sync-badge { grid-column: 1 / -1; margin: 2px 0; justify-content: center; }
+html[data-form-factor=phone] #git .nl-git-commit-input { min-width: 0; font-size: 14px; }
+html[data-theme=vampire] .nl-git-btn-primary { color: var(--bg); }
+dialog.oh-git-dialog {
+  width: min(560px, 94vw);
+  padding: 18px 20px;
+  overflow: hidden;
+}
+dialog.oh-git-dialog[open] { display: flex; flex-direction: column; gap: 14px; }
+.oh-git-dialog .nl-prompt-title, .oh-git-dialog .nl-prompt-row { flex: none; margin: 0; }
+.oh-git-dialog .nl-prompt-title { display: flex; gap: 8px; align-items: center; }
+.oh-git-body {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  padding: 2px;
+}
+.oh-git-body > * { flex: none; }
+.oh-git-body p { margin: 0; font-size: 13px; line-height: 1.55; }
+.oh-git-body .nl-prompt-msg, .oh-git-body .oh-git-head, .oh-git-body .oh-git-track,
+.oh-git-body .oh-git-auth p { color: color-mix(in srgb, var(--fg) 80%, var(--bg-panel)); }
+.oh-git-dialog .nl-prompt-btn:disabled { opacity: .48; cursor: not-allowed; }
+.oh-git-dialog .nl-prompt-btn.primary:not(:disabled) { color: var(--bg); }
+.oh-git-body .oh-git-url, .oh-git-body .oh-git-head, .oh-git-direction {
+  unicode-bidi: isolate;
+  direction: ltr;
+  white-space: pre-wrap;
+}
+.oh-git-url { background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 6px; }
+.oh-git-direction { color: var(--accent); font-weight: 600; }
+.oh-git-head, .oh-git-auth p, .oh-git-track { color: var(--muted); font-size: 12px; }
+.oh-git-auth { border-top: 1px solid var(--border); padding-top: 8px; }
+.oh-git-auth summary { padding: 5px 0; cursor: pointer; font-size: 13px; }
+.oh-git-auth .nl-prompt-input { margin: 8px 0 0; width: 100%; box-sizing: border-box; }
+.oh-git-conflict {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 10px;
+  margin: 0;
+  min-width: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  gap: 10px;
+}
+.oh-git-conflict legend { max-width: 100%; padding: 0 4px; }
+.oh-git-conflict button { width: 100%; }
+.oh-git-conflict button[aria-pressed="true"] { color: var(--accent); outline: 2px solid var(--accent); }
+.oh-git-conflict pre {
+  margin: 8px 0 0;
+  padding: 8px;
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow: auto;
+  background: var(--bg);
+  font: 12px/1.5 monospace;
+}
+.oh-git-conflict > :is(button,pre,p) { grid-column: 1 / -1; }
+.oh-git-conflict > pre { margin: 0; border-inline-start: 3px solid var(--accent); }
+dialog.oh-git-dialog .oh-git-issue { color: color-mix(in srgb, #e5484d 75%, var(--fg)); margin: 0; font-size: 13px; }
+.oh-git-dialog > .oh-git-issue { max-height: 15vh; overflow-y: auto; }
+dialog.oh-git-editor {
+  width: min(940px, 94vw);
+  height: min(680px, calc(var(--oh-viewport, 100dvh) - 32px));
+  box-sizing: border-box;
+}
+.oh-git-editor .nl-prompt-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  unicode-bidi: isolate;
+  direction: ltr;
+}
+.oh-git-editor .nl-prompt-title svg { margin-inline-end: 8px; }
+.oh-git-editor .oh-git-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(146px, 1fr) auto;
+  gap: 12px;
+  flex: 1;
+}
+.oh-git-editor .oh-git-body > p { grid-column: 1 / -1; }
+.oh-git-editor section { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+.oh-git-tabs { display: flex; gap: 6px; }
+.oh-git-tabs button { flex: 1; padding-inline: 4px; }
+.oh-git-tabs button[aria-pressed=true] { background: color-mix(in srgb, var(--accent) 14%, var(--bg)); color: var(--accent); border-color: var(--accent); }
+.oh-git-result label { line-height: 30px; font-weight: 600; font-size: 14px; }
+.oh-git-reference pre, .oh-git-result textarea {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  resize: none;
+  overflow: auto;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  font: 14px/1.65 ui-monospace, monospace;
+  background: var(--bg);
+}
+.oh-git-result textarea { background: var(--hover); }
+.oh-git-result textarea:focus { border-color: var(--accent); }
+@media (max-width: 700px) {
+  dialog.oh-git-editor { height: calc(var(--oh-viewport, 100dvh) - 20px); padding: 14px; }
+  .oh-git-editor .oh-git-body { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(116px, 2fr) minmax(148px, 3fr) auto; }
+  .oh-git-result textarea { font-size: 16px; }
+}
+.oh-git-progress {
+  position: fixed;
+  z-index: 4000;
+  bottom: 34px;
+  right: 12px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  color: var(--fg);
+  box-shadow: 0 3px 14px #0003;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+@media (max-width: 600px), (pointer: coarse) {
+  .oh-git-dialog button, .oh-git-auth summary, .oh-git-auth input, .oh-git-progress button,
+  .nl-git-sync .nl-git-btn, .nl-git-graph-bar .nl-git-btn { min-height: 38px; }
+  .oh-git-auth summary { line-height: 32px; }
+  .oh-git-conflict { grid-template-columns: minmax(0, 1fr); }
+}
 #filetree :is(.tree-file, summary), #oh-library { user-select: none; -webkit-user-select: none; }
+#filetree summary, .nl-pane-strip .tab, .ProseMirror img { -webkit-touch-callout: none; }
+dialog.oh-actions {
+  width: min(440px, calc(100vw - 20px));
+  max-width: none;
+  max-height: calc(var(--oh-viewport, 100dvh) - 24px);
+  box-sizing: border-box;
+  color: var(--fg);
+  background: var(--bg-panel);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 10px 40px #0004;
+}
+dialog.oh-actions::backdrop { background: #0007; }
+html[data-form-factor=phone] dialog.oh-actions {
+  margin: auto auto max(10px, env(safe-area-inset-bottom));
+  bottom: max(0px, calc(100dvh - var(--oh-viewport, 100dvh)));
+}
+dialog.oh-actions > .tree-menu {
+  max-height: calc(var(--oh-viewport, 100dvh) - 30px);
+  position: static;
+  box-sizing: border-box;
+  overflow-y: auto;
+  width: 100%;
+  padding: 0 8px 8px;
+  border: 0;
+  box-shadow: none;
+}
+.oh-actions header {
+  display: flex;
+  flex: none;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  align-items: center;
+  padding: 6px 0 6px 12px;
+  gap: 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  font-size: 15px;
+  font-weight: 600;
+}
+.oh-actions header > svg { color: var(--accent); }
+.oh-actions header bdi { flex: 1; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.oh-actions header button {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  background: transparent;
+  color: var(--fg);
+  border: 0;
+  border-radius: 10px;
+}
+html dialog.oh-actions > .tree-menu .cv-menu-item { min-height: 46px; padding: 10px 12px; font-size: 15px; gap: 14px; flex: none; }
+.oh-actions .cv-menu .danger { color: color-mix(in srgb, #e5484d 80%, var(--fg)); }
+.oh-actions .cv-menu-item:active, .oh-actions header button:active { background: var(--hover); }
+.oh-actions .cv-menu-label { white-space: normal; overflow-wrap: anywhere; }
+.oh-actions .cv-menu-check { color: inherit; flex-basis: 18px; display: flex; }
+.oh-actions .nl-ico { width: 18px; height: 18px; flex: none; }
+.oh-actions .cv-menu-sep { flex: none; margin: 2px 8px; }
+html[data-form-factor=phone] #app #filetree :is(summary, .tree-file) {
+  min-height: 44px;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  white-space: normal;
+  line-height: 1.4;
+  padding-block: 6px;
+  box-sizing: border-box;
+}
+html[data-form-factor=phone] #app #filetree .is-img::before { flex: none; }
 #oh-trash { flex: none; display: grid; place-items: center; height: 26px; width: 28px; border: none; background: none; color: var(--muted); cursor: pointer; }
 #oh-trash:hover, #oh-trash:focus-visible { color: var(--accent); }
 #oh-location:not([hidden]) {
@@ -44,11 +389,17 @@ dialog.oh-question .nl-prompt-row { flex-wrap: wrap; }
 #oh-location button { border: 0; background: transparent; color: var(--muted); min-height: 28px; width: 28px; cursor: pointer; }
 #oh-location button:hover, #oh-location button:focus-visible { color: var(--accent); }
 #filetree .oh-located { outline: 1px solid var(--accent); outline-offset: -1px; border-radius: 4px; background: var(--hover); }
+#filetree :is(.tree-file, summary):focus-visible, .oh-actions .cv-menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--hover);
+}
+.oh-actions .cv-menu-item { scroll-margin-top: 60px; }
 html[data-form-factor=phone] #oh-location button { min-height: 40px; width: 40px; }
 #oh-trash-list { width: min(520px, 92vw); max-height: calc(var(--oh-viewport, 100dvh) - 32px); box-sizing: border-box; }
 #oh-trash-list[open] { display: flex; flex-direction: column; gap: 12px; }
 #oh-trash-list :is(h2,p) { margin: 0; }
-#oh-trash-list :is(p,small) { color: var(--muted); font-size: 13px; }
+#oh-trash-list :is(p,small) { color: color-mix(in srgb, var(--fg) 74%, var(--bg-panel)); font-size: 13px; }
 #oh-trash-list > button { align-self: flex-end; }
 .oh-trash-items { overflow-y: auto; overscroll-behavior: contain; }
 .oh-trash-items > div { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--border); padding: 12px 0; }
@@ -63,6 +414,11 @@ html[data-access-lost] :is(#git,#plugins,#outline,#tags,#tags-global,#tags-globa
 .oh-plugin-body pre { white-space: pre-wrap; background: var(--bg-panel); padding: 10px; border-radius: 6px; }
 #plugins .plugin-status.err { white-space: normal; overflow-wrap: anywhere; }
 #plugins .plugin-cmds { padding-left: 0; }
+#plugins .oh-plugin-rule {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px;
+  font-size: 12px; line-height: 1.5; cursor: pointer; overflow-wrap: anywhere;
+}
+#plugins .oh-plugin-rule input { flex: none; margin: 0; accent-color: var(--accent); }
 #plugins .plugin-cmd { white-space: normal; overflow-wrap: anywhere; min-height: 28px; }
 html[data-form-factor=phone] :is(#plugins, .oh-plugin-consent) button { min-height: 38px; }
 #oh-reconnect {
@@ -90,6 +446,37 @@ html[data-access-lost] #oh-reconnect { display: block; }
   #app .editor { padding-right: 22px; }
 }
 html[data-form-factor=phone] { --oh-bar: 48px; }
+.nl-pane-empty :is(.oh-empty-browse,.oh-empty-new) { display: none; }
+html[data-form-factor=phone] .nl-pane-empty .oh-empty-tip { display: none; }
+html[data-form-factor=phone] .nl-pane-empty {
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 20px;
+}
+html[data-form-factor=phone] .nl-pane-empty button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: min(100%, 216px);
+  min-height: 46px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  color: var(--fg);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  font-size: 15px;
+  pointer-events: auto;
+}
+html[data-form-factor=phone] .nl-pane-empty .oh-empty-browse {
+  color: var(--accent);
+  border-color: currentColor;
+}
+html[data-form-factor=phone] .nl-pane-empty button:is(:active,:focus-visible) { background: var(--hover); }
+html[data-form-factor=phone] .nl-pane-empty .nl-ico { width: 18px; height: 18px; }
+@media (min-width: 514px) and (max-height: 400px) {
+  html[data-form-factor=phone] .nl-pane-empty { flex-direction: row; }
+}
 #app {
   position: fixed;
   top: var(--oh-top, 0);
@@ -106,23 +493,52 @@ html[data-form-factor=phone] #nl-menubar button:not([data-group=file]) { display
 html[data-form-factor=phone] #app .toolbar button { min-width: 36px; min-height: 40px; padding: 6px; flex: none; }
 html[data-form-factor=phone] #app .toolbar button .nl-ico { width: 17px; height: 17px; }
 html[data-form-factor=phone] #app #oh-phone { display: flex !important; align-items: center; }
+html[data-form-factor=phone] #app #oh-source[aria-pressed=true] {
+  color: var(--accent);
+  background: var(--hover);
+  box-shadow: inset 0 -2px currentColor;
+}
+html[data-form-factor=phone] #app #oh-phone button:disabled { opacity: .42; cursor: default; }
 html[data-form-factor=phone] #app .toolbar .side-corner { display: flex; gap: 0; order: -1; }
 html[data-form-factor=phone] #app .toolbar .side-corner-btn { border: 0; color: var(--fg); background: none; opacity: .86; }
 html[data-form-factor=phone] #app .toolbar .side-corner-btn[aria-expanded=true] { color: var(--accent); background: var(--hover); }
 html[data-form-factor=phone] #app .toolbar .side-corner-btn[data-tab=outline] { display: none; }
+#note-warning .nl-ico { display: none; }
 html[data-form-factor=phone] #app #note-warning:not([hidden]) {
-  position: absolute;
-  z-index: 24;
-  left: 8px;
+  position: relative;
+  flex: none;
+  justify-content: center;
   margin: 0;
-  bottom: 12px;
-  background: var(--bg-panel);
+  padding: 4px;
+}
+html[data-form-factor=phone] #app #note-warning:not([data-alert]) {
+  border-color: transparent;
   color: var(--accent);
-  border: 1px solid var(--accent);
-  border-radius: 9px;
-  max-width: calc(100% - 20px);
+}
+html[data-form-factor=phone] #note-warning .nl-ico { display: inline-block; }
+html[data-form-factor=phone] #note-warning span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   overflow: hidden;
-  text-overflow: ellipsis;
+  clip-path: inset(50%);
+}
+html[data-form-factor=phone] #note-warning:not([data-alert])::after {
+  content: attr(data-count);
+  position: absolute;
+  right: 0;
+  top: 0;
+  min-width: 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--bg);
+  font: 600 10px/14px system-ui, sans-serif;
+}
+@media (max-width: 404px) {
+  html[data-form-factor=phone] #app .toolbar:has(#note-warning:not([hidden])):has(#oh-panes:not([hidden])) #oh-commands { display: none; }
+}
+@media (max-width: 345px) {
+  html[data-form-factor=phone] #app .toolbar:has(#note-warning:not([hidden])):has(#oh-panes:not([hidden])) button { min-width: 30px; }
 }
 html[data-form-factor=phone] #app :is(.sidebar,.inspector) {
   display: none !important;
@@ -302,13 +718,132 @@ html[data-form-factor=pc] #oh-library #oh-open { width: 28px; height: 28px; }
 #oh-library button { width: 42px; height: 40px; background: transparent; border: 0; color: var(--fg); }
 #oh-library .nl-ico { width: 18px; height: 18px; }
 html[data-form-factor=phone] #app :is(.side-tab,.tree-file,.outline-item,.search-input) { min-height: 38px; font-size: 15px; }
+.oh-long-outline { --oh-outline-height: 24px; position: relative; flex: none; overflow-anchor: none; }
+.oh-long-outline > .outline-row { position: absolute; width: 100%; height: var(--oh-outline-height); }
+.oh-long-outline .outline-item, .oh-long-outline button.outline-caret { height: 100%; }
+html[data-form-factor=phone] .oh-long-outline { --oh-outline-height: 42px; }
+html[data-form-factor=phone] #app .outline-caret { width: 32px; height: 38px; }
+html[data-form-factor=phone] #app .outline-caret .nl-ico { width: 14px; height: 14px; }
+html[data-form-factor=phone] #app .outline-item { line-height: 34px; }
+html[data-form-factor=phone] #app .oh-long-outline .outline-item { line-height: 38px; }
+html[data-form-factor=phone] #app .oh-long-outline button.outline-caret { height: 100%; }
+html[data-form-factor=phone] #app .outline-toolbar button { min-width: 40px; min-height: 36px; font-size: 13px; }
 html[data-form-factor=phone] #app .tree-file { display: flex; align-items: center; }
+html[data-form-factor=phone] #app :is(.link-item,.tag-doc-item) {
+  min-height: 38px;
+  line-height: 32px;
+  font-size: 15px;
+}
+html[data-form-factor=phone] #app .tag-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
 html[data-form-factor=phone] #app .nl-pane-strip { flex: none; height: 38px; }
 html[data-form-factor=phone] #app .nl-pane-strip:not(.tabbar-hidden, .hidden) + .nl-fmt-bar { top: 38px; }
 html[data-form-factor=phone] #app .tab { font-size: 14px; height: 37px; min-width: 0; max-width: 75vw; }
 html[data-form-factor=phone] #app .tab-x { width: 28px; height: 30px; }
-html[data-form-factor=phone] #app .nl-fmt-bar { overflow-x: auto; min-height: 36px; }
-html[data-form-factor=phone] #app .nl-fmt-bar button { width: 38px; height: 34px; flex: none; }
+html:not([data-form-factor=phone]) :is(.nl-fmt-btn[data-history], .nl-fmt-bar.nl-fmt-source),
+.nl-fmt-source .nl-fmt-btn:not([data-mark=""]) { display: none; }
+html[data-form-factor=phone] #app .nl-fmt-bar {
+  overflow-x: auto;
+  gap: 0;
+  padding: 1px 4px;
+  min-height: 42px;
+}
+html[data-form-factor=phone] #app .nl-fmt-bar button {
+  flex: 0 1 46px;
+  min-width: 36px;
+  height: 40px;
+  font-size: 15px;
+  touch-action: manipulation;
+}
+html[data-form-factor=phone] .nl-fmt-btn .nl-ico { width: 17px; height: 17px; }
+html[data-form-factor=phone] .nl-fmt-btn:disabled { opacity: .4; cursor: default; background: transparent; }
+/* A floating keyboard can cover the bottom half on a touch PC with no
+   resize or reported keyboard edge. Let even the final match scroll up.
+   A fixed keyboard or short window already has its own reduced viewport. */
+@media (min-height: 520px) {
+  html:not([data-keyboard-resized]) .nl-pane:has(> .nl-find-anchor > .nl-find-bar.show[data-touch]) > .nl-pane-body {
+    padding-bottom: 50dvh;
+  }
+}
+/* The find controls take the formatting row's place while searching. A
+   floating replacement row would cover the first line on narrow phones. */
+html[data-form-factor=phone] #app .nl-find-anchor { display: contents; }
+html[data-form-factor=phone] #app .nl-pane:has(.nl-find-bar.show) > .nl-fmt-bar { display: none; }
+html[data-form-factor=phone] #app .nl-pane-strip { order: -2; }
+html[data-form-factor=phone] #app .nl-find-bar.show {
+  position: sticky;
+  top: 0 !important;
+  right: auto;
+  order: -1;
+  flex: none;
+  max-width: 100%;
+  gap: 4px;
+  padding: 4px 6px;
+  box-shadow: none;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+html[data-form-factor=phone]:not([data-short-viewport]) #app .nl-pane:has(> .nl-pane-strip:not(.tabbar-hidden,.hidden)) > .nl-find-anchor > .nl-find-bar.show { top: 38px !important; }
+html[data-form-factor=phone] #app .nl-find-row { gap: 2px; }
+html[data-form-factor=phone] #app .nl-find-btn {
+  min-width: 36px;
+  min-height: 36px;
+  touch-action: manipulation;
+}
+html[data-form-factor=phone] #app .nl-find-replace-btn { padding: 0 7px; }
+html[data-form-factor=phone] #app .nl-find-input { height: 36px; font-size: 16px; }
+html[data-form-factor=phone] #app .nl-find-count { max-width: 80px; overflow-wrap: anywhere; }
+html[data-form-factor=phone][data-short-viewport] #app .nl-pane:has(.nl-find-bar.show) > .nl-pane-strip { display: none; }
+@media (min-width: 620px) {
+  html[data-form-factor=phone][data-short-viewport] #app .nl-find-bar.show { flex-direction: row; }
+  html[data-form-factor=phone][data-short-viewport] #app .nl-find-row { flex: 1 1 0; }
+}
+.nl-pane > .nl-hl-bar { max-width: calc(100% - 12px); box-sizing: border-box; }
+html[data-form-factor=phone] .nl-hl-bar {
+  width: min(392px, calc(100% - 12px));
+  padding: 4px 6px;
+}
+html[data-form-factor=phone] .nl-hl-row {
+  min-width: 0;
+  gap: 0;
+  justify-content: space-between;
+}
+html[data-form-factor=phone] .nl-hl-row + .nl-hl-row { margin-top: 3px; padding-top: 3px; }
+html[data-form-factor=phone] .nl-hl-row button { height: 36px; touch-action: manipulation; }
+html[data-form-factor=phone] :is(.nl-hl-swatch,.nl-hl-custom-btn) { flex: 1 1 32px; min-width: 28px; }
+html[data-form-factor=phone] .nl-hl-sep { display: none; }
+html[data-form-factor=phone] .nl-hl-clear { flex: none; padding: 2px 5px; }
+html[data-form-factor=phone] .nl-hl-ai-btn { flex: 1 0 auto; justify-content: center; padding: 4px 6px; }
+html[data-form-factor=phone] .nl-hl-pop { max-height: calc(var(--oh-viewport, 100dvh) - 12px); overflow: auto; }
+html[data-form-factor=phone] .nl-hl-pop-grid { grid-template-columns: repeat(7, 32px); gap: 6px; }
+html[data-form-factor=phone] .nl-hl-pop-swatch { width: 32px; height: 32px; }
+html[data-form-factor=phone] .nl-hl-pop-custom { min-height: 38px; }
+@media (max-width: 389px) {
+  html[data-form-factor=phone] .nl-hl-ai-btn .nl-ico { display: none; }
+}
+html[data-form-factor=phone][data-short-viewport] .nl-hl-bar.show {
+  width: min(712px, calc(100% - 12px));
+  flex-direction: row;
+  overflow-x: auto;
+}
+html[data-form-factor=phone][data-short-viewport] .nl-hl-row { min-width: max-content; }
+html[data-form-factor=phone][data-short-viewport] .nl-hl-row + .nl-hl-row {
+  margin: 0 0 0 4px;
+  padding: 0 0 0 4px;
+  border-top: 0;
+  border-left: 1px solid var(--border);
+}
+/* A short landscape keyboard can leave room for just a few lines. Keep
+   tabs accessible as soon as the editor blurs or the keyboard closes. */
+html[data-form-factor=phone][data-short-viewport] #app .nl-pane:has(:is(.ProseMirror,.cm-content):focus) > .nl-pane-strip { display: none; }
+html[data-form-factor=phone][data-short-viewport] #app .nl-pane:has(:is(.ProseMirror,.cm-content):focus) > .nl-fmt-bar { top: 0; }
 html[data-form-factor=phone] #app .nl-split { display: contents; }
 html[data-form-factor=phone] #app .nl-split .nl-pane:not(.focused) { display: none; }
 html[data-form-factor=phone] #app .nl-pane { flex: 1 1 auto !important; width: 100% !important; }
@@ -346,8 +881,8 @@ html[data-form-factor=phone] .cv-surface:has(.cv-edit) .cv-minimap { visibility:
   html[data-form-factor=phone] .cv-minimap { width: 72px; height: 48px; }
 }
 html[data-form-factor=phone] #app .editor { padding: 24px 18px 84px; }
-html[data-form-factor=phone] #app .editor.nl-has-gutter { padding-left: 32px; }
-html[data-form-factor=phone] #app .nl-ln-gutter { width: 28px; }
+html[data-form-factor=phone] #app .editor.nl-has-gutter { padding-left: calc(32px + var(--nl-ln-extra, 0px)); }
+html[data-form-factor=phone] #app .nl-ln-gutter { width: calc(28px + var(--nl-ln-extra, 0px)); }
 html[data-form-factor=phone] #app .nl-ln-num { right: 7px; font-size: 10px; }
 html[data-form-factor=phone] #app .ProseMirror h1 { font-size: 1.65em; }
 html[data-form-factor=phone] #app .ProseMirror h2 { font-size: 1.32em; }

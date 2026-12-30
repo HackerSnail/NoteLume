@@ -2,12 +2,13 @@
 // A package stays disabled until the user reviews its exact source. Consent
 // lasts for just this grant. No source is imported into the editor WebView.
 import { parseAndValidateManifest, scopeMeta } from '../plugin-manifest.js'
+import { closeHistory } from 'prosemirror-history'
 import { t } from '../i18n.js'
 import { setIcon } from '../icons.js'
 import { activeVault, invoke, local, native } from './commands.js'
 import { message } from './dialog.js'
 import { msg } from './messages.js'
-import { pluginClient, pluginEffects, registrations, snapshot } from './plugin-host.js'
+import { inputReplacement, pluginClient, pluginEffects, registrations, snapshot } from './plugin-host.js'
 
 const element = (tag, cls, text) => {
   const node = document.createElement(tag)
@@ -55,9 +56,12 @@ function consent(record, vault, source, signal) {
 export function createPluginManager(deps) {
   const { getView, getVaultRoot, panelEl, commandRegistry, getDocument, onCommands, getOverrides } = deps
   let grant, controller, records = [], legacy = [], busy = false, notice = ''
+  let inputTurn = 0
   const live = rec => !!grant && activeVault() === grant && grant.root === getVaultRoot() &&
     !grant.revoked && records.includes(rec) && !controller.signal.aborted
   function stop(rec) {
+    inputTurn++
+    rec.typing = false
     clearTimeout(rec.timer)
     rec.client?.stop()
     rec.client = null
@@ -89,6 +93,7 @@ export function createPluginManager(deps) {
     if (!current || current.revoked || current.root !== getVaultRoot()) return
     grant = current
     const token = controller = new AbortController()
+    document.addEventListener('beforeinput', onInput, { capture: true, signal: token.signal })
     busy = true
     render()
     try {
@@ -189,6 +194,57 @@ export function createPluginManager(deps) {
     }
   }
 
+  // A worker cannot take over synchronous typing. Let ProseMirror commit the
+  // keystroke first, then accept only a replacement of those same characters.
+  // IME composition, pasted text, fields and programmatic events stay local.
+  function onInput(event) {
+    const turn = ++inputTurn
+    if (event.inputType !== 'insertText' || !event.isTrusted || event.isComposing ||
+        !event.data || event.data.length > 128 || document.hidden) return
+    const rules = records.filter(r => r.typing && r.client && live(r))
+    if (!rules.length) return
+    const rel = getDocument()
+    const view = rel && getView()
+    if (!view || event.target !== view.dom || view.composing || !view.editable || !view.hasFocus()) return
+    const before = view.state
+    const { $from, from, empty } = before.selection
+    if (!empty || !$from.parent.inlineContent || $from.parent.type.spec.code || before.schema.nodes.nl_spacer) return
+    const text = event.data
+    const current = () => turn === inputTurn && !document.hidden && view === getView() &&
+      !view.isDestroyed && !view.composing && view.editable && view.hasFocus() && rel === getDocument() &&
+      !document.querySelector('dialog[open],.nl-prompt-overlay,.nl-docx-overlay,.nl-daily-overlay:not(.hidden)')
+    requestAnimationFrame(async () => {
+      if (!current()) return
+      const typed = view.state
+      const to = from + text.length
+      if (!typed.selection.empty || typed.selection.from !== to || !typed.doc.eq(before.tr.insertText(text).doc)) return
+      const job = { op: 'inputRule', text, doc: snapshot(before.doc, before.selection) }
+      for (const rec of rules) {
+        if (!current() || !live(rec) || !rec.typing || typed.doc !== view.state.doc) return
+        const client = rec.client
+        try {
+          const reply = await client.run(job)
+          if (!current() || !live(rec) || !rec.typing || client !== rec.client ||
+              typed.doc !== view.state.doc || !typed.selection.eq(view.state.selection)) return
+          const replacement = inputReplacement(reply, before.selection)
+          if (!replacement) continue
+          if (replacement !== text) {
+            view.dispatch(closeHistory(view.state.tr.insertText(replacement, from, to)).scrollIntoView())
+            view.dispatch(closeHistory(view.state.tr))
+          }
+          return
+        } catch (error) {
+          if (live(rec) && client === rec.client) {
+            stop(rec)
+            notice = rec.name + ' · ' + errorText(error)
+            render()
+          }
+          return
+        }
+      }
+    })
+  }
+
   function fire(op, path, content, root) {
     if (root !== grant?.root || !path || typeof content !== 'string') return
     for (const rec of records) if (rec.hooks.has(op)) {
@@ -237,6 +293,18 @@ export function createPluginManager(deps) {
           else { stop(rec); notice = ''; render() }
         }
         row.append(btn)
+      }
+      if (rec.hooks.has('inputRule')) {
+        const label = element('label', 'oh-plugin-rule')
+        const check = element('input', '')
+        check.type = 'checkbox'
+        check.checked = !!rec.typing
+        check.onchange = () => {
+          inputTurn++
+          if (live(rec) && rec.client) rec.typing = check.checked
+        }
+        label.append(check, element('span', '', msg('plugin_rule')))
+        row.append(label)
       }
       if (rec.commands.length) {
         const group = element('div', 'plugin-cmds')

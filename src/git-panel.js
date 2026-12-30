@@ -72,11 +72,13 @@ function relTime(sec) {
 }
 
 export function createGitPanel(deps) {
-  const { rootEl, getVaultRoot, escapeHtml, setStatus, onPullDone, openFile, remote = true } = deps
+  const { rootEl, getVaultRoot, escapeHtml, setStatus, onPullDone, openFile, remote = true, reviewSync = false } = deps
 
   let curRepoPath = null // 当前显示仓库的工作目录（可能高于 vaultRoot）
   let busy = false // 防重入（刷新/提交期间忽略并发）
   let commitMsg = '' // 提交框草稿：跨面板刷新保留，提交成功才清空（同 VS Code）
+  let commitRoot = null
+  let savedTimer = null
 
   // —— 一次性搭骨架，之后只更新内容区 ——
   rootEl.innerHTML = ''
@@ -189,7 +191,9 @@ export function createGitPanel(deps) {
       ta.style.height = Math.min(160, ta.scrollHeight) + 'px'
     }
     const syncState = () => {
-      btn.disabled = busy || !ta.value.trim() || !items.length
+      // Rendering runs while load() owns the busy flag. doCommit guards
+      // reentry, so a restored message can be submitted as soon as load ends.
+      btn.disabled = !ta.value.trim() || !items.length
       autosize()
     }
     ta.addEventListener('input', () => {
@@ -284,7 +288,7 @@ export function createGitPanel(deps) {
         p.className = 'nl-git-path'
         p.textContent = it.path
         row.append(b, p)
-        if (conflicted && remote) {
+        if (conflicted && remote && !reviewSync) {
           const tools = document.createElement('span')
           tools.className = 'nl-git-conflict-tools'
           tools.append(
@@ -557,16 +561,23 @@ export function createGitPanel(deps) {
   }
 
   function renderBody(items, commits, merging, branch) {
+    const input = body.querySelector('.nl-git-commit-input')
+    const cursor = input && input === document.activeElement ? [input.selectionStart, input.selectionEnd] : null
     body.innerHTML = ''
     const sync = remote ? buildSyncSection() : null
     const parts = []
-    if (merging && remote) parts.push(renderMergeBar(items))
+    if (merging && remote && !reviewSync) parts.push(renderMergeBar(items))
     else if (!merging) parts.push(renderCommitBox(items))
     else parts.push(el('div', 'nl-git-empty', t('git.mergeOngoing', { n: items.filter(i => i.kind === 'conflicted').length })))
 
     parts.push(renderChanges(items), renderGraph(commits, branch))
     if (sync) parts.push(sync.sec)
     body.append(...parts, diffBox)
+    if (cursor) {
+      const next = body.querySelector('.nl-git-commit-input')
+      next?.focus({ preventScroll: true })
+      next?.setSelectionRange(...cursor)
+    }
     diffBox.classList.add('hidden')
     diffBox.innerHTML = ''
     if (sync) populateSync(sync.inner) // 异步填充，不阻塞本地列表渲染
@@ -643,6 +654,9 @@ export function createGitPanel(deps) {
   // 3) local_changes / hostkey_mismatch / network / auth → 对应引导
   // 4) 其余 → 原文 + credHint
   async function handleRemoteErr(raw, opName, retryFn) {
+    // The platform's review flow has already handled credentials and
+    // translated the failure. System Git recovery instructions do not apply.
+    if (reviewSync) return messageDialog(raw)
     const { code, body, payload } = parseErrCode(raw)
     if (code === 'host_unknown' && payload && payload.host) {
       let msg = t('git.hostUnknownHead', {
@@ -775,7 +789,7 @@ export function createGitPanel(deps) {
     remoteRow.className = 'nl-git-sync-row'
     const remoteLabel = document.createElement('span')
     remoteLabel.className = 'nl-git-sync-remote' + (origin ? '' : ' nl-git-muted')
-    remoteLabel.textContent = origin ? `${origin.name} · ${origin.url}` : t('git.noRemote')
+    remoteLabel.textContent = origin ? `${origin.name} · ${origin.unsupported ? t('git.remoteEditTitle', { name: origin.name }) : origin.url}` : t('git.noRemote')
     if (origin) remoteLabel.title = origin.url
     const remoteBtn = document.createElement('button')
     remoteBtn.className = 'nl-git-btn nl-git-btn-sm'
@@ -814,10 +828,10 @@ export function createGitPanel(deps) {
     actRow.append(fetchBtn, pullBtn, pushBtn, mergeBtn, badge)
   
     // 无远端时禁用 fetch/pull/push，仅引导添加
-    fetchBtn.disabled = !origin
-    pullBtn.disabled = !origin
-    pushBtn.disabled = !origin
-    mergeBtn.disabled = !origin
+    fetchBtn.disabled = !origin || !!origin.unsupported
+    pullBtn.disabled = !origin || !!origin.unsupported
+    pushBtn.disabled = !origin || !!origin.unsupported
+    mergeBtn.disabled = !origin || !!origin.unsupported
   
     inner.append(engineRow, remoteRow, actRow)
   
@@ -872,6 +886,7 @@ export function createGitPanel(deps) {
     try {
       await retry()
     } catch (e) {
+      if (reviewSync && e.code === 'cancelled') return setStatus(t('common.cancel'))
       const raw = errText(e)
       setStatus(t('git.fetchFailed'))
       await handleRemoteErr(raw, t('git.opFetch'), retry)
@@ -888,7 +903,7 @@ export function createGitPanel(deps) {
     if (!vaultRoot) return
     // 前置提醒：工作树非空可能被快进拒 / 产生冲突
     try {
-      const items = await gitStatus(vaultRoot)
+      const items = reviewSync ? [] : await gitStatus(vaultRoot)
       if (items && items.length) {
         const ok = await confirmDialog(
           t('git.pullConfirm'),
@@ -903,13 +918,16 @@ export function createGitPanel(deps) {
     setStatus(t('git.pulling'))
     const retry = async () => {
       await gitRPullFf(vaultRoot)
+      if (vaultRoot !== getVaultRoot()) return
       setStatus(t('git.pulled'))
       if (typeof onPullDone === 'function') await onPullDone()
-      await updateBadge(badge)
+      if (reviewSync) await load()
+      else await updateBadge(badge)
     }
     try {
       await retry()
     } catch (e) {
+      if (reviewSync && e.code === 'cancelled') return setStatus(t('common.cancel'))
       const raw = errText(e)
       setStatus(t('git.pullFailed'))
       await handleRemoteErr(raw, t('git.opPull'), retry)
@@ -934,6 +952,7 @@ export function createGitPanel(deps) {
     try {
       await retry()
     } catch (e) {
+      if (reviewSync && e.code === 'cancelled') return setStatus(t('common.cancel'))
       const raw = errText(e)
       setStatus(t('git.pushFailed'))
       if (raw.startsWith('[no_upstream]')) {
@@ -959,7 +978,7 @@ export function createGitPanel(deps) {
     const vaultRoot = getVaultRoot()
     if (!vaultRoot) return
     try {
-      const items = await gitStatus(vaultRoot)
+      const items = reviewSync ? [] : await gitStatus(vaultRoot)
       if (items && items.length) {
         const ok = await confirmDialog(
           t('git.mergePullConfirm'),
@@ -974,6 +993,7 @@ export function createGitPanel(deps) {
     setStatus(t('git.merging'))
     const retry = async () => {
       const r = await gitRPullMerge(vaultRoot)
+      if (vaultRoot !== getVaultRoot()) return
       const first = (r || '').split('\n')[0].trim()
       if (first === 'CONFLICTS') {
         setStatus(t('git.conflictsPending'))
@@ -986,6 +1006,7 @@ export function createGitPanel(deps) {
     try {
       await retry()
     } catch (e) {
+      if (reviewSync && e.code === 'cancelled') return setStatus(t('common.cancel'))
       const raw = errText(e)
       setStatus(t('git.mergeFailed'))
       await handleRemoteErr(raw, t('git.opMerge'), retry)
@@ -1256,6 +1277,10 @@ export function createGitPanel(deps) {
   // load 做实际拉取与渲染，假定调用方已持有 busy（供 commit/init 完成后直接复用，避免被重入守卫吞掉）。
   async function load() {
     const vaultRoot = getVaultRoot()
+    if (commitRoot !== vaultRoot) {
+      commitRoot = vaultRoot
+      commitMsg = ''
+    }
     if (!vaultRoot) {
       curRepoPath = null
       renderPlaceholder(t('git.needVaultShow'))
@@ -1263,6 +1288,7 @@ export function createGitPanel(deps) {
     }
     try {
       const info = await gitOpen(vaultRoot)
+      if (vaultRoot !== getVaultRoot()) return
       curRepoPath = info.repoPath || null
       if (!info.isRepo) {
         renderHead(info, 0)
@@ -1279,21 +1305,35 @@ export function createGitPanel(deps) {
       } catch (_) {
         merging = false
       }
+      if (vaultRoot !== getVaultRoot()) return
       renderHead(info, items.length)
       renderBody(items, commits, merging, info.branch || '')
     } catch (e) {
-      renderPlaceholder(escapeHtml(t('git.statusReadFailed', { err: errText(e) })))
+      if (vaultRoot === getVaultRoot()) renderPlaceholder(escapeHtml(t('git.statusReadFailed', { err: errText(e) })))
     }
   }
 
   async function refresh() {
-    if (busy) return
+    if (busy) {
+      if (reviewSync) refreshAfterSave(getVaultRoot())
+      return
+    }
+    clearTimeout(savedTimer)
     busy = true
     try {
       await load()
     } finally {
       busy = false
     }
+  }
+
+  // Coalesce Harmony autosaves and refreshes arriving during a transfer.
+  // A delayed response from an old vault must never repaint a new vault.
+  function refreshAfterSave(root) {
+    clearTimeout(savedTimer)
+    savedTimer = setTimeout(() => {
+      if (getVaultRoot() === root) void refresh()
+    }, 420)
   }
 
   async function commitAll() {
@@ -1408,7 +1448,7 @@ export function createGitPanel(deps) {
     }
   }
 
-  return { refresh, open, commitAll, init, fetch: fetchRemote, pull: pullRemote, push: pushRemote, merge: mergePullViaCmd, setupRemote: setupRemoteCmd }
+  return { refresh, refreshAfterSave, open, commitAll, init, fetch: fetchRemote, pull: pullRemote, push: pushRemote, merge: mergePullViaCmd, setupRemote: setupRemoteCmd }
 }
 
 // —— 小工具 ——

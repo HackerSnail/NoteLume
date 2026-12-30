@@ -5,8 +5,11 @@ import { reviewExternal } from './external.js'
 
 const vaultLabel = () => local() ? msg('scratch') : activeVault()?.name
 
-export function ask(text, title, options) {
+export const grantEvents = ['nl:access-lost', 'nl:grant-changed']
+
+export function ask(text, title, options, { foregroundOnly = false, bindGrant = false } = {}) {
   return new Promise(resolve => {
+    if (foregroundOnly && document.hidden) { resolve(null); return }
     const dialog = document.createElement('dialog')
     dialog.className = 'nl-prompt oh-question'
     const heading = document.createElement('h2'), p = document.createElement('p')
@@ -25,7 +28,14 @@ export function ask(text, title, options) {
       row.append(button)
     }
     dialog.append(heading, p, row)
+    const cancel = () => dialog.close('cancel')
+    const visibility = () => { if (document.hidden) cancel() }
+    const events = foregroundOnly ? ['pagehide', ...grantEvents] : bindGrant ? grantEvents : []
+    for (const event of events) window.addEventListener(event, cancel)
+    if (foregroundOnly) document.addEventListener('visibilitychange', visibility)
     dialog.addEventListener('close', () => {
+      for (const event of events) window.removeEventListener(event, cancel)
+      if (foregroundOnly) document.removeEventListener('visibilitychange', visibility)
       dialog.remove()
       resolve(dialog.returnValue || null)
     }, { once: true })
@@ -37,7 +47,7 @@ export const message = async (text, options) => {
   await ask(text, options?.title, [[t('common.confirm'), 'ok', true]])
 }
 export const confirm = async (text, options) =>
-  (await ask(text, options?.title, [[t('common.cancel'), 'cancel'], [t('common.confirm'), 'ok', true]])) === 'ok'
+  (await ask(text, options?.title, [[t('common.cancel'), 'cancel'], [t('common.confirm'), 'ok', true]], { bindGrant: true })) === 'ok'
 
 export async function open(options) {
   // Choosing an output folder or a daily-note folder must never switch vaults.
@@ -80,7 +90,7 @@ export async function save({ defaultPath, title }) {
 
 // A recovery comparison is itself a modal dialog. Its child prompt must
 // also be in the top layer or the WebView will leave it inert behind the diff.
-function copyPrompt(title, name) {
+export function copyPrompt(title, name, { action = t('common.save'), suffix = '', validate } = {}) {
   return new Promise(resolve => {
     const box = document.createElement('dialog')
     box.className = 'nl-prompt oh-question'
@@ -91,8 +101,23 @@ function copyPrompt(title, name) {
     heading.className = 'nl-prompt-title'
     const input = document.createElement('input')
     input.className = 'nl-prompt-input'
+    input.setAttribute('aria-label', title)
     input.value = name
     input.required = true
+    input.autocomplete = 'off'
+    const error = document.createElement('p')
+    error.className = 'nl-prompt-msg'
+    error.setAttribute('role', 'alert')
+    error.hidden = true
+    input.oninput = () => { error.hidden = true }
+    form.onsubmit = event => {
+      const issue = validate?.(input.value.trim())
+      if (!issue) return
+      event.preventDefault()
+      error.textContent = issue
+      error.hidden = false
+      input.focus()
+    }
     const row = document.createElement('div')
     row.className = 'nl-prompt-row'
     const cancel = document.createElement('button')
@@ -104,16 +129,21 @@ function copyPrompt(title, name) {
     save.type = 'submit'
     save.className = 'nl-prompt-btn primary'
     save.value = 'save'
-    save.textContent = t('common.save')
+    save.textContent = action
     row.append(cancel, save)
-    form.append(heading, input, row)
+    form.append(heading, input, error, row)
     box.append(form)
+    const cancelCopy = () => box.close('cancel')
+    window.addEventListener('nl:access-lost', cancelCopy)
+    window.addEventListener('nl:grant-changed', cancelCopy)
     box.onclose = () => {
+      window.removeEventListener('nl:access-lost', cancelCopy)
+      window.removeEventListener('nl:grant-changed', cancelCopy)
       box.remove()
       resolve(box.returnValue === 'save' ? input.value.trim() : null)
     }
     document.body.append(box)
     box.showModal()
-    input.select()
+    input.setSelectionRange(0, name.length - suffix.length)
   })
 }

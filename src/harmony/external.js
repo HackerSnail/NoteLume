@@ -154,13 +154,14 @@ export async function reviewExternal(file, dest = '', vault = activeVault()) {
 // in ArkTS. The notification itself never contains a path or document text.
 export function bindDocumentOpen(handle, fail) {
   if (!native) return
-  const blocking = 'dialog[open],.nl-prompt-overlay,.nl-docx-overlay,.nl-palette-overlay,.nl-daily-overlay:not(.hidden),.oh-printing,#app[inert]'
+  const blocking = 'dialog[open],.nl-prompt-overlay,.nl-docx-overlay,.nl-palette-overlay,.nl-daily-overlay:not(.hidden),.nl-imgv:not(.hidden),.oh-printing,#app[inert]'
   let running = false, requested = false, pending = null
   const changes = new MutationObserver(() => { if (!document.querySelector(blocking)) void drain() })
   async function drain() {
     if (running || !requested || document.hidden || activeVault()?.revoked) return
     running = true
     changes.disconnect()
+    let skipped = 0
     try {
       while (requested && !document.hidden && !activeVault()?.revoked) {
         if (reviewing || document.querySelector(blocking)) {
@@ -170,11 +171,16 @@ export function bindDocumentOpen(handle, fail) {
         }
         if (!pending) {
           requested = false
-          try { pending = await system('takeDocument') }
+          try {
+            pending = await system('takeDocument')
+            skipped = 0
+          }
           catch (error) {
             // An unreadable FileOpen item has already been removed from the
-            // queue. A missing bridge must not turn into an endless loop.
-            requested ||= ['io', 'too_large', 'permission_lost', 'not_found'].includes(error)
+            // queue. The native queue holds eight items plus an overflow
+            // report. A disconnected bridge must not spin on cancellations.
+            skipped++
+            requested ||= skipped <= 8 && ['io', 'too_large', 'permission_lost', 'not_found', 'cancelled'].includes(error)
             if (error !== 'cancelled') await fail(new Error(explain(error)))
           }
           if (pending) requested = true

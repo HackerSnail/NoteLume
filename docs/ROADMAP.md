@@ -82,10 +82,11 @@
 - Tauri v2 原生支持 iOS/Android，但真正成本在**触屏交互重排**（侧栏/工具条/右键菜单/拖拽/悬浮预览都要改造）。已在 CHANGELOG 标"计划中"，**建议单独立项**，不占功能迭代节奏。
 - 2026-11-08 Android 首版设计完成（[spec](superpowers/specs/2026-11-08-android-mobile-design.md)）：SAF 单库锁定（首次选一次、启动直达）+ `VaultFs` 统一库内 IO、单窗格、触屏壳层，Git / 剪藏 / 打印 / 插件 / Canvas / 语音首版隐藏。实现前先过 Phase 0 构建闸口。iOS 走方向 10 / 批次 L。
 
-### 8. 鸿蒙端（HarmonyOS NEXT，社区移植版 Tauri）
+### 8. 鸿蒙手机与电脑（HarmonyOS NEXT，社区移植版 Tauri）
 - [鸿蒙手机端设计](superpowers/specs/2026-11-08-harmonyos-tauri-design.md)于 2026-12-27 修订。首版最低安装版本为 API 26.0.0，只支持经验证的本地文件夹。API 20–25 不提供同包降级，单文件模式另议。
 - 鸿蒙使用独立的 `src-tauri-ohos/` 工程，固定社区版 Tauri 工具链，复用现有 JavaScript 编辑器，Rust 通过 ArkTS 文件桥访问用户授权目录。`src/harmony/` 在构建期替换 Tauri API 与平台钩子，桌面构建不含这一层。
-- 2026-12-28：API 26 主包（arm64-v8a 与 x86_64，手机与二合一）已在本机构建并通过包内容校验，未做发布签名，未装到 HarmonyOS 设备。开鸿 API 23 测试电脑已验证启动、恢复知识库、强杀后不写入未保存内容并出现草稿入口。保存落盘、整机重启、撤权与升级安装未验证，见[鸿蒙平板与电脑复核](测试交付物/2026-12-28-鸿蒙平板与电脑复核.md)。
+- 2026-12-28 完成[首次构建和开鸿测试](测试交付物/2026-12-28-鸿蒙平板与电脑复核.md)，验证了启动、恢复知识库、强杀后不写入未保存内容并出现草稿入口。
+- 2026-12-29 至 30 日完成[鸿蒙手机与电脑复核](测试交付物/2026-12-29-鸿蒙手机与电脑复核.md)。API 26 主包声明 `phone` 与 `2in1`，同时包含 ARM64 与 x86_64。复用桌面编辑器、主题和菜单，补齐触控、剪贴板、图片、回收站、Git 同步与合并、剪藏、插件和长文编辑。开鸿 API 23 虚拟机已复验外部目录临时授权、混排与长文保存、撤销恢复、500 篇笔记索引、文件树键盘导航、分栏和浮动键盘。手机布局通过浏览器触控模拟及开鸿 320、390、740 × 360 vp 窗口预览。商用设备仍待验收。参见 [DevEco CLI 开发指南](../src-tauri-ohos/README.md)。
 - Phase 0 仍需在 API 26 设备上验证签名安装、持久授权、冷启动及整机重启后的目录操作、安全替换与草稿恢复。参考镜像使用 API 20，`FILE_ACCESS_PERSIST` 的市场审批单独核验。
 
 ### 9. 云端版（与桌面功能等价）
@@ -107,7 +108,7 @@
   本轮补充[今日速记](superpowers/specs/2026-12-27-daily-protection-design.md)、[附件清理](superpowers/specs/2026-12-27-attachment-cleanup-safety-design.md)、[多实例设置](superpowers/specs/2026-12-27-settings-concurrency-design.md)和[插件信任](superpowers/specs/2026-12-27-plugin-trust-design.md)。普通文档的跨平台文件提供方、速记重启恢复和插件沙箱仍待实施。
 - **P1（M05–M13、M23–M25）** 扩展 Windows ARM64、Linux ARM64 与国产发行版、浏览器和 ChromeOS，再按宿主能力推进 WebDAV、Firefox / Safari 剪藏、移动分享、大屏、迁移和低内存适配。
   本地资料整理与换机单列[移动修链](superpowers/specs/2026-12-27-rename-links-design.md)、[整库备份恢复](superpowers/specs/2026-12-27-vault-restore-design.md)、[跨端偏好迁移](superpowers/specs/2026-12-27-settings-transfer-design.md)。
-- **P2（M14–M18、M26）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。[M16 已构建出 API 26 主包并在开鸿测试电脑上完成首轮真机检查](测试交付物/2026-12-28-鸿蒙平板与电脑复核.md)，Phase 0 未通过。另评估[语音输入与录音清理](superpowers/specs/2026-12-27-voice-input-design.md)。设备与渠道按实际测试结果单独开放。
+- **P2（M14–M18、M26）** 分别验证云端离线写入、NAS 私有部署、[鸿蒙平板与电脑](superpowers/specs/2026-12-27-harmony-desktop-design.md)、桌面分发渠道和跨端导出打印。[M16 已完成开鸿虚拟机读写与手机触控模拟](测试交付物/2026-12-29-鸿蒙手机与电脑复核.md)，仍需 API 26 设备验收。另评估[语音输入与录音清理](superpowers/specs/2026-12-27-voice-input-design.md)。设备与渠道按实际测试结果单独开放。
 
 ## 四、建议执行批次（顺序）
 
@@ -118,7 +119,7 @@
 - **批次 E**：Git 集成——子项目 L（本地基础）✅ + 子项目 R1（远程 shell-out 认证 + 快进 pull）✅ + 子项目 R1-B（内置 libgit2 远程，免装 git）✅ + 子项目 R2（内置 push，双后端 + `[code]` 前串同张分派表）✅ + 子项目 R3（合并拉取 + 冲突暴露与解决，6 命令 × 2 引擎）✅ 均已完成；R4 经评估放弃 LFS（与内置自包含冲突），仅余可选大文件提交提示
 - **批次 F**：插件系统 v2（按依赖链拆 F1 清单+权限同意 → F2 registerNodeSpec → F3 拦截+隔离 → F4 市场）— **F1 ✅ 已完成**（文件夹化包 + 声明式清单 + 首载一律弹权限同意软闸门；破坏性：不再识别平铺 `.js`；不改 ctx、不做技术拦截属 F3）；F2/F3/F4 待做
 - **批次 G**：移动端（单独立项）— Android 首版设计完成，待实现（见 [`2026-11-08-android-mobile-design.md`](superpowers/specs/2026-11-08-android-mobile-design.md)）；iOS 走批次 L
-- **批次 H** 的[鸿蒙端设计](superpowers/specs/2026-11-08-harmonyos-tauri-design.md)已修订，待 Phase 0 验证独立构建、真机目录授权与安全保存。单篇文件读写不足以通过整库验收。
+- **批次 H** 的[鸿蒙工程](../src-tauri-ohos/README.md)已通过 DevEco CLI 独立构建，开鸿虚拟机完成多级目录读写与恢复。按[鸿蒙端设计](superpowers/specs/2026-11-08-harmonyos-tauri-design.md)，Phase 0 仍需在 API 26 手机和电脑上验证签名安装、持久授权、整机重启与安全保存。
 - **批次 K** 的[云端版设计](superpowers/specs/2026-11-08-cloud-parity-design.md)已完成，待 Phase 0。后端采用 Rust + Axum，无 Java 依赖，前端沿用 JavaScript + ProseMirror。云端独立立项，不合并 `web`，不进 `master`。
 - **批次 L**：苹果端（单独立项）— iOS / iPadOS 首版设计完成，待 Phase 0（见 [`2026-11-08-ios-mobile-design.md`](superpowers/specs/2026-11-08-ios-mobile-design.md)）；官方 Tauri，macOS 构建，bookmark 单库锁定，iPhone 单窗格 / iPad 两窗格
 - **批次 M** 的[平台与使用场景适配总览](superpowers/specs/2026-12-27-platform-adaptation-design.md)已按 P0–P2 拆分。M01 已验证 Windows 普通笔记的双进程冲突与重启恢复。M02 首轮要求关闭其余窗口和已登记进程。[更新清单与发行包复核](测试交付物/2026-12-27-更新清单与发行包复核.md)记录了四目标清单校验和历史安装包架构。下一步从候选源回读正式签名与附件，验证真实升级和重启恢复，同时复测 M01 的其他宿主和异常卷。
@@ -134,4 +135,4 @@
 - **知识图谱大图 / 复杂 3D**：维持"可选附加、不默认渲染"的既定取舍。
 
 ---
-_本文档为规划草案，随每批次落地后回填状态（未开始 / 进行中 / 已完成）。当前：批次 A/B/C/D 已完成；批次 E（Git 集成 L + R1 + R1-B + R2 + R3，R4 经评估不做 LFS）已闭环；批次 F（插件 v2）已拆 F1~F4，**F1（文件夹化清单 + 权限同意软闸门）已完成**、F2/F3/F4 待做；批次 G（移动端）Android 首版设计完成、待实现，iOS 走批次 L；批次 H（鸿蒙端）设计已修订、待 Phase 0 独立构建、真机授权与安全保存验证；批次 K（云端版）设计完成、待 Phase 0（`note-core` 抽取 + 全栈闭环）；批次 L（苹果端）设计完成、待 Phase 0（macOS 构建 + bookmark 闸口）；功能项 I（docx 导入）及其前置 **功能项 J（编辑器无损扩展：脚注 + 合并表）均已完成**。批次 M 已形成 26 份独立设计。M01 已实现桌面普通 Markdown 的首轮保护，M19–M22 的桌面保护部分实现，其余按专题验证。_
+_本文档为规划草案，随每批次落地后回填状态（未开始 / 进行中 / 已完成）。当前：批次 A/B/C/D 已完成；批次 E（Git 集成 L + R1 + R1-B + R2 + R3，R4 经评估不做 LFS）已闭环；批次 F（插件 v2）已拆 F1~F4，**F1（文件夹化清单 + 权限同意软闸门）已完成**、F2/F3/F4 待做；批次 G（移动端）Android 首版设计完成、待实现，iOS 走批次 L；批次 H（鸿蒙端）已独立构建并通过开鸿虚拟机读写复测，待 API 26 手机与电脑验证持久授权和安全保存；批次 K（云端版）设计完成、待 Phase 0（`note-core` 抽取 + 全栈闭环）；批次 L（苹果端）设计完成、待 Phase 0（macOS 构建 + bookmark 闸口）；功能项 I（docx 导入）及其前置 **功能项 J（编辑器无损扩展：脚注 + 合并表）均已完成**。批次 M 已形成 26 份独立设计。M01 已实现桌面普通 Markdown 的首轮保护，M19–M22 的桌面保护部分实现，其余按专题验证。_

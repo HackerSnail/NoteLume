@@ -132,33 +132,43 @@ function buildCodeHighlight(CM, isDark) {
 // .nl-find-match-active），两种模式的配色天然一致。
 function buildFindSupport(CM) {
   const setFind = CM.state.StateEffect.define()
-  const field = CM.state.StateField.define({
-    create: () => CM.view.Decoration.none,
-    update(deco, tr) {
-      // 编辑时先随 changes 平移（与 WYSIWYG 侧 findPlugin 的 mapping 同口径），
-      // 重算由控制器在输入后触发一次 setFind 覆盖
-      deco = deco.map(tr.changes)
-      for (const e of tr.effects) {
-        if (!e.is(setFind)) continue
-        const { matches, activeIndex } = e.value || {}
-        const len = tr.state.doc.length
-        const ranges = []
-        for (let i = 0; i < (matches ? matches.length : 0); i++) {
-          const m = matches[i]
-          // 越界 / 空区间一律丢：这里的位置是纯文本偏移，和当时那次文档快照绑定
-          if (!m || m.from < 0 || m.from >= m.to || m.to > len) continue
-          ranges.push(
-            CM.view.Decoration.mark({
-              class: 'nl-find-match' + (i === activeIndex ? ' nl-find-match-active' : ''),
-            }).range(m.from, m.to)
-          )
+  const normal = CM.view.Decoration.mark({ class: 'nl-find-match' })
+  const active = CM.view.Decoration.mark({ class: 'nl-find-match nl-find-match-active' })
+  // Keep the full result list for navigation, but only create decorations
+  // for visible lines. A frequent word can have hundreds of thousands of hits.
+  const field = CM.view.ViewPlugin.fromClass(class {
+    matches = []
+    activeIndex = -1
+    decorations = CM.view.Decoration.none
+    update(update) {
+      let changed = update.viewportChanged || update.docChanged
+      for (const tr of update.transactions) {
+        if (tr.docChanged) this.matches = []
+        for (const effect of tr.effects) {
+          if (!effect.is(setFind)) continue
+          this.matches = effect.value.matches
+          this.activeIndex = effect.value.activeIndex
+          changed = true
         }
-        deco = ranges.length ? CM.view.Decoration.set(ranges, true) : CM.view.Decoration.none
       }
-      return deco
-    },
-    provide: (f) => CM.view.EditorView.decorations.from(f),
-  })
+      if (!changed) return
+      const ranges = []
+      for (const {from, to} of update.view.visibleRanges) {
+        let i = 0, end = this.matches.length
+        while (i < end) {
+          const mid = (i + end) >>> 1
+          if (this.matches[mid].to <= from) i = mid + 1
+          else end = mid
+        }
+        for (; i < this.matches.length && this.matches[i].from < to; i++) {
+          const m = this.matches[i]
+          const a = Math.max(from, m.from), b = Math.min(to, m.to)
+          if (a < b) ranges.push((i === this.activeIndex ? active : normal).range(a, b))
+        }
+      }
+      this.decorations = CM.view.Decoration.set(ranges)
+    }
+  }, { decorations: plugin => plugin.decorations })
   return { setFind, field }
 }
 
@@ -173,7 +183,6 @@ function buildFindSupport(CM) {
  */
 export async function createSourceEditor({ mountEl, theme = 'light', onChange, themeExtra }) {
   const CM = await loadCM()
-  let applying = false // 程序化写入标志：期间不回调 onChange（避免进入/切文件被误判为“编辑”）
   const themeComp = new CM.state.Compartment()
   const editableComp = new CM.state.Compartment() // 空态（没打开文档）时整体关掉编辑
   const findSupport = buildFindSupport(CM)
@@ -188,17 +197,17 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
     // 代码块子语言 token 配色（明/暗两套，随主题）；替换 CM 默认 defaultHighlightStyle（暗底对比度不足）
     CM.language.syntaxHighlighting(buildCodeHighlight(CM, isDark)),
   ]
-  const isDark = theme !== 'light'
-
   const updateListener = CM.view.EditorView.updateListener.of((u) => {
-    if (u.docChanged && !applying && onChange) onChange(u.state.doc.toString())
+    if (u.docChanged && onChange) onChange(u.state.doc.toString())
   })
 
-  const startState = CM.state.EditorState.create({
-    doc: '',
+  // A reload starts a new undo/redo stack, even when two files have identical
+  // contents. Keep the active theme and edit permission across the reset.
+  const documentState = (doc, previous) => CM.state.EditorState.create({
+    doc,
     extensions: [
-      themeComp.of(buildExt(isDark)),
-      editableComp.of([]),
+      themeComp.of(previous ? themeComp.get(previous) : buildExt(theme !== 'light')),
+      editableComp.of(previous ? editableComp.get(previous) : []),
       CM.view.lineNumbers(),
       CM.view.EditorView.lineWrapping,
       CM.commands.history(),
@@ -212,6 +221,8 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
         codeLanguages: CM.langdata.languages,
       }),
       CM.view.keymap.of([
+        { key: 'Mod-Home', run: () => moveToEdge(false) },
+        { key: 'Mod-End', run: () => moveToEdge(true) },
         // 过滤掉 `Mod-s`：CM 内置 `save` 命令会吞掉事件且什么都不做，源码模式下 Ctrl+S
         // 无法冒泡到应用级分发器（app.save 监听在 document），表现为“没反应”。
         // 过滤掉 `Mod-/`：CM 的 toggleComment 会抢先执行，把光标所在行包成 <!-- … -->
@@ -224,18 +235,41 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
     ],
   })
 
-  const view = new CM.view.EditorView({ state: startState, parent: mountEl })
+  const view = new CM.view.EditorView({ state: documentState(''), parent: mountEl })
+
+  // Paste, picked images and metadata edits are individual user actions.
+  // Let CodeMirror map the selection for edits outside the current cursor.
+  function replaceRange(from, to, text, moveCursor = true) {
+    if (view.state.readOnly) return
+    const insert = view.state.toText(text)
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: moveCursor ? { anchor: from + insert.length } : undefined,
+      scrollIntoView: moveCursor,
+      annotations: CM.commands.isolateHistory.of('full'),
+    })
+  }
 
   // —— 查找定位的外层滚动 ——
   // 纵向滚动归 .nl-pane（.nl-source .cm-scroller 是 overflow:visible），CM 自己的
   // scrollIntoView 只对 scroller 生效、在这里等于空操作。更麻烦的是 CM 虚拟化：只渲染
   // 视口内约 50 行，命中行多半根本不在 DOM 里，量不到矩形。所以先按 lineBlockAt 的
   // 文档坐标（未渲染行由 CM 按前后行高估算，够用）滚外层，再等 CM 量完做一次精校。
-  const PANE_MARGIN = 72
   function paneOf() {
     return mountEl && mountEl.closest ? mountEl.closest('.nl-pane') : null
   }
-  function scrollPosIntoPane(pos) {
+  let revealId = 0
+  function moveToEdge(end) {
+    const pane = paneOf()
+    if (!pane || view.composing) return false
+    revealId++
+    view.dispatch({ selection:{ anchor:end ? view.state.doc.length : 0 } })
+    pane.scrollTop = end ? pane.scrollHeight : 0
+    view.requestMeasure()
+    return true
+  }
+  function scrollPosIntoPane(pos, margin = { top: 72, bottom: 72 }) {
+    const id = ++revealId, doc = view.state.doc, selection = view.state.selection
     const pane = paneOf()
     if (!pane) return
     let block = null
@@ -252,58 +286,85 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
     const top = base + block.top
     const viewTop = pane.scrollTop
     const viewBottom = viewTop + pane.clientHeight
-    // 已完整可见就不动：连续「下一个」时视图不抖
-    if (top >= viewTop + PANE_MARGIN && top + block.height <= viewBottom - PANE_MARGIN) return
-    pane.scrollTop = Math.max(0, top - PANE_MARGIN)
-    // 滚完这一帧 CM 才会渲染目标行，届时用真实矩形补一次（估算行高在多行块上会偏）
-    view.requestMeasure()
-    requestAnimationFrame(() => {
+    // A long soft-wrapped line can extend far beyond both edges of the pane.
+    // Avoid jumping back to its start when the hit itself is already visible.
+    if (top > viewBottom || top + block.height < viewTop) pane.scrollTop = Math.max(0, top - margin.top)
+    // CodeMirror can refine its estimated line heights over several frames
+    // after a large jump. Stop as soon as coordinates settle or the search
+    // is superseded by another hit, a close, a file change or a user edit.
+    let remaining = 6, stable = 0
+    function align() {
+      if (id !== revealId || doc !== view.state.doc || !view.dom.offsetWidth ||
+          !view.state.selection.eq(selection)) return
       const p = paneOf()
       if (!p) return
-      let c = null
-      try {
-        c = view.coordsAtPos(pos)
-      } catch (_) {
-        return
-      }
-      if (!c) return
+      const c = view.coordsAtPos(pos)
       const pr = p.getBoundingClientRect()
-      if (c.top < pr.top + PANE_MARGIN) p.scrollTop -= pr.top + PANE_MARGIN - c.top
-      else if (c.bottom > pr.bottom - PANE_MARGIN) p.scrollTop += c.bottom - (pr.bottom - PANE_MARGIN)
-    })
+      const before = p.scrollTop
+      if (!c) {
+        const block = view.lineBlockAt(pos)
+        p.scrollTop += view.scrollDOM.getBoundingClientRect().top - pr.top + block.top - margin.top
+      } else if (c.top < pr.top + margin.top) p.scrollTop -= pr.top + margin.top - c.top
+      else if (c.bottom > pr.bottom - margin.bottom) p.scrollTop += c.bottom - (pr.bottom - margin.bottom)
+      stable = c && p.scrollTop === before ? stable + 1 : 0
+      if (--remaining > 0 && stable < 2) {
+        view.requestMeasure()
+        requestAnimationFrame(align)
+      }
+    }
+    view.requestMeasure()
+    requestAnimationFrame(align)
+  }
+
+  function revealPosition(pos) {
+    const height = paneOf()?.clientHeight
+    if (height) scrollPosIntoPane(pos, { top: Math.min(96, height / 3), bottom: Math.min(64, height / 4) })
   }
 
   return {
     isComposing() { return view.compositionStarted },
+    revealPosition,
+    readingOffset(top, bottom) {
+      const pos = view.state.selection.main.head
+      const r = view.coordsAtPos(pos)
+      if (r && r.top >= top && r.bottom <= bottom) return pos
+      return view.posAtCoords({x:view.contentDOM.getBoundingClientRect().left + 8, y:top + 16}, false)
+    },
     setDoc(text) {
-      applying = true
-      try {
-        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: String(text == null ? '' : text) } })
-      } finally {
-        applying = false
-      }
+      revealId++
+      view.setState(documentState(String(text ?? ''), view.state))
       view.requestMeasure()
     },
     getDoc() {
       return view.state.doc.toString()
     },
-    // 光标/选区落点：切换模式时由 editor-view 按位置映射设置（保留选区范围）。CM 自己的
-    // scrollIntoView 只作用于 .cm-scroller，本应用的纵向滚动在 .editor-pane，由调用方处理。
+    // 切换模式和查找都需要滚动外层窗格。不能只测量 CM 当前渲染的几十行。
     setSelection(from, to) {
       const len = view.state.doc.length
       const a = clampSel(Number(from), len)
       const b = clampSel(to == null ? Number(from) : Number(to), len)
       view.dispatch({ selection: { anchor: a, head: b }, scrollIntoView: true })
       view.requestMeasure()
+      revealPosition(a)
     },
     getSelection() {
       const r = view.state.selection.main
       return { from: r.from, to: r.to }
     },
+    selectAll() {
+      view.focus()
+      CM.commands.selectAll(view)
+    },
+    insertAt(at, text) {
+      const from = clampSel(at, view.state.doc.length)
+      replaceRange(from, from, text)
+    },
+    replaceRange,
     // —— 查找（源码态）——
     // 位置一律是纯文本偏移（CM 坐标），与 WYSIWYG 侧的 PM 坐标是两套，互不换算：
     // 源码里看得见的是带 ** / # 的原文，命中范围本就该按原文算。
     setFindMarks(matches, activeIndex) {
+      revealId++
       view.dispatch({
         effects: findSupport.setFind.of({
           matches: matches || [],
@@ -312,16 +373,16 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
       })
     },
     // 选中命中区间并滚进可视区（查找栏「下一个 / 上一个」的落点）
-    revealRange(from, to) {
+    revealRange(from, to, margin) {
       const len = view.state.doc.length
       const a = clampSel(from, len)
       const b = clampSel(to == null ? from : to, len)
       view.dispatch({ selection: { anchor: a, head: b } })
-      scrollPosIntoPane(a)
+      scrollPosIntoPane(a, margin)
     },
     // 批量替换：ranges 须按 from 升序（findMatchesInText 顺序扫描天然满足），
     // 一个事务改完，Ctrl+Z 一步撤回，与 WYSIWYG 侧「多个命中合并成一个事务」同口径
-    replaceRanges(ranges, text) {
+    replaceRanges(ranges, text, allow) {
       if (!ranges || !ranges.length) return
       const len = view.state.doc.length
       const changes = []
@@ -332,7 +393,10 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
         changes.push({ from: a, to: b, insert: String(text == null ? '' : text) })
       }
       if (!changes.length) return
-      view.dispatch({ changes })
+      const tr = view.state.update({ changes, annotations: CM.commands.isolateHistory.of('full') })
+      if (allow && !allow(tr.newDoc.toString())) return false
+      view.dispatch(tr)
+      return true
     },
     // 查找栏打开时预填用：源码态取 CM 自己的选区，不是 PM 的
     getSelectionText() {
@@ -341,6 +405,7 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
     },
     // 关查找栏时把范围选区收成光标（不动视口，否则关个查找栏视图会跳一下）
     collapseSelection() {
+      revealId++
       const r = view.state.selection.main
       if (r.empty) return
       view.dispatch({ selection: { anchor: r.from, head: r.from } })
@@ -350,25 +415,31 @@ export async function createSourceEditor({ mountEl, theme = 'light', onChange, t
     },
     // 没有文档打开时禁止输入（与 ProseMirror 侧 setEditable 同口径）
     setEditable(enabled) {
-      view.dispatch({ effects: editableComp.reconfigure(CM.view.EditorView.editable.of(!!enabled)) })
+      view.dispatch({ effects: editableComp.reconfigure([
+        CM.view.EditorView.editable.of(!!enabled), CM.state.EditorState.readOnly.of(!enabled),
+      ]) })
     },
     focus() {
       view.focus()
       view.requestMeasure()
     },
     // 原生菜单「撤销 / 重做」在源码态的落点：此刻可见的是 CodeMirror 的历史，不是 PM
+    historyState() {
+      return { undo: CM.commands.undoDepth(view.state) > 0, redo: CM.commands.redoDepth(view.state) > 0 }
+    },
     undo() {
       view.focus()
-      return CM.commands.undo(view.state, (tr) => view.dispatch(tr), view)
+      return CM.commands.undo(view)
     },
     redo() {
       view.focus()
-      return CM.commands.redo(view.state, (tr) => view.dispatch(tr), view)
+      return CM.commands.redo(view)
     },
     refresh() {
       view.requestMeasure()
     },
     destroy() {
+      revealId++
       view.destroy()
     },
   }

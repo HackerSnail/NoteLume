@@ -116,8 +116,8 @@ export async function launch(t) {
     }
     throw new Error('Timed out waiting for ' + expression + ' ' + JSON.stringify(errors))
   }
-  const viewport = async (width, height, mobile = width < 800) => {
-    await send('Emulation.setDeviceMetricsOverride', { width, height, mobile, deviceScaleFactor: 1, screenWidth: width, screenHeight: height })
+  const viewport = async (width, height, mobile = width < 800, deviceScaleFactor = 1) => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, mobile, deviceScaleFactor, screenWidth: width, screenHeight: height })
     await pause(170)
   }
   async function open(extra = '') {
@@ -148,9 +148,12 @@ export async function launch(t) {
     await pause(160)
   }
   async function key(key, modifiers = 0) {
+    const windowsVirtualKeyCode = ({
+      Tab:9, Enter:13, Escape:27, ' ':32, PageUp:33, PageDown:34, End:35, Home:36,
+      ArrowLeft:37, ArrowUp:38, ArrowRight:39, ArrowDown:40, ContextMenu:93, F2:113, F10:121,
+    })[key] ?? key.toUpperCase().charCodeAt(0)
     for (const type of ['keyDown', 'keyUp']) {
-      await send('Input.dispatchKeyEvent', { type, key, modifiers,
-        windowsVirtualKeyCode: key === 'Escape' ? 27 : key.toUpperCase().charCodeAt(0) })
+      await send('Input.dispatchKeyEvent', { type, key, modifiers, windowsVirtualKeyCode })
     }
     await pause(120)
   }

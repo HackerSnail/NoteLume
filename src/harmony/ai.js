@@ -1,6 +1,6 @@
-// The native bridge accepts only model-list and chat requests. Its stream is
-// byte-oriented, so decode incrementally before splitting SSE lines.
-import { aiKeyHost, normalizeAiConfig } from '../ai-tasks.js'
+// Decode the native byte stream incrementally before splitting SSE or
+// the local model runner's newline-delimited JSON messages.
+import { aiKeyHost, normalizeAiConfig, OLLAMA_SUGGEST_MODEL } from '../ai-tasks.js'
 
 const reference = /^nlkey:[a-f0-9]{64}$/
 const id = () => crypto.randomUUID().replaceAll('-', '')
@@ -151,7 +151,60 @@ export class ChatStream {
   }
 }
 
-export function createAiTransport({ send, publish, explain, active, foreground = () => !document.hidden }) {
+function localModels(text) {
+  let list
+  try { list = JSON.parse(text)?.models } catch { throw 'ai_format' }
+  if (!Array.isArray(list) || list.length > 4096) throw 'ai_format'
+  const models = new Set(), tools = new Set()
+  let hasCaps = false
+  for (const item of list) {
+    const name = [item?.name, item?.model].find(value => typeof value === 'string' && value.trim())?.trim()
+    if (!name || name.length > 120 || /[\u0000-\u001f\u007f]/.test(name)) throw 'ai_format'
+    models.add(name)
+    const caps = item.capabilities
+    if (Array.isArray(caps)) {
+      hasCaps = true
+      if (caps.some(c => typeof c === 'string' && c.trim().toLowerCase() === 'tools')) tools.add(name)
+    }
+  }
+  return { state: list.length ? 'ready' : 'no_models', models: [...models].sort(), toolModels: [...tools].sort(), hasCaps }
+}
+
+class PullStream {
+  constructor(emit) {
+    this.emit = emit
+    this.pending = ''
+    this.success = false
+  }
+  push(fragment, progressOnly = false) {
+    const lines = (this.pending + fragment).split('\n')
+    this.pending = lines.pop()
+    if (this.pending.length > 65536) throw 'ai_format'
+    for (const raw of lines) {
+      if (!raw.trim()) continue
+      if (this.success || raw.length > 65536) throw 'ai_format'
+      let value
+      try { value = JSON.parse(raw) } catch { throw 'ai_format' }
+      if (value?.error) throw 'ai_provider'
+      const status = value?.status
+      if (typeof status !== 'string' || !status.trim() || status.length > 256 || /[\u0000-\u001f]/.test(status)) throw 'ai_format'
+      if (status === 'success') { this.success = true; continue }
+      const { completed, total } = value
+      const progress = { kind: 'progress', status: progressOnly ? '' : status }
+      if (Number.isSafeInteger(completed) && Number.isSafeInteger(total) && completed >= 0 && total > 0 && completed <= total) {
+        Object.assign(progress, { completed, total })
+      } else if (progressOnly) continue
+      this.emit(progress)
+    }
+  }
+  finish() {
+    this.push('\n')
+    if (!this.success) throw 'ai_truncated'
+    return { kind: 'done' }
+  }
+}
+
+export function createAiTransport({ send, publish, publishPull, explain, active, foreground = () => !document.hidden }) {
   const jobs = new Map()
   const valid = job => jobs.get(job.reqId) === job && job.session === active() && foreground()
   function cancel(reqId, notify = false) {
@@ -159,29 +212,38 @@ export function createAiTransport({ send, publish, explain, active, foreground =
     if (!job) return false
     jobs.delete(reqId)
     if (notify && job.chat) publish({ reqId, kind: 'error', error: explain('cancelled') })
+    if (notify && job.pull) publishPull({ reqId, model: job.model, kind: 'error', error: 'cancelled' })
     void send(job.session, { op: 'cancel', id: job.id }).catch(() => {})
     return true
   }
   function cancelAll() {
     for (const reqId of [...jobs.keys()]) cancel(reqId, true)
   }
-  async function run(args, chat) {
+  async function run(args, kind) {
     const { baseUrl, apiKey } = args
-    requireEndpoint(baseUrl)
-    const reqId = chat ? args.reqId : id()
+    const chat = kind === 'chat', pull = kind === 'pull', probe = kind === 'probe'
+    if (pull && args.model !== OLLAMA_SUGGEST_MODEL) throw 'operation'
+    if (!probe && !pull) requireEndpoint(baseUrl)
+    const reqId = chat || pull ? args.reqId : id()
     if (!reqId || !foreground()) throw 'cancelled'
     cancel(reqId)
-    const job = { reqId, id: id(), session: active(), chat }
+    const job = { reqId, id: id(), session: active(), chat, pull, model: args.model }
     jobs.set(reqId, job)
-    const emit = event => { if (valid(job)) publish({ reqId, ...event }) }
-    const stream = new ChatStream(emit)
+    const report = event => pull ? publishPull({ reqId, model: args.model, ...event }) : publish({ reqId, ...event })
+    const emit = event => { if (valid(job)) report(event) }
+    const stream = pull ? new PullStream(emit) : chat ? new ChatStream(emit) : null
     let text = ''
     const decoder = new TextDecoder('utf-8', { fatal: true })
     try {
-      await send(job.session, { op: 'start', id: job.id, baseUrl, apiKey, body: chat ? chatBody(args) : null })
+      const request = probe ? { op: 'ollamaProbe', id: job.id }
+        : pull ? { op: 'ollamaPull', id: job.id, model: args.model }
+          : { op: 'start', id: job.id, baseUrl, apiKey, body: chat ? chatBody(args) : null }
+      await send(job.session, request)
       while (valid(job)) {
         const batch = await send(job.session, { op: 'read', id: job.id })
         if (!valid(job)) throw 'cancelled'
+        const progressOnly = pull && batch.progressOnly === true && batch.code === 0 && !batch.done
+        if (!Number.isInteger(batch.code) || (!batch.code && !progressOnly && (batch.chunks.length || batch.done))) throw 'ai_network'
         if (batch.code && (batch.code < 200 || batch.code > 299)) {
           if (batch.code >= 300 && batch.code < 400) throw 'ai_redirect'
           throw 'HTTP ' + batch.code
@@ -189,16 +251,16 @@ export function createAiTransport({ send, publish, explain, active, foreground =
         for (const chunk of batch.chunks) {
           const bytes = Uint8Array.from(atob(chunk), c => c.charCodeAt(0))
           const fragment = decoder.decode(bytes, { stream: true })
-          if (chat) stream.push(fragment)
+          if (stream) stream.push(fragment, progressOnly)
           else text += fragment
         }
         if (!batch.done) continue
-        if (!batch.code) throw 'ai_network'
-        if (chat) {
+        if (stream) {
           stream.push(decoder.decode())
           emit(stream.finish())
           return
         }
+        if (probe) return localModels(text + decoder.decode())
         let models
         try { models = JSON.parse(text + decoder.decode()).data } catch { throw 'ai_format' }
         if (!Array.isArray(models)) throw 'ai_format'
@@ -208,8 +270,8 @@ export function createAiTransport({ send, publish, explain, active, foreground =
     } catch (reason) {
       const safe = typeof reason === 'string' && /^(ai_\w+|HTTP \d{3}|cancelled|stale|permission_lost|too_large|preview)$/.test(reason)
         ? reason : 'ai_network'
-      if (chat) {
-        if (jobs.get(reqId) === job) publish({ reqId, kind: 'error', error: explain(safe) })
+      if (stream) {
+        if (jobs.get(reqId) === job) report({ kind: 'error', error: pull && safe === 'cancelled' ? safe : explain(safe) })
       } else throw safe
     } finally {
       if (jobs.get(reqId) === job) jobs.delete(reqId)
@@ -217,5 +279,8 @@ export function createAiTransport({ send, publish, explain, active, foreground =
       await send(job.session, { op: 'cancel', id: job.id }).catch(() => {})
     }
   }
-  return { chat: args => run(args, true), models: args => run(args, false), cancel, cancelAll }
+  return {
+    chat: args => run(args, 'chat'), models: args => run(args, 'models'),
+    probe: () => run({}, 'probe'), pull: args => run(args, 'pull'), cancel, cancelAll,
+  }
 }

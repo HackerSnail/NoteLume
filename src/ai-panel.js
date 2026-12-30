@@ -7,6 +7,7 @@
 // 开 table / strikethrough 与正文渲染观感一致。
 
 import { t, onLocaleChange, getLocale } from './i18n.js'
+import { writeClipboardText } from './platform.js'
 import { setIcon } from './icons.js'
 import MarkdownIt from 'markdown-it'
 import { aiChatStream, aiChatCancel, aiChatListen, aiSkillsScan, aiModelsList, aiChatSave, aiChatRead, aiRecStart, aiRecStop, aiRecCancel, aiAsrTranscribe, aiDictationStart, aiDictationStop, aiDictationProbe, aiDictationListen } from './tauri-bridge.js'
@@ -813,7 +814,7 @@ export function createAiPanel(deps) {
     copy.textContent = t('ai.copy')
     copy.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(text)
+        await writeClipboardText(text)
         setStatus(t('ai.copied'))
       } catch { setStatus(t('ai.copyFail')) }
     })

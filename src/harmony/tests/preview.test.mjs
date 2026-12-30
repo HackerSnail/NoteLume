@@ -66,3 +66,56 @@ test('trash restores the original bytes and never replaces a new same-name item'
   assert.equal((await call('read_md_file', { rel: 'test.md' })).text, '最初的版本')
   assert.deepEqual(await file('listTrash'), [])
 })
+
+test('renamed restores cannot change directories, types or stale versions, including a second collision', async () => {
+  cache.clear()
+  const path = '资料/原件.md'
+  await call('open_scratch', { seed: [[path, '最初的版本']] })
+  const file = (action, data = {}) => call('vault_files', { request: { action, ...data } })
+  await file('trash', { path })
+  const [original] = await file('listTrash')
+  const restore = (name, extra) => file('restoreTrash', { ...original, name, ...extra })
+  for (const bad of ['../其他.md', '路径/其他.md', '.md', 'z\\z.md', 'b:c.md', '\x85.md', '画'.repeat(85) + '.md', 123]) {
+    await assert.rejects(restore(bad), e => e === 'escape')
+  }
+  await assert.rejects(restore('其他.canvas'), e => e === 'unsupported')
+  await assert.rejects(restore('其他.md', { stamp: 'outdated' }), e => e === 'conflict')
+  for (const rel of [path, '资料/原件-2.md']) {
+    await call('write_md_file', { input: { rel, text: '新的版本' } })
+    await assert.rejects(restore(rel.split('/').at(-1)), e => e === 'exists')
+  }
+  assert.deepEqual(await file('listTrash'), [original])
+  assert.equal(await restore('原件-3.MD'), '资料/原件-3.MD')
+  assert.equal((await call('read_md_file', { rel: '资料/原件-3.MD' })).text, '最初的版本')
+  assert.equal((await call('read_md_file', { rel: path })).text, '新的版本')
+  await assert.rejects(restore('原件-4.md'), e => e === 'conflict')
+})
+
+test('a clipping folder and its images can be renamed and restored as a unit beside another copy', async () => {
+  cache.clear()
+  await call('open_scratch', { seed: [] })
+  const file = (action, data = {}) => call('vault_files', { request: { action, ...data } })
+  const add = data => call('commit_clip', { clip: { path: '剪藏/文章.md', content: '![](assets/a.png)', assets: [{ name: 'a.png', data }] } })
+  const read = path => file('readImage', { path })
+  await add('YWJj')
+  await file('trash', { path: '剪藏', folder: true })
+  const [original] = await file('listTrash')
+  assert.deepEqual(await file('entries'), [])
+  await add('ZA==')
+  await assert.rejects(file('restoreTrash', original), e => e === 'exists')
+  assert.equal(await file('restoreTrash', { ...original, name: '剪藏-2' }), '剪藏-2')
+  await file('rename', { from: '剪藏-2', to: '旧剪藏' })
+  const path = '旧剪藏/assets/a.png'
+  const image = (await file('entries')).find(item => item.path === path)
+  assert.equal(image.fileKind, 'image')
+  assert.equal(await read('剪藏/assets/a.png'), 'data:image/png;base64,ZA==')
+  assert.equal(await read(path), 'data:image/png;base64,YWJj')
+  await assert.rejects(file('trash', { path, stamp: 'newer' }), e => e === 'conflict')
+  await file('trash', { path, stamp: image.stamp })
+  await assert.rejects(read(path), e => e === 'not_found')
+  const [picture] = await file('listTrash')
+  await assert.rejects(file('restoreTrash', { ...picture, name: 'b.jpg' }), e => e === 'unsupported')
+  const dest = await file('restoreTrash', { ...picture, name: 'b.PNG' })
+  assert.equal(dest, '旧剪藏/assets/b.PNG')
+  assert.equal(await read(dest), 'data:image/png;base64,YWJj')
+})

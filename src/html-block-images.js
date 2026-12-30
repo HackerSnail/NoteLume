@@ -45,6 +45,13 @@ export function hydrateBlockImages(root, getVault, cache) {
     const src = img.getAttribute('src') || img.getAttribute(PENDING_ATTR) || ''
     if (!src) continue
     if (PASSTHROUGH_RE.test(src)) {
+      if (/^https?:/i.test(src)) {
+        const images = getVault?.()?.images
+        if (images) {
+          images.defer(img, src)
+          continue
+        }
+      }
       // 外链图床对非本站 Referer 常直接 403
       img.referrerPolicy = 'no-referrer'
       continue
@@ -53,10 +60,12 @@ export function hydrateBlockImages(root, getVault, cache) {
     img.__rel = src // 查看器标题用：装成 data URI 之后原路径就不在属性里了
     const ctx = getVault()
     if (!ctx || !ctx.vaultRoot || !ctx.mdRel) continue
-    const key = ctx.vaultRoot + '|' + ctx.mdRel + '|' + src
+    const store = ctx.images?.cache || cache
+    const key = ctx.images?.key(ctx, src) || ctx.vaultRoot + '|' + ctx.mdRel + '|' + src
+    if (ctx.images) img.removeAttribute('src')
     img.__key = key
     if (img.__reading === key) continue // 这一张还在路上，补跑不能重复回源
-    const cached = cache.get(key)
+    const cached = store.get(key)
     if (cached) {
       applyImgUri(img, cached)
       continue
@@ -68,7 +77,7 @@ export function hydrateBlockImages(root, getVault, cache) {
     readImageDataUri(ctx.vaultRoot, ctx.mdRel, src)
       .then((uri) => {
         settle()
-        cache.set(key, uri)
+        store.set(key, uri)
         if (img.__key === key && img.isConnected) applyImgUri(img, uri)
       })
       .catch(() => {
@@ -116,7 +125,7 @@ export function openIslandImage(target, getVault) {
   if (!target || target.tagName !== 'IMG') return false
   const src = target.getAttribute('src')
   if (src) {
-    openImageSource(src, target.getAttribute('alt') || target.__rel || (/^https?:/i.test(src) ? src : ''))
+    openImageSource(src, target.getAttribute('alt') || target.__rel || (/^https?:/i.test(src) ? src : ''), target.__rel || src)
     return true
   }
   const pending = target.getAttribute(PENDING_ATTR)

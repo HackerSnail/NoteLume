@@ -141,6 +141,49 @@ await t('subscribe / 退订：面板关掉后不再重画，拉取本身接着�
   assert.ok(!seen.includes('done'), '退订后不该再回调')
 })
 
+await t('取消或完成后丢弃同一请求的迟到进度和错误', async () => {
+  for (const end of ['cancel', 'done']) {
+    const h = harness()
+    await h.ctl.start('a:1')
+    if (end === 'cancel') h.ctl.stop()
+    else h.fire({ reqId: h.reqId, kind: 'done' })
+    const result = h.ctl.current()
+    for (const kind of ['progress', 'error', 'done']) h.fire({ reqId: h.reqId, kind, error: 'late' })
+    assert.strictEqual(h.ctl.current(), result)
+  }
+})
+
+await t('订阅等候期间取消，订阅完成也不能启动下载', async () => {
+  let ready
+  let calls = 0
+  const ctl = createOllamaPull({
+    listen: () => new Promise(resolve => { ready = resolve }),
+    pull: async () => { calls++ }, cancel: async () => true,
+  })
+  const started = ctl.start('a:1')
+  assert.strictEqual(ctl.stop(), true)
+  ready(() => {})
+  assert.strictEqual(await started, false)
+  assert.strictEqual(calls, 0)
+  assert.strictEqual(ctl.current().error, 'cancelled')
+})
+
+await t('进度订阅失败时不启动下载，重试能重新订阅', async () => {
+  let attempts = 0, calls = 0
+  const ctl = createOllamaPull({
+    listen: async () => {
+      if (++attempts === 1) throw new Error('offline')
+      return () => {}
+    },
+    pull: async () => { calls++ },
+  })
+  await ctl.start('a:1')
+  assert.strictEqual(ctl.current().error, 'offline')
+  assert.strictEqual(calls, 0)
+  await ctl.start('a:1')
+  assert.strictEqual(calls, 1)
+})
+
 await t('顺序：订阅挂上才发拉取请求（先发会丢头几行进度）', async () => {
   const order = []
   const ctl = createOllamaPull({

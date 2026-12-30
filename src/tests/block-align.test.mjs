@@ -105,6 +105,16 @@ check('未设整体对齐的管道表仍是 GFM，不引入 HTML', () => {
   assert.strictEqual(find(parseMarkdown(out), 'table').node.attrs.align, null)
 })
 
+check('GFM 宽列的对齐冒号保留在分隔符两端，重开仍能编辑表格', () => {
+  const md = '| 地点 | 抵达 | 说明 | 其他 |\n| :--- | ---: | :---: | --- |\n| 沿河的观景台 | 08:30 | 在此处等候同伴 | 无 |\n'
+  const orig = parseMarkdown(md)
+  const out = serializeMarkdown(orig)
+  assert.match(out.split('\n')[1], /^\| :-{3,} \| -{3,}: \| :-{3,}: \| -{3,} \|$/)
+  const reopened = parseMarkdown(out)
+  assert.ok(reopened.eq(orig), '表格内容、结构和每个单元格的对齐应保持不变')
+  assert.strictEqual(serializeMarkdown(reopened), out)
+})
+
 check('合并表 + 表格整体对齐：colspan 与 align 一起幂等', () => {
   const md = '<table align="right"><tr><th colspan="2">ab</th></tr><tr><td>c</td><td>d</td></tr></table>'
   const out = serializeMarkdown(parseMarkdown(md))

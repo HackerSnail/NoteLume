@@ -63,7 +63,18 @@ export function registrations(reply, existing, overrides) {
     commands.push({ op: 'key', name, defaultKey: occupied.has(key) ? undefined : name, conflict: occupied.has(key) })
     occupied.set(key, true)
   }
-  return { commands, hooks: new Set(reply.hooks.filter(k => ['onFileOpen', 'onDocChange', 'onSave'].includes(k))) }
+  return { commands, hooks: new Set(reply.hooks.filter(k => ['onFileOpen', 'onDocChange', 'onSave', 'inputRule'].includes(k))) }
+}
+
+// A rule sees the pre-input cursor. It may propose a short, non-empty
+// substitution at that exact cursor. No other effect is allowed here.
+export function inputReplacement(reply, selection) {
+  const actions = reply?.effects
+  if (Array.isArray(actions) && !actions.length) return null
+  if (actions?.length !== 1 || actions[0]?.kind !== 'insert' || !selection?.empty) fail('plugin_denied')
+  const { insert } = pluginEffects(reply, selection, true)
+  if (!insert?.text || insert.text.length > 512 || /[\x00-\x08\x0a-\x1f\x7f]/.test(insert.text)) fail('plugin_denied')
+  return insert.text
 }
 
 export function snapshot(doc, selection) {

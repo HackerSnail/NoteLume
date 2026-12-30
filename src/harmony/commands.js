@@ -7,6 +7,7 @@ import { msg, seedNotes } from './messages.js'
 import { NotebookIndex, relativeTo, treeOf } from './notebook.js'
 import { publish } from './events.js'
 import { createAiTransport, migrateCredentials } from './ai.js'
+import { syncGit } from './git-sync.js'
 
 let call = tauriInvoke
 export const native = !!window.__TAURI_INTERNALS__
@@ -18,6 +19,12 @@ export const activeVault = () => vault
 export const canvasRevision = path => canvases.get(path)
 export const privateDaily = 'notelume://daily'
 export const system = (action, args = {}) => call('harmony_system', { action, args })
+export async function writeClipboardText(content) {
+  if (!native) return navigator.clipboard.writeText(content)
+  if (!content || document.hidden) throw new Error(msg('cancelled'))
+  try { await system('copyText', { content }) }
+  catch (code) { throw new Error(explain(code)) }
+}
 export const dirName = path => path.split('/').slice(0, -1).join('/')
 const combine = (...pieces) => pieces.filter(Boolean).join('/')
 export const aiRequest = async (current, request) => {
@@ -32,24 +39,15 @@ export const aiRequest = async (current, request) => {
 }
 export const ai = createAiTransport({
   active: activeVault, send: aiRequest, explain, publish: event => publish('nl:ai-event', event),
+  publishPull: event => publish('nl:ollama-pull', event),
 })
 
 export function explain(reason) {
   const code = String(reason?.message || reason)
   if (code.startsWith('ai_') || code.startsWith('archive_') || code.startsWith('clip_') || code.startsWith('qd_') || code === 'cancelled') return msg(code)
-  if (code === 'git_layout') return '该仓库包含笔记库范围外的路径、链接或配置。请在桌面 Git 中操作。'
-  if (code === 'git_no_head') return '找不到仓库或提交，请先初始化并提交。'
-  if (code === 'git_dirty') return '有未提交的修改或冲突，请先处理再切换版本。'
-  if (code === 'git_branch') return '分支名称无效。'
-  if (code === 'git_empty') return '没有可提交的更改。'
-  if (code === 'git_identity') return '请填写提交者姓名和邮箱。'
-  if (code === 'git_error') return 'Git 操作失败，请检查当前仓库和目录权限。'
-  if (code === 'git_owner') return 'Git 无法确认所选目录的所有者，请重新选择笔记库。'
-  if (code === 'busy') return '另一窗口正在保存，请稍后重试。'
-  if (code === 'backup') return '无法写入历史备份，原文件未更改。'
-  if (code === 'uncertain') return '无法确认写入结果，请核对文件。'
-  if (code === 'operation') return '保存操作缺少有效版本。'
-  if (code === 'unavailable') return '此功能在当前设备上不可用。'
+  if (code.startsWith('git_') || code.startsWith('image_')) return msg(code)
+  if (code === 'busy') return msg('save_busy')
+  if (['backup', 'uncertain', 'operation', 'unavailable', 'clipboard_error', 'clipboard_large'].includes(code)) return msg(code)
   if (['bridge', 'io', 'permission_lost', 'unsupported', 'stale', 'conflict', 'not_found', 'exists',
     'escape', 'encoding', 'too_large', 'draft_conflict', 'storage', 'preview', 'wrong_vault'].includes(code)) return msg(code)
   return code
@@ -144,7 +142,7 @@ export function clipDocuments(current) {
   assertActive(current)
   return index.docs.values()
 }
-export const clipEntries = current => files('entries', {}, current)
+export const vaultEntries = current => files('entries', {}, current)
 export const clipInbox = (current, request) => scoped(current, 'clip_inbox', { request })
 export async function commitClip(current, id, { clip, linked }) {
   const path = await scoped(current, 'commit_clip', { clip, id })
@@ -166,22 +164,41 @@ async function scan(current) {
   return entries
 }
 
-async function buildIndex(current) {
+function buildIndex(current) {
   const next = new NotebookIndex(current.root)
-  indexing = next
+  const job = { next }
+  current.indexFailed = false
+  indexing = job
+  job.done = readIndex(current, job).catch(reason => {
+    // A failed refresh must not make the previous set of names searchable
+    // again. A superseded read, on the other hand, no longer owns the index.
+    if (indexing !== job || current !== vault) return
+    index = new NotebookIndex(current.root)
+    current.indexFailed = true
+    throw reason
+  }).finally(() => {
+    if (indexing === job) indexing = null
+  })
+  return job.done
+}
+
+async function readIndex(current, job) {
+  const { next } = job
   const pending = (await scan(current)).filter(e => e.fileKind === 'md').map(e => e.path)
   let position = 0
   while (position < pending.length) {
-    if (indexing !== next) return
+    if (indexing !== job) return
     const batch = await files('batch', { paths: pending.slice(position, position + 48) }, current)
-    if (!batch.length) throw 'io'
-    for (const doc of batch) next.add(doc.path, doc.content)
-    position += batch.length
+    if (indexing !== job) return
+    if (!Array.isArray(batch) || !batch.length || batch.length > 48) throw 'io'
+    for (const doc of batch) {
+      if (!doc || doc.path !== pending[position++] || (doc.content !== null && typeof doc.content !== 'string')) throw 'io'
+      next.add(doc.path, doc.content)
+    }
   }
-  if (indexing !== next || current !== vault) return
+  if (indexing !== job || current !== vault) return
   next.rebuild()
   index = next
-  indexing = null
   return index.query('get_index_status', {})
 }
 
@@ -251,11 +268,24 @@ function startWatch(current) {
 
 async function readDoc(current, path) {
   if (/\.canvas$/i.test(path)) {
-    const result = await files('readCanvas', { path }, current)
-    canvases.set(path, result.revision)
-    return result.content
+    return (await files('readCanvas', { path }, current)).content
   }
   return (await read(current, path)).text
+}
+
+// An attachment scan, AI context read, or a cancelled tab switch must never
+// replace the version that protects the open board from external edits.
+export async function readCanvasForEdit(vaultRoot, path) {
+  const current = vault
+  if (!current || current.root !== vaultRoot) throw new Error(explain('stale'))
+  const { content, revision } = await invoke('peek_canvas', { vaultRoot, path })
+  return {
+    content,
+    accept() {
+      captureAccess(current)()
+      canvases.set(path, revision)
+    },
+  }
 }
 
 async function create(current, path, content) {
@@ -345,14 +375,35 @@ async function dispatch(cmd, a) {
   if (cmd !== 'stop_vault_watcher') assertActive(current)
   if (cmd === 'build_site_graph') return (await exportSnapshot(current)).graph
   if (indexOps.has(cmd)) {
-    if (cmd === 'get_index_status' && indexing) return { vaultRoot: current.root, ready: false, docs: indexing.docs.size }
-    if (indexing && (cmd === 'update_index_doc' || cmd === 'remove_index_doc')) {
+    if (cmd === 'get_index_status' && indexing) return { vaultRoot: current.root, ready: false, docs: indexing.next.docs.size }
+    if (current.indexFailed) {
+      if (cmd === 'get_index_status') return { vaultRoot: current.root, ready: false, docs: 0, failed: true }
+      // Even a successful save only accounts for one file. Keep the failed
+      // status until a complete rescan replaces it.
+      if (cmd === 'update_index_doc' || cmd === 'remove_index_doc') return
+      throw 'io'
+    }
+    // A click can arrive before the final batch or during a rescan. An empty
+    // old index must never offer to create an existing note in another folder.
+    if (cmd === 'resolve_wiki_link') {
+      while (indexing) {
+        await indexing.done
+        assertActive(current)
+      }
+      if (!index.ready) throw 'io'
+    }
+    const edit = cmd === 'update_index_doc' || cmd === 'remove_index_doc'
+    if (indexing && edit) {
       // Re-scan after edits that overlap a batched read.
       void buildIndex(current).catch(() => {})
+      return
     }
-    return index.query(cmd, a)
+    const result = index.query(cmd, a)
+    if (edit) publish('nl:index-updated', {})
+    return result
   }
   const { args, path } = a
+  if (cmd.startsWith('git_') && cmd !== 'git_r_have' && cmd !== 'git_r_info' && a.vaultRoot !== current.root) throw 'stale'
   switch (cmd) {
     case 'reveal_in_folder':
       assertActive(current)
@@ -401,9 +452,9 @@ async function dispatch(cmd, a) {
       return files('trash', { path, stamp: a.stamp, folder: !!a.folder })
     case 'list_trash': return files('listTrash')
     case 'restore_trash': {
-      await files('restoreTrash', { path, id: a.id, stamp: a.stamp }, current)
-      publish('nl:vault-changed', { vaultRoot: current.root, kind: 'restore', path })
-      return
+      const target = await files('restoreTrash', { path, id: a.id, stamp: a.stamp, name: a.name }, current)
+      publish('nl:vault-changed', { vaultRoot: current.root, kind: 'restore', path: target || path })
+      return target || path
     }
     case 'file_metadata': return files('metadata', { path })
     case 'backup_write': return snapshot(current, 'write', args.path, args.content)
@@ -412,11 +463,7 @@ async function dispatch(cmd, a) {
     case 'rebuild_index': return buildIndex(current)
     case 'start_vault_watcher': return startWatch(current)
     case 'stop_vault_watcher': return stopWatch()
-    case 'doc_preview': {
-      const preview = /\.canvas$/i.test(path)
-        ? (await files('readCanvas', { path }, current)).content : await readDoc(current, path)
-      return preview.slice(0, a.maxChars)
-    }
+    case 'doc_preview': return (await readDoc(current, path)).slice(0, a.maxChars)
     case 'read_image_data_uri': {
       const raw = a.src.split(/[?#]/)[0]
       let src
@@ -443,14 +490,29 @@ async function dispatch(cmd, a) {
       if (args.vaultRoot !== current.root) throw 'stale'
       return scoped(current, cmd, { ir: args.ir, ticket: args.outPath })
     case 'export_file': return system('export', { ticket: args.absPath, content: args.content })
-    case 'save_image_from_data_uri': return system('export', { ticket: path, data: a.dataUri.split(',')[1] })
+    case 'fetch_remote_image_data_uri':
+    case 'save_image_from_data_uri':
+    case 'copy_image_data_uri': {
+      if (!native) throw 'preview'
+      if (cmd === 'fetch_remote_image_data_uri') return scoped(current, cmd, { url: a.url })
+      if (cmd === 'save_image_from_data_uri' && !path) throw 'operation'
+      return scoped(current, 'image_output', { dataUri: a.dataUri, ticket: cmd === 'save_image_from_data_uri' ? path : null })
+    }
     case 'desktop_update_blocked': return false // UIAbility is a singleton. Updates use AppGalleryKit.
     case 'take_launch_paths': return []
     case 'sync_shortcut_name': case 'tray_set_recent': return // Managed by the launcher.
     case 'list_plugins': return native ? files('listPlugins', {}, current) : { packages: [], legacyFlat: [] }
     case 'read_plugin': return files('readPlugin', { path: a.pluginRel, manifest: a.manifestRaw }, current)
     case 'git_r_have': return null
-    case 'git_r_info': return { engine: 'builtin', builtinReady: false, gitVersion: null }
+    case 'git_r_info': return { engine: 'builtin', builtinReady: native, gitVersion: null }
+    case 'git_r_fetch': case 'git_r_pull_ff': case 'git_r_push': case 'git_r_pull_merge': {
+      if (!native) throw 'preview'
+      const operation = { git_r_fetch: 'fetch', git_r_pull_ff: 'pull', git_r_push: 'push', git_r_pull_merge: 'merge' }[cmd]
+      return syncGit({ operation, remote: a.remote, vault: local() ? msg('scratch') : current.name, explain,
+        send: (command, payload) => scoped(current, command, payload) })
+    }
+    case 'git_r_remote_list': case 'git_r_remote_add': case 'git_r_remote_set_url':
+    case 'git_r_upstream': case 'git_r_ahead_behind':
     case 'git_open': case 'git_init': case 'git_log': case 'git_status': case 'git_diff_file':
     case 'git_config_identity': case 'git_commit_all': case 'git_r_commit_files': case 'git_r_merge_state':
     case 'git_r_branch_list': case 'git_r_branch_create': case 'git_r_checkout': case 'git_r_revert':
@@ -465,7 +527,8 @@ async function dispatch(cmd, a) {
       }
       return result
     }
-    case 'ollama_probe': return { state: 'missing', models: [] }
+    case 'ollama_probe': return ai.probe()
+    case 'ollama_pull': return ai.pull(a)
     case 'ai_models_list': return ai.models(a)
     case 'ai_chat_stream': {
       if (!native) throw 'preview'

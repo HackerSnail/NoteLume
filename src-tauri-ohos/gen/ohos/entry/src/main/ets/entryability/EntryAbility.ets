@@ -1,5 +1,6 @@
 import { AbilityConstant, Want } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
+import { deviceInfo } from '@kit.BasicServicesKit'
 import { RustAbility, WebHost } from '@ohos-rs/ability'
 import * as native from 'libnotelume_ohos.so'
 import { VaultBridge } from './VaultBridge'
@@ -38,7 +39,11 @@ export default class EntryAbility extends RustAbility {
     // Touch-enabled PCs and 2-in-1 devices can send the same system Back
     // action as a phone. Give an open menu or dialog first refusal everywhere.
     WebHost.configureBackNavigation('Boolean(window.noteLumeBack && window.noteLumeBack())', () => {
-      this.context.moveAbilityToBackground().catch(() => {})
+      if (deviceInfo.deviceType === 'phone' || deviceInfo.deviceType === 'tablet') {
+        this.context.moveAbilityToBackground().catch(() => {})
+      } else {
+        this.mainWindow?.minimize().catch(() => {})
+      }
     })
     this.ready = super.onCreate(want, params)
     await this.ready

@@ -1,4 +1,5 @@
-import { common } from '@kit.AbilityKit'
+import { common, Want } from '@kit.AbilityKit'
+import { readShare } from './ShareInput'
 import { fileIo, fileUri, picker } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { WebHost } from '@ohos-rs/ability'
@@ -26,6 +27,11 @@ interface InputDocument {
   data: string
 }
 
+interface Incoming {
+  uri?: string
+  share?: Promise<DocumentReply>
+}
+
 interface WordSource {
   displayName: string
   srcB64: string
@@ -38,7 +44,7 @@ export class DocumentBridge {
   private outputs: Map<string, string> = new Map()
   private codec: util.Base64Helper = new util.Base64Helper()
   private printing: boolean = false
-  private pending: string[] = []
+  private pending: Incoming[] = []
   private overflow: boolean = false
 
   constructor(context: common.UIAbilityContext) {
@@ -55,9 +61,18 @@ export class DocumentBridge {
         /[\\/:<>\u0000-\u001f\u202a-\u202e\u2066-\u2069]/.test(doc.name) ||
         !/\.(md|markdown|canvas|docx)$/i.test(doc.name)) return false
     } catch (_) { return false }
-    if (this.pending.includes(uri)) return false
-    if (this.pending.length < 8) this.pending.push(uri)
+    if (this.pending.some(item => item.uri === uri)) return false
+    if (this.pending.length < 8) this.pending.push({ uri })
     else this.overflow = true
+    return true
+  }
+
+  enqueueShare(want: Want): boolean {
+    if (this.pending.length >= 8) this.overflow = true
+    else {
+      const share = readShare(want).catch((): DocumentReply => { return { status: 'cancelled' } })
+      this.pending.push({ share })
+    }
     return true
   }
 
@@ -75,8 +90,11 @@ export class DocumentBridge {
         this.overflow = false
         return { status: 'too_large' }
       }
-      const word = /\.docx$/i.test(new fileUri.FileUri(item).name)
-      return await this.readChosen([item], word ? 'pickDocx' : 'pickNote')
+      if (item.share) return await item.share
+      const uri = item.uri
+      if (!uri) return { status: 'cancelled' }
+      const word = /\.docx$/i.test(new fileUri.FileUri(uri).name)
+      return await this.readChosen([uri], word ? 'pickDocx' : 'pickNote')
     }
     if (command === 'saveBundle') return await this.saveBundle(data)
     if (command === 'savePdf') {
@@ -123,7 +141,8 @@ export class DocumentBridge {
       }
       return await this.pick('pickNote', data.directory ? fileUri.getUriFromPath(path) : data.uri)
     }
-    if (command === 'pickNote' || command === 'pickDocx' || command === 'pickSkill' || command === 'pickShot') {
+    if (command === 'pickNote' || command === 'pickDocx' || command === 'pickSkill' ||
+      command === 'pickShot' || command === 'pickImages') {
       return await this.pick(command)
     }
     if (command === 'save') {
@@ -142,13 +161,19 @@ export class DocumentBridge {
       this.outputs.set(ticket, chosen[0])
       return { status: 'ok', value: JSON.stringify(ticket) }
     }
-    if (command === 'export' && data.ticket) {
+    if ((command === 'export' || command === 'saveImage') && data.ticket) {
       const uri = this.outputs.get(data.ticket)
       if (!uri || (data.content === undefined && data.data === undefined)) return { status: 'unsupported' }
       this.outputs.delete(data.ticket)
+      const name = new fileUri.FileUri(uri).name
+      if (command === 'saveImage' && (!data.data || !/\.(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i.test(name))) {
+        return { status: 'image_format' }
+      }
       const bytes = data.data !== undefined ? this.codec.decodeSync(data.data) :
         util.TextEncoder.create('utf-8').encodeInto(data.content)
-      return await this.writeBytes(uri, bytes)
+      const result = await this.writeBytes(uri, bytes)
+      if (command === 'saveImage' && result.status === 'ok') result.value = name
+      return result
     }
     return { status: 'unsupported' }
   }
@@ -203,38 +228,46 @@ export class DocumentBridge {
 
   private async pick(command: string, initial?: string): Promise<DocumentReply> {
     const word = command === 'pickDocx'
+    const images = command === 'pickImages'
     const skill = command === 'pickSkill'
     const shot = command === 'pickShot'
     const view = new picker.DocumentViewPicker(this.context)
     const options = new picker.DocumentSelectOptions()
     if (initial) options.defaultFilePathUri = initial
-    options.maxSelectNumber = word ? 8 : 1
-    options.fileSuffixFilters = shot ? ['.png', '.jpg', '.jpeg', '.webp'] :
-      (word ? ['.docx'] : (skill ? ['.md', '.markdown'] : ['.md', '.markdown', '.canvas']))
+    options.maxSelectNumber = word || images ? 8 : 1
+    // Each option in the PC selector is a separate filter. Keep the
+    // supported formats together so mixed batches can be selected.
+    options.fileSuffixFilters = images ? ['PNG, JPEG, GIF, WebP, BMP, ICO, AVIF, SVG|.png,.jpg,.jpeg,.gif,.webp,.bmp,.ico,.avif,.svg'] :
+      shot ? ['PNG, JPEG, WebP|.png,.jpg,.jpeg,.webp'] :
+      (word ? ['Word|.docx'] : (skill ? ['Markdown|.md,.markdown'] : ['Markdown, Canvas|.md,.markdown,.canvas']))
     const chosen = await view.select(options)
     if (!chosen || chosen.length === 0) return { status: 'cancelled' }
+    if (chosen.length > options.maxSelectNumber) return { status: images ? 'image_batch' : 'too_large' }
     return await this.readChosen(chosen, command)
   }
 
   private async readChosen(chosen: string[], command: string): Promise<DocumentReply> {
     const word = command === 'pickDocx'
+    const images = command === 'pickImages'
     const skill = command === 'pickSkill'
     const shot = command === 'pickShot'
     const sources: WordSource[] = []
-    let remaining = shot ? 5 * 1024 * 1024 :
+    const attachments: InputDocument[] = []
+    let remaining = images ? 24 * 1024 * 1024 : shot ? 5 * 1024 * 1024 :
       (skill ? 512 * 1024 : (word ? 32 * 1024 * 1024 : 8 * 1024 * 1024))
     for (const uri of chosen) {
       const name = new fileUri.FileUri(uri).name
       if (skill && !/\.(md|markdown)$/i.test(name)) return { status: 'unsupported' }
-      const valid = shot ? /\.(png|jpe?g|webp)$/i.test(name) :
+      const valid = images ? /\.(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i.test(name) :
+        shot ? /\.(png|jpe?g|webp)$/i.test(name) :
         (word ? /\.docx$/i.test(name) : /\.(md|markdown|canvas)$/i.test(name))
       if (!name || name.startsWith('.') || !valid) {
-        return { status: 'unsupported' }
+        return { status: images ? 'image_format' : 'unsupported' }
       }
       const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY)
       try {
         const info = await fileIo.stat(file.fd)
-        if (!info.isFile() || info.size > remaining) return { status: 'too_large' }
+        if (!info.isFile() || info.size > remaining) return { status: images ? 'image_batch' : 'too_large' }
         remaining -= info.size
         const bytes = new Uint8Array(info.size)
         let offset = 0
@@ -250,13 +283,15 @@ export class DocumentBridge {
         const encoded = bytes.length === 0 ? '' : this.codec.encodeToStringSync(bytes)
         if (!word) {
           const item: InputDocument = { name: name, data: encoded }
-          return { status: 'ok', value: JSON.stringify(item) }
+          if (!images) return { status: 'ok', value: JSON.stringify(item) }
+          attachments.push(item)
+        } else {
+          sources.push({ displayName: name, srcB64: encoded })
         }
-        sources.push({ displayName: name, srcB64: encoded })
       } finally {
         await fileIo.close(file)
       }
     }
-    return { status: 'ok', value: JSON.stringify(sources) }
+    return { status: 'ok', value: images ? JSON.stringify(attachments) : JSON.stringify(sources) }
   }
 }

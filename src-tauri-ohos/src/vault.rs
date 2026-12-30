@@ -24,8 +24,13 @@ pub mod export;
 mod files;
 #[path = "git.rs"]
 mod git;
+#[path = "images.rs"]
+pub mod images;
 #[cfg(any(target_env = "ohos", test))]
-pub use git::{remote::{Credentials, Plan}, transport::{Exchange, Rpc}};
+pub use git::{
+    remote::{Credentials, Plan},
+    transport::{Exchange, Rpc},
+};
 #[path = "plugins.rs"]
 mod plugins;
 #[cfg(any(target_env = "ohos", test))]

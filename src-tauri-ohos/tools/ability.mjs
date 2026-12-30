@@ -48,6 +48,10 @@ export function stageAbility() {
     WebHost.active?.controller.runJavaScript('window.noteLumeOpenDocument?.()').catch(() => {});
   }
 
+  static requestFileActions(): void {
+    WebHost.active?.controller.runJavaScript('window.noteLumeFileActions?.()').catch(() => {});
+  }
+
   static async reviewClose(ticket: string): Promise<boolean> {
     const host = WebHost.active;
     if (!host) return false;

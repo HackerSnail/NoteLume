@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { setTimeout as pause } from 'node:timers/promises'
 import { launch } from './browser.mjs'
 
 const file = name => readFileSync(new URL('../../../examples/notelume-plugins/hello/' + name, import.meta.url), 'utf8')
@@ -35,6 +36,48 @@ window.__TAURI_INTERNALS__ = {
   }
 }
 `
+
+test('a separately enabled plugin rule only replaces fresh typing and can be undone on a compact screen', async t => {
+  const {open,viewport,until,click,evaluate,send,errors,shot} = await launch(t)
+  const rules = 'export default {onInit(c){c.registerInputRule((v,a,b,text)=>{'+
+    'if(text!=="~")return false;v.dispatch(v.state.tr.insertText("≈",a,b));return true})}}'
+  await viewport(1280,800)
+  await open(bridge + '\nwindow.pluginSource='+JSON.stringify(rules))
+  await until('!!document.querySelector("#plugins .plugin-item > button")')
+  await click('#plugins .plugin-item > button')
+  await click('.oh-plugin-consent .primary')
+  const toggle = '#plugins .oh-plugin-rule input'
+  const body = 'document.querySelector("#editor .ProseMirror").textContent'
+  await until('!!document.querySelector("'+toggle+'")')
+  assert.equal(await evaluate('document.querySelector("'+toggle+'").checked'),false)
+  const before = await evaluate(body)
+  await click('#editor .ProseMirror h1')
+  await send('Input.insertText',{text:'~'})
+  await pause(180)
+  const manual = await evaluate(body)
+  assert.equal(manual.replace('~',''),before)
+  await click(toggle)
+  await shot('plugin-input')
+  await viewport(390,844)
+  assert.equal(await evaluate('document.documentElement.dataset.drawer'), undefined, 'a mouse click on a checkbox must not cover the editor')
+  await send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5})
+  await click('#editor .ProseMirror h1',true)
+  await send('Input.insertText',{text:'~'})
+  await until(body+'.includes("≈")')
+  const typed = await evaluate(body+'.replace("≈","~")')
+  await click('.nl-pane.focused [data-history=undo]',true)
+  await until(body+'==='+JSON.stringify(typed))
+  await click('.nl-pane.focused [data-history=undo]',true)
+  await until(body+'==='+JSON.stringify(manual))
+  await viewport(1280,800)
+  await click('#plugins .plugin-item > button')
+  await until('!document.querySelector("'+toggle+'")')
+  await click('#plugins .plugin-item > button')
+  await click('.oh-plugin-consent .primary')
+  await until('!!document.querySelector("'+toggle+'")')
+  assert.equal(await evaluate('document.querySelector("'+toggle+'").checked'),false)
+  assert.deepEqual(errors,[])
+})
 
 test('plugin consent applies to the reviewed source, runs the sample in isolation and revokes it on grant loss', async t => {
   const { open, viewport, until, click, evaluate, shot, key, errors } = await launch(t)

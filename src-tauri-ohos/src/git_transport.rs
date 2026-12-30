@@ -62,7 +62,11 @@ struct Stream {
 }
 
 impl SmartSubtransport for TransportSession {
-    fn action(&self, url: &str, action: Service) -> std::result::Result<Box<dyn SmartSubtransportStream>, git2::Error> {
+    fn action(
+        &self,
+        url: &str,
+        action: Service,
+    ) -> std::result::Result<Box<dyn SmartSubtransportStream>, git2::Error> {
         let upload = matches!(action, Service::UploadPackLs | Service::UploadPack);
         if url != ROUTE || upload == self.0.push {
             return Err(git2::Error::from_str("unapproved operation"));
@@ -71,7 +75,11 @@ impl SmartSubtransport for TransportSession {
         Ok(Box::new(Stream {
             current: self.0.clone(),
             request: Some(Exchange {
-                service: if upload { "git-upload-pack" } else { "git-receive-pack" },
+                service: if upload {
+                    "git-upload-pack"
+                } else {
+                    "git-receive-pack"
+                },
                 body: if listing { None } else { Some(Vec::new()) },
             }),
             response: None,
@@ -85,24 +93,35 @@ impl SmartSubtransport for TransportSession {
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let body = self.request.as_mut().and_then(|r| r.body.as_mut())
+        let body = self
+            .request
+            .as_mut()
+            .and_then(|r| r.body.as_mut())
             .ok_or_else(|| self.current.fail("git_protocol"))?;
         if body.len().saturating_add(buf.len()) > LIMIT {
             return Err(self.current.fail("too_large"));
         }
-        self.current.debit(buf.len(), false).map_err(|code| self.current.fail(code))?;
+        self.current
+            .debit(buf.len(), false)
+            .map_err(|code| self.current.fail(code))?;
         body.extend_from_slice(buf);
         Ok(buf.len())
     }
 
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() { return Ok(0); }
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if let Some(exchange) = self.request.take() {
-            self.current.debit(0, true).map_err(|code| self.current.fail(code))?;
+            self.current
+                .debit(0, true)
+                .map_err(|code| self.current.fail(code))?;
             let service = exchange.service;
             let listing = exchange.body.is_none();
             // Sending is deferred until libgit2 has finished writing this RPC.
@@ -111,17 +130,22 @@ impl Read for Stream {
             if bytes.len() > LIMIT || (listing && bytes.len() > 2 * 1024 * 1024) {
                 return Err(self.current.fail("too_large"));
             }
-            self.current.debit(bytes.len(), false).map_err(|code| self.current.fail(code))?;
+            self.current
+                .debit(bytes.len(), false)
+                .map_err(|code| self.current.fail(code))?;
             if listing {
                 let banner = format!("# service={service}\n");
-                let prefix = format!("{:04x}{banner}0000", banner.len()+4);
+                let prefix = format!("{:04x}{banner}0000", banner.len() + 4);
                 if !bytes.starts_with(prefix.as_bytes()) {
                     return Err(self.current.fail("git_protocol"));
                 }
             }
             self.response = Some(Cursor::new(bytes));
         }
-        self.response.as_mut().ok_or_else(|| self.current.fail("git_network"))?.read(buf)
+        self.response
+            .as_mut()
+            .ok_or_else(|| self.current.fail("git_network"))?
+            .read(buf)
     }
 }
 
@@ -132,7 +156,9 @@ thread_local! {
 struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
-        ACTIVE.with(|active| { active.borrow_mut().take(); });
+        ACTIVE.with(|active| {
+            active.borrow_mut().take();
+        });
     }
 }
 
@@ -144,16 +170,20 @@ fn register() -> Result<()> {
         // before libgit2 connects. No transport is ever unregistered or replaced.
         unsafe {
             transport::register("notelumesync", |remote| {
-                let current = ACTIVE.with(|active| active.borrow().clone())
+                let current = ACTIVE
+                    .with(|active| active.borrow().clone())
                     .ok_or_else(|| git2::Error::from_str("no active sync"))?;
                 Transport::smart(remote, true, TransportSession(current))
             })
-        }.map_err(git_err)
+        }
+        .map_err(git_err)
     })
 }
 
 pub(super) fn run<T>(
-    repo: &Repository, push: bool, send: Rpc,
+    repo: &Repository,
+    push: bool,
+    send: Rpc,
     job: impl FnOnce(&mut git2::Remote<'_>) -> Result<T>,
 ) -> Result<T> {
     register()?;
@@ -164,12 +194,19 @@ pub(super) fn run<T>(
         return Err("git_layout");
     }
     let current = Arc::new(SessionRpc {
-        push, send,
-        budget: Mutex::new(Budget { left: LIMIT * 2, rounds: MAX_ROUNDS, error: None }),
+        push,
+        send,
+        budget: Mutex::new(Budget {
+            left: LIMIT * 2,
+            rounds: MAX_ROUNDS,
+            error: None,
+        }),
     });
     ACTIVE.with(|active| {
         let mut entry = active.borrow_mut();
-        if entry.is_some() { return Err("busy"); }
+        if entry.is_some() {
+            return Err("busy");
+        }
         *entry = Some(current.clone());
         Ok(())
     })?;

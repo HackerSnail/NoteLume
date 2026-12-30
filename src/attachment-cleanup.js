@@ -18,6 +18,7 @@
 // 入口：命令 `app.cleanAttachments`（菜单条 / 命令面板），见 main.js 的装配处。
 
 import { t, onLocaleChange } from './i18n.js'
+import { setIcon } from './icons.js'
 import { scanUnusedAttachments, toggleIgnored } from './attachments.js'
 
 /**
@@ -28,6 +29,7 @@ import { scanUnusedAttachments, toggleIgnored } from './attachments.js'
  * @param {{scanTree:Function, readMd:Function}} deps.io
  * @param {(rels:string[], root:string, stamps:Map, isCurrent:Function) => Promise<string[]>} deps.onDelete
  * @param {(msg:string, title:string) => Promise<boolean>} deps.confirm
+ * @param {(rel:string, vaultRoot:string) => void} [deps.preview]
  * @param {(msg:string) => void} [deps.setStatus]
  */
 export function createAttachmentCleanup(deps) {
@@ -70,6 +72,7 @@ export function createAttachmentCleanup(deps) {
     const row = el('div', 'nl-ap-row')
     const box = el('input')
     box.type = 'checkbox'
+    box.setAttribute('aria-label', a.rel)
     box.disabled = !!view.failed.length || scanning
     box.checked = view.selected.has(a.rel)
     box.addEventListener('change', () => {
@@ -89,24 +92,38 @@ export function createAttachmentCleanup(deps) {
       render()
       setStatusText(t('att.ignoredOne', { rel: a.rel }))
     })
-    row.append(box, label, ignore)
+    if (deps.preview) {
+      const select = el('label', 'nl-att-select')
+      select.append(box, label)
+      const preview = el('button', 'nl-git-mini nl-att-preview')
+      preview.type = 'button'
+      preview.title = t('att.preview') + ' · ' + a.rel
+      preview.setAttribute('aria-label', preview.title)
+      setIcon(preview, 'image')
+      preview.onclick = () => {
+        if (!scanning && view.vaultRoot === getVaultRoot()) deps.preview(a.rel, view.vaultRoot)
+      }
+      row.append(select, preview, ignore)
+    } else row.append(box, label, ignore)
     return row
   }
 
   function paintFooter() {
     if (!footerDel) return
+    footerAll.textContent = t(view.selected.size === view.candidates.length ? 'att.unselectAll' : 'att.selectAll')
+    footerAll.disabled = scanning
     footerDel.disabled = scanning || !!view.failed.length || view.selected.size === 0
     footerDel.textContent = view.selected.size
       ? t('att.deleteSelectedN', { n: view.selected.size })
       : t('att.deleteSelected')
   }
 
-  let footerDel = null
+  let footerDel = null, footerAll = null
 
   function render() {
     if (!bodyEl) return
     bodyEl.innerHTML = ''
-    footerDel = null
+    footerDel = footerAll = null
     if (view.phase === 'error') return
 
     if (view.phase === 'scanning') {
@@ -145,11 +162,10 @@ export function createAttachmentCleanup(deps) {
 
     // 底部按钮行：全选 / 删除所选 / 取消
     const row = el('div', 'nl-prompt-row')
-    const allSelected = view.selected.size === view.candidates.length
-    const allBtn = el('button', 'nl-ks-btn', t(allSelected ? 'att.unselectAll' : 'att.selectAll'))
-    allBtn.addEventListener('click', () => {
+    footerAll = el('button', 'nl-ks-btn')
+    footerAll.addEventListener('click', () => {
       if (scanning) return
-      if (allSelected) view.selected.clear()
+      if (view.selected.size === view.candidates.length) view.selected.clear()
       else for (const a of view.candidates) view.selected.add(a.rel)
       render()
     })
@@ -157,7 +173,7 @@ export function createAttachmentCleanup(deps) {
     footerDel.addEventListener('click', () => { void doDelete() })
     const cancel = el('button', 'nl-ks-btn', t('common.cancel'))
     cancel.addEventListener('click', close)
-    row.append(allBtn, footerDel, cancel)
+    row.append(footerAll, footerDel, cancel)
     bodyEl.appendChild(row)
     paintFooter()
   }
@@ -273,8 +289,10 @@ export function createAttachmentCleanup(deps) {
   }
 
   function buildDom() {
-    overlay = el('div', 'nl-prompt-overlay nl-ap-overlay')
+    overlay = el('div', 'nl-prompt-overlay nl-ap-overlay nl-att-overlay')
     const box = el('div', 'nl-prompt nl-ap')
+    box.setAttribute('role', 'dialog')
+    box.setAttribute('aria-label', t('att.title'))
     const head = el('div', 'nl-ap-top')
     head.appendChild(el('div', 'nl-prompt-title', t('att.title')))
     const closeBtn = el('button', 'nl-ks-btn', t('common.close'))
@@ -289,6 +307,7 @@ export function createAttachmentCleanup(deps) {
 
   function onEsc(e) {
     if (e.key === 'Escape') {
+      if (document.querySelector('dialog[open],.nl-imgv:not(.hidden)')) return
       e.preventDefault()
       e.stopPropagation()
       close()

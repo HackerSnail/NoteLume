@@ -21,6 +21,7 @@ interface Batch {
   chunks: string[]
   done: boolean
   code: number
+  progressOnly: boolean
 }
 
 interface ErrorCode {
@@ -33,11 +34,33 @@ interface StreamOptions extends http.HttpRequestOptions {
   maxRedirects: number
 }
 
+// Depending on the NetStack version the status line is the key of an
+// empty-valued entry, or the value of "status-line". Prefer the actual line.
+function responseStatus(headers: Record<string, string>): number {
+  const pattern = /^HTTP\/[0-9.]+\s+([2-5]\d\d)(?:\s|$)/i
+  let success = 0
+  for (const key of Object.keys(headers)) {
+    if (headers[key] !== '' || /connection established/i.test(key)) continue
+    const match = pattern.exec(key)
+    if (!match) continue
+    const code = Number(match[1])
+    if (code >= 300) return code
+    success = code
+  }
+  if (success) return success
+  const line = headers['status-line']
+  if (typeof line !== 'string' || /connection established/i.test(line)) return 0
+  const match = pattern.exec(line)
+  return match ? Number(match[1]) : 0
+}
+
 class Transfer {
   private request: http.HttpRequest = http.createHttp()
   private chunks: string[] = []
   private bytes: number = 0
   private httpCode: number = 0
+  private confirmed: boolean = false
+  private progressOnly: boolean = false
   private ended: boolean = false
   private stopped: boolean = false
   private failure: string = ''
@@ -46,29 +69,47 @@ class Transfer {
   private timer: number = -1
 
   start(url: string, body: string | undefined, key: string, expire: () => void): void {
+    const pull = url === 'http://127.0.0.1:11434/api/pull'
+    const local = pull || url === 'http://127.0.0.1:11434/api/tags'
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'Accept': body ? 'text/event-stream' : 'application/json',
+      'Accept': pull ? 'application/x-ndjson' : body ? 'text/event-stream' : 'application/json',
       'Cache-Control': 'no-store'
     }
-    if (key) headers['Authorization'] = 'Bearer ' + key
+    if (key && !local) headers['Authorization'] = 'Bearer ' + key
     const options: StreamOptions = {
       method: body ? http.RequestMethod.POST : http.RequestMethod.GET,
-      header: headers, usingCache: false, maxRedirects: 0, connectTimeout: 15000,
-      readTimeout: body ? 90000 : 20000
+      header: headers, usingCache: false, maxRedirects: 0, connectTimeout: local ? 3000 : 15000,
+      readTimeout: pull ? 1800000 : body ? 90000 : 20000
     }
+    if (local) options.usingProxy = false
     if (body) options.extraData = body
-    this.timer = setTimeout(expire, body ? 300000 : 30000)
+    this.timer = setTimeout(expire, pull ? 1800000 : body ? 300000 : 30000)
+    // requestInStream may resolve only after dataEnd. Read the status line
+    // first so successful streams remain live, but an error body never reaches
+    // the editor as model output. Older stacks can omit it and use the result.
+    this.request.on('headersReceive', (headers: Object) => {
+      if (this.stopped || this.confirmed) return
+      const fields = headers as Record<string, string>
+      const code = responseStatus(fields)
+      // Some API 23 stacks omit the status line until the operation ends.
+      // Only the fixed loopback pull may show provisional numeric progress.
+      const media = fields['content-type'] || fields['Content-Type'] || ''
+      this.progressOnly = pull && !code && /^application\/(x-)?ndjson(?:\s*;|$)/i.test(media)
+      if (!code && !this.progressOnly) return
+      this.httpCode = code
+      this.signal()
+    })
     this.request.on('dataReceive', (buffer: ArrayBuffer) => {
       if (this.stopped || this.failure) return
       this.bytes += buffer.byteLength
-      if (this.bytes > 8 * 1024 * 1024 || this.chunks.length > 4096) {
+      if (this.bytes > 8 * 1024 * 1024 || this.chunks.length >= 4096) {
         this.failure = 'too_large'
         this.signal()
         return
       }
       if (buffer.byteLength) this.chunks.push(this.codec.encodeToStringSync(new Uint8Array(buffer)))
-      this.signal()
+      if (this.httpCode || this.progressOnly) this.signal()
     })
     this.request.on('dataEnd', () => {
       this.ended = true
@@ -76,6 +117,9 @@ class Transfer {
     })
     this.request.requestInStream(url, options).then((code: number) => {
       this.httpCode = code
+      this.confirmed = true
+      this.progressOnly = false
+      if (!code) this.failure = 'ai_network'
       this.signal()
     }).catch((error: ErrorCode) => {
       this.failure = error.code === 2300047 ? 'ai_redirect' : 'ai_network'
@@ -100,7 +144,9 @@ class Transfer {
 
   async read(): Promise<AiReply> {
     if (this.notify) return { status: 'ai_busy' }
-    if (!this.failure && !this.stopped && !this.chunks.length && !(this.ended && this.httpCode)) {
+    const ready = this.httpCode >= 300 || (this.ended && this.confirmed) ||
+      ((this.httpCode > 0 || this.progressOnly) && this.chunks.length > 0)
+    if (!this.failure && !this.stopped && !ready) {
       await new Promise<void>((resolve) => {
         const timeout = setTimeout(() => {
           this.notify = undefined
@@ -114,9 +160,11 @@ class Transfer {
     }
     if (this.stopped) return { status: 'cancelled' }
     if (this.failure) return { status: this.failure }
-    const chunks = this.chunks.splice(0, 64)
+    const chunks: string[] = this.progressOnly || (this.httpCode >= 200 && this.httpCode < 300) ?
+      this.chunks.splice(0, 64) : []
     const batch: Batch = {
-      chunks, done: this.ended && this.httpCode > 0 && this.chunks.length === 0, code: this.httpCode
+      chunks, done: this.ended && this.confirmed && this.chunks.length === 0, code: this.httpCode,
+      progressOnly: this.progressOnly
     }
     return { status: 'ok', value: JSON.stringify(batch) }
   }

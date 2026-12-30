@@ -2,6 +2,8 @@ import { activeVault, ai, aiRequest, explain, native } from './commands.js'
 import { aiScope, protectConfig, obsoleteKeys } from './ai.js'
 import { msg } from './messages.js'
 import { pickSkill } from './skills.js'
+import { ask } from './dialog.js'
+import { t } from '../i18n.js'
 
 let store
 let permissions = {}
@@ -25,6 +27,15 @@ function bind() {
 
 export const aiPreferences = {
   pickSkill,
+  localModels: native,
+  localHint: () => msg('ai_local_hint'),
+  async confirmPull(model) {
+    const current = activeVault()
+    const answer = await ask(msg('ai_local_download'), t('ollama.pullBtn') + ' · ' + model, [
+      [t('common.cancel'), 'cancel'], [t('ollama.pullBtn'), 'pull', true],
+    ], { foregroundOnly: true })
+    return answer === 'pull' && current === activeVault() && !current.revoked && !document.hidden
+  },
   skillLabel: () => msg('skill_pick'),
   init(settings) { store = settings; bind() },
   bind,

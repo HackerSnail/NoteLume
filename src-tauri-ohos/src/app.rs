@@ -101,6 +101,9 @@ struct Bridge {
     home: std::path::PathBuf,
     // Serialize switches, reads and writes. Nothing in the N-API response path waits for this.
     gate: Mutex<Active>,
+    // libgit2 uses a process-global config search path. Keep its operations
+    // serialized independently of the notebook I/O gate.
+    git: Mutex<()>,
 }
 
 async fn disk<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -130,6 +133,21 @@ impl Bridge {
             "ai_busy" => Err("ai_busy"),
             "qd_missing" => Err("qd_missing"),
             "qd_network" => Err("qd_network"),
+            "image_url" => Err("image_url"),
+            "image_format" => Err("image_format"),
+            "image_batch" => Err("image_batch"),
+            "image_large" => Err("image_large"),
+            "image_network" => Err("image_network"),
+            "image_copy" => Err("image_copy"),
+            "image_busy" => Err("image_busy"),
+            "clipboard_error" => Err("clipboard_error"),
+            "clipboard_large" => Err("clipboard_large"),
+            "git_network" => Err("git_network"),
+            "git_auth" => Err("git_auth"),
+            "git_redirect" => Err("git_redirect"),
+            "git_protocol" => Err("git_protocol"),
+            "git_remote" => Err("git_remote"),
+            "git_busy" => Err("git_busy"),
             _ => Err("io"),
         }
     }
@@ -359,6 +377,53 @@ async fn clip_inbox(
 }
 
 #[tauri::command]
+async fn fetch_remote_image_data_uri(
+    host: State<'_, Bridge>,
+    session: Session,
+    url: String,
+) -> Result<String> {
+    vault::images::endpoint(&url)?;
+    {
+        let mut active = host.gate.lock().await;
+        host.checked_vault(&mut active, &session).await?;
+    }
+    // Never delay autosave while the network or an image decoder is busy.
+    let reply = host.call("imageFetch", json!({ "url": url })).await?;
+    let uri = reply.value.ok_or("image_format")?;
+    let uri = disk(move || {
+        vault::images::checked(&uri, true)?;
+        Ok(uri)
+    })
+    .await?;
+    let mut active = host.gate.lock().await;
+    host.checked_vault(&mut active, &session).await?;
+    Ok(uri)
+}
+
+#[tauri::command]
+async fn image_output(
+    host: State<'_, Bridge>,
+    session: Session,
+    data_uri: String,
+    ticket: Option<String>,
+) -> Result<Option<String>> {
+    let data = disk(move || vault::images::checked(&data_uri, false).map(str::to_owned)).await?;
+    // The Picker ran before this call. A switch/revocation during selection
+    // must not grant access to an image cached by a previous session.
+    let mut active = host.gate.lock().await;
+    host.checked_vault(&mut active, &session).await?;
+    let command = if ticket.is_some() {
+        "saveImage"
+    } else {
+        "imageCopy"
+    };
+    let reply = host
+        .call(command, json!({ "data": data, "ticket": ticket }))
+        .await?;
+    Ok(reply.value)
+}
+
+#[tauri::command]
 async fn harmony_system(
     host: State<'_, Bridge>,
     action: String,
@@ -374,6 +439,9 @@ async fn harmony_system(
             | "pickDocx"
             | "pickSkill"
             | "pickShot"
+            | "pickImages"
+            | "copyText"
+            | "requestPaste"
             | "url"
             | "save"
             | "export"
@@ -717,9 +785,114 @@ async fn local_git(
     action: String,
     args: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    // The panel requests status and history concurrently. Queue these
+    // without taking the notebook gate until the previous Git call ends.
+    let _lock = host.git.lock().await;
     let home = host.home.clone();
     host.access(session, move |v, _| v.git(&home, &action, args))
         .await
+}
+
+#[tauri::command]
+async fn git_cancel(host: State<'_, Bridge>, session: Session, id: String) -> Result<()> {
+    let active = host.gate.lock().await;
+    active.vault.as_ref().ok_or("stale")?.authorize(&session)?;
+    host.call("gitEnd", json!({"id": id})).await?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn git_sync(
+    host: State<'_, Bridge>,
+    session: Session,
+    id: String,
+    plan: vault::Plan,
+    credentials: vault::Credentials,
+) -> Result<serde_json::Value> {
+    use tokio::sync::{mpsc, oneshot};
+    let _lock = host.git.try_lock().map_err(|_| "git_busy")?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err("operation");
+    }
+    credentials.check(&plan)?;
+    let authorization = if credentials.username.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Basic {}",
+            shared::b64_encode(
+                format!("{}:{}", credentials.username, credentials.token).as_bytes()
+            )
+        )
+    };
+    drop(credentials);
+    let vault = {
+        let mut active = host.gate.lock().await;
+        let vault = host.checked_vault(&mut active, &session).await?;
+        host.call("gitBegin", json!({"id":id})).await?;
+        vault
+    };
+    let (outgoing, mut requests) =
+        mpsc::channel::<(vault::Exchange, oneshot::Sender<Result<Vec<u8>>>)>(1);
+    let send: vault::Rpc = Arc::new(move |request| {
+        let (reply, incoming) = oneshot::channel();
+        outgoing
+            .blocking_send((request, reply))
+            .map_err(|_| "cancelled")?;
+        incoming.blocking_recv().map_err(|_| "cancelled")?
+    });
+    let home = host.home.clone();
+    let url = plan.url.clone();
+    let pushing = plan.action == "push";
+    // The transport callback is synchronous. Only its worker thread waits
+    // for replies. Neither the runtime nor a pending edit waits on HTTP.
+    let worker =
+        tauri::async_runtime::spawn_blocking(move || vault.git_transfer(&home, plan, send));
+    let mut sent_push = false;
+    while let Some((exchange, reply)) = requests.recv().await {
+        let answer = async {
+            {
+                let mut active = host.gate.lock().await;
+                host.checked_vault(&mut active, &session).await?;
+            }
+            sent_push |= pushing && exchange.body.is_some();
+            let payload = json!({"id":id,"url":url,"service":exchange.service,
+                "body":exchange.body.as_deref().map(shared::b64_encode),"authorization":authorization});
+            let body = host.call("gitRpc", payload).await?.value.ok_or("git_protocol")?;
+            if body.len() > 22_369_624 { return Err("too_large"); }
+            shared::b64_decode(&body).map_err(|_| "git_protocol")
+        }.await;
+        let _ = reply.send(answer);
+    }
+    let transfer = worker
+        .await
+        .map_err(|_| "git_network")
+        .and_then(|result| result);
+    let mut active = host.gate.lock().await;
+    let ended = host.call("gitEnd", json!({"id":id})).await;
+    let transfer = transfer.map_err(|err| {
+        if sent_push && !matches!(err, "git_rejected" | "git_auth" | "git_non_ff") {
+            "git_check_push"
+        } else {
+            err
+        }
+    })?;
+    let check_push = |err| if sent_push { "git_check_push" } else { err };
+    ended.map_err(check_push)?;
+    let vault = host
+        .checked_vault(&mut active, &session)
+        .await
+        .map_err(check_push)?;
+    let home = host.home.clone();
+    let result = disk(move || vault.git_apply(&home, transfer)).await;
+    if matches!(result, Err("permission_lost")) {
+        active.revoked = true;
+        active.clips = None;
+        active.archive = None;
+        let _ = host.call("aiStopAll", json!({})).await;
+    }
+    result.map_err(check_push)
 }
 
 #[tauri::command]
@@ -926,6 +1099,7 @@ pub fn run() {
                 private,
                 home: files,
                 gate: Mutex::default(),
+                git: Mutex::default(),
             });
             Ok(())
         })
@@ -941,6 +1115,8 @@ pub fn run() {
             qd_eval,
             qd_vault_files,
             qd_package_install,
+            fetch_remote_image_data_uri,
+            image_output,
             harmony_system,
             clip_inbox,
             commit_clip,
@@ -963,6 +1139,8 @@ pub fn run() {
             vault_files,
             private_daily,
             local_git,
+            git_sync,
+            git_cancel,
             note_history,
             harmony_info,
             open_vault,

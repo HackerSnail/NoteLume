@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clipFolder, clipImage, clipUrl, formatClip, previewClipPath, relatedClips } from '../clip-format.js'
+import { clipFolder, clipImage, clipUrl, formatClip, previewClipPath, relatedClips, sharedClip } from '../clip-format.js'
 import { NotebookIndex } from '../notebook.js'
 
 const now = new Date(2026, 11, 28, 9, 10, 11)
@@ -8,6 +8,21 @@ const config = { filename: '{{date}}-{{title}}', folder: 'Clippings', autoLink: 
 const fields = { title: '周一的思考', url: 'https://example.invalid/story', markdown: '记录要点\n\n- 正文', tags: ['读书'] }
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
 const format = (p = {}, cfg = {}, list, tpl) => formatClip({ ...fields, ...p }, { ...config, ...cfg }, list, tpl, now)
+
+test('shared text can suggest a title or a link, never a file, template or destination', () => {
+  const text = '# 标题\n\n内容\n'
+  const malicious = { text, id: 50, folder: 'other', template: 'private.md', tags: ['extra'], url: 'file:///a' }
+  assert.deepEqual(sharedClip(malicious), { title: '标题', markdown: text, url:'', clipType:'selection' })
+  assert.deepEqual(sharedClip({ text:'https://example.invalid/a(b)' }), {
+    title:'example.invalid', url:'https://example.invalid/a%28b%29', markdown:'', clipType:'page',
+  })
+  assert.equal(sharedClip({text, title:'从浏览器分享'}).title, '从浏览器分享')
+  for (const text of ['https://u:p@example.invalid/a', 'file:///outside', 'javascript:alert(1)']) {
+    assert.throws(() => sharedClip({text, link:true}), {code:'clip_url'})
+  }
+  assert.throws(() => sharedClip({text:'\0'}), {code:'clip_empty'})
+  assert.throws(() => sharedClip({text:'字'.repeat(70000)}), {code:'too_large'})
+})
 
 test('preview uses the first free sibling just like the exclusive native writer', () => {
   const path = '资料/周一.md'

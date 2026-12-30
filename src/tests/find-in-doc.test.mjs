@@ -4,9 +4,10 @@
 // 只覆盖可离线验证的纯逻辑 findMatches（高亮/跳转是 DOM+PM 视图层，靠人工/QA 验）。
 
 import assert from 'node:assert'
-import { EditorState } from 'prosemirror-state'
+import { EditorState, TextSelection } from 'prosemirror-state'
+import { history, undo, redo } from 'prosemirror-history'
 import { parseMarkdown, serializeMarkdown, schema } from '../editor-schema.js'
-import { findMatches, buildReplaceTr, nearestScroller } from '../find-in-doc.js'
+import { findMatches, findMatchesInText, buildReplaceTr, nearestScroller } from '../find-in-doc.js'
 
 // 由 md 构造一个 EditorState（供 buildReplaceTr 用）
 function stateOf(md) {
@@ -120,6 +121,42 @@ check('命中落在标记节点中部（非节点开头）仍保留粗体', () =
 check('无可替换目标：buildReplaceTr 返回 null', () => {
   const s = stateOf('nothing here')
   assert.strictEqual(buildReplaceTr(s, [], 'x'), null)
+})
+
+check('变长大小写映射、表情与正则特殊字符不会错位替换', () => {
+  const raw = 'İ 🏔️WOrD，查找 .*+?^$()|[]{}\\ 完成。'
+  const s = stateOf('İ 🏔️WOrD，完成。')
+  const ms = findMatches(s.doc, 'word')
+  assert.strictEqual(slice(s.doc, ms[0]), 'WOrD')
+  assert.strictEqual(plainText(s.apply(buildReplaceTr(s, ms, '路口'))), 'İ 🏔️路口，完成。')
+  for (const needle of ['word', '.*+?^$()|[]{}\\']) {
+    const [m] = findMatchesInText(raw, needle)
+    assert.strictEqual(raw.slice(m.from, m.to).toLowerCase(), needle)
+  }
+})
+
+check('批量改写保留嵌套列表、标记、光标和撤销记录，整批只保留一步', () => {
+  const md = '# 开头\n\n' + Array.from({length:300}, (_, i) =>
+    '> ' + i + ' **步行步行**\n>\n> * 步行\n> * ' + i + ' 号路口').join('\n\n') + '\n\n终点'
+  const doc = parseMarkdown(md)
+  const pos = doc.content.size - 1
+  for (const text of ['出发吧', '']) {
+    let s = EditorState.create({doc,plugins:[history()],selection:TextSelection.create(doc,pos)})
+    const targets = findMatches(doc,'步行')
+    assert.equal(targets.length,900)
+    const tr = buildReplaceTr(s,targets,text)
+    assert.equal(tr.steps.length,1)
+    s = s.apply(tr)
+    s.doc.check()
+    assert.equal(s.selection.from,s.doc.content.size-1)
+    assert.equal(plainText(s),doc.textBetween(0,doc.content.size,'\n','\n').replaceAll('步行',text))
+    if (text) assert.ok(serializeMarkdown(s.doc).includes('**出发吧出发吧**'))
+    const after = s.doc
+    assert.ok(undo(s,tr=>s=s.apply(tr)))
+    assert.ok(s.doc.eq(doc))
+    assert.ok(redo(s,tr=>s=s.apply(tr)))
+    assert.ok(s.doc.eq(after))
+  }
 })
 
 // —— 滚动容器选择：nearestScroller（2026-12-15 加）——

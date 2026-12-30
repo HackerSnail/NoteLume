@@ -2,6 +2,9 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "git_sync_tests.rs"]
+mod git_sync;
+
 #[test]
 fn picker_starts_at_an_existing_vault_directory_without_creating_or_traversing() {
     let f = Fixture::new();
@@ -654,14 +657,51 @@ fn scan_500_notes_without_walking_hidden_directories() {
     let f = Fixture::new();
     f.vault.root.create_dir(".app").unwrap();
     f.vault.root.write(".app/config.md", "private").unwrap();
+    let mut expected = std::collections::BTreeMap::new();
     for n in 0..500 {
-        f.vault
-            .root
-            .write(format!("笔记 {n}.md"), "# 标题")
-            .unwrap();
+        let folder = format!("行程/第 {} 天", n / 50);
+        if n % 50 == 0 {
+            f.vault.root.create_dir_all(&folder).unwrap();
+        }
+        let path = format!("{folder}/笔记 {n}.md");
+        let text = format!(
+            "\u{feff}# 第 {n} 段\r\n\r\n{}\r\n",
+            "山间小路 🌲 #游记 [[河湾]] ".repeat(32)
+        );
+        f.vault.root.write(&path, &text).unwrap();
+        expected.insert(path, text);
     }
-    assert_eq!(f.vault.scan().unwrap().len(), 500);
+    let start = std::time::Instant::now();
+    let paths = f.vault.scan().unwrap();
+    let scan = start.elapsed();
+    assert!(paths.iter().eq(expected.keys()));
     assert_eq!(f.vault.read(".app/config.md").err(), Some("escape"));
+    let start = std::time::Instant::now();
+    let list = f.request(json!({"action":"entries"})).unwrap();
+    let entries = start.elapsed();
+    let names: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["fileKind"] == "md")
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), paths.len());
+    let start = std::time::Instant::now();
+    for batch in names.chunks(48) {
+        let response = f.request(json!({"action":"batch","paths":batch})).unwrap();
+        let docs = response.as_array().unwrap();
+        assert_eq!(docs.len(), batch.len());
+        for (doc, &path) in docs.iter().zip(batch) {
+            assert_eq!(doc["path"], path);
+            assert_eq!(doc["content"], expected.remove(path).unwrap());
+        }
+    }
+    assert!(expected.is_empty());
+    eprintln!(
+        "500 notes: scan {scan:?}, entries {entries:?}, 11 batches and byte checks {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -1038,6 +1078,73 @@ fn vault_trash_restores_exactly_one_entry_and_never_overwrites() {
 }
 
 #[test]
+fn restore_under_another_name_is_exclusive_and_bound_to_the_original_bucket() {
+    let f = Fixture::new();
+    let dir = &f.vault.root;
+    f.vault.make_dir("项目").unwrap();
+    for (leaf, alternate) in [
+        ("冲突.md", "已恢复.md"),
+        ("图.canvas", "图-2.canvas"),
+        ("照片.jpg", "照片-2.JPG"),
+    ] {
+        let path = format!("项目/{leaf}");
+        let dest = format!("项目/{alternate}");
+        dir.write(&path, "original").unwrap();
+        let tag = files::stamp(&dir.symlink_metadata(&path).unwrap()).unwrap();
+        f.request(json!({"action":"trash","path":path,"stamp":tag}))
+            .unwrap();
+        dir.write(&path, "new").unwrap();
+        let mut item = f.request(json!({"action":"listTrash"})).unwrap()[0].clone();
+        item["action"] = json!("restoreTrash");
+        assert_eq!(f.request(item.clone()), Err("exists"));
+        for bad in [
+            "../escape.md",
+            ".hidden",
+            "inner/file.md",
+            "C:restored.md",
+            "",
+        ] {
+            item["name"] = json!(bad);
+            assert_eq!(f.request(item.clone()), Err("escape"));
+        }
+        item["name"] = json!("fake.gif");
+        assert_eq!(f.request(item.clone()), Err("unsupported"));
+        item["name"] = json!(alternate);
+        let mut changed = item.clone();
+        changed["stamp"] = json!("obsolete");
+        assert_eq!(f.request(changed), Err("conflict"));
+        dir.write(&dest, "competing").unwrap();
+        assert_eq!(f.request(item.clone()), Err("exists"));
+        assert_eq!(dir.read(&dest).unwrap(), b"competing");
+        dir.remove_file(&dest).unwrap();
+        assert_eq!(f.request(item.clone()).unwrap(), dest);
+        assert_eq!(dir.read(&path).unwrap(), b"new");
+        assert_eq!(dir.read(&dest).unwrap(), b"original");
+        assert!(f.request(item).is_err());
+        assert_eq!(f.request(json!({"action":"listTrash"})).unwrap(), json!([]));
+    }
+}
+
+#[test]
+fn renamed_trash_folder_does_not_merge_into_an_existing_tree() {
+    let f = Fixture::new();
+    f.vault.make_dir("父/资料/子").unwrap();
+    f.save("父/资料/子/旧.md", "old", None).unwrap();
+    f.request(json!({"action":"trash","path":"父/资料","folder":true}))
+        .unwrap();
+    f.vault.make_dir("父/资料").unwrap();
+    f.save("父/资料/新.md", "new", None).unwrap();
+    let mut item = f.request(json!({"action":"listTrash"})).unwrap()[0].clone();
+    item["action"] = json!("restoreTrash");
+    assert_eq!(f.request(item.clone()), Err("exists"));
+    item["name"] = json!("资料-2");
+    assert_eq!(f.request(item).unwrap(), "父/资料-2");
+    assert_eq!(f.vault.read("父/资料-2/子/旧.md").unwrap().text, "old");
+    assert_eq!(f.vault.read("父/资料/新.md").unwrap().text, "new");
+    assert!(!f.vault.root.exists("父/资料/子"));
+}
+
+#[test]
 fn vault_trash_treats_a_folder_as_one_item_and_leaves_unrelated_entries_alone() {
     let f = Fixture::new();
     let root = &f.vault.root;
@@ -1069,15 +1176,17 @@ fn vault_trash_treats_a_folder_as_one_item_and_leaves_unrelated_entries_alone() 
 #[test]
 fn attachments_deduplicate_and_stale_trash_does_not_delete_new_bytes() {
     let f = Fixture::new();
-    let path = "assets/test.png";
-    let first = f.vault.import(path, "AQID").unwrap();
+    let path = "assets/test.gif";
+    let clear = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let dark = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUQAOw==";
+    let first = f.vault.import(path, clear).unwrap();
     assert_eq!(first, path);
-    let other = f.vault.import(path, "BAUG").unwrap();
+    let other = f.vault.import(path, dark).unwrap();
     assert_ne!(first, other);
-    assert_eq!(f.vault.import(path, "BAUG").unwrap(), other);
+    assert_eq!(f.vault.import(path, dark).unwrap(), other);
     assert_eq!(
         f.request(json!({"action":"readImage","path":path})),
-        Ok(json!("data:image/png;base64,AQID"))
+        Ok(json!(format!("data:image/gif;base64,{clear}")))
     );
     let list = f.request(json!({"action":"entries"})).unwrap();
     let stamp = list
@@ -1110,6 +1219,26 @@ fn attachments_deduplicate_and_stale_trash_does_not_delete_new_bytes() {
         folder.open_dir().unwrap().read("trash.md").unwrap(),
         b"recoverable"
     );
+}
+
+#[test]
+fn picker_and_file_drop_check_image_format_before_creating_any_directory() {
+    let f = Fixture::new();
+    for (name, data) in [
+        ("not-an-image.png", "AQID"),
+        (
+            "mismatch.jpg",
+            "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==",
+        ),
+        ("not-svg.svg", "PGh0bWw+PC9odG1sPg=="),
+        ("empty.webp", ""),
+    ] {
+        assert_eq!(
+            f.request(json!({"action":"import","path":format!("new/{name}"),"data":data})),
+            Err("image_format")
+        );
+    }
+    assert!(!f.vault.root.exists("new"));
 }
 
 #[test]

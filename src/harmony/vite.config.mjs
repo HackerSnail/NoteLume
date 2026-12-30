@@ -55,7 +55,7 @@ export default defineConfig({
     },
     resolveId(id, importer = '') {
       if (id === mathModule) return '\0' + id
-      if (!/\/(main|about-dialog|tauri-bridge|tauri-drag-open)\.js$/.test(importer) || importer.includes('/harmony/')) return
+      if (!/\/(main|about-dialog|tauri-bridge|tauri-drag-open|ai-inline|ai-panel)\.js$/.test(importer) || importer.includes('/harmony/')) return
       if (id === '@tauri-apps/api/core') return local('commands.js')
       if (adapters.has(id)) return local(adapters.get(id))
     },

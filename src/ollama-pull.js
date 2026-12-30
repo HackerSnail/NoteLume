@@ -29,7 +29,7 @@ export function createOllamaPull(deps = {}) {
   }
 
   function onEvent(e) {
-    if (!cur || !e || e.reqId !== cur.reqId) return
+    if (!cur || cur.state !== 'pulling' || !e || e.reqId !== cur.reqId) return
     if (e.kind === 'progress') {
       cur = { ...cur, status: e.status || cur.status, pct: pctOf(e, cur.pct) }
       emit()
@@ -48,7 +48,7 @@ export function createOllamaPull(deps = {}) {
   async function ensureListening() {
     if (off) return
     if (!listening) listening = Promise.resolve(listen(onEvent)).then((un) => { off = typeof un === 'function' ? un : () => {}; return off })
-    try { await listening } catch { listening = null } // 订阅失败照旧拉取，只是没有进度
+    try { await listening } catch (error) { listening = null; throw error }
   }
 
   /** 起一次拉取。已在拉返回 false（一次只拉一个，不排队） */
@@ -59,11 +59,14 @@ export function createOllamaPull(deps = {}) {
     if (onState) subs.add(onState)
     const reqId = 'ollama-pull-' + Date.now().toString(36) + '-' + (++seq)
     cur = { reqId, model: m, state: 'pulling', status: '', pct: 0, error: '' }
-    await ensureListening()
-    emit()
     try {
+      await ensureListening()
+      if (cur?.reqId !== reqId || cur.state !== 'pulling') return false
+      emit()
+      if (cur?.reqId !== reqId || cur.state !== 'pulling') return false
       await pull(reqId, m)
     } catch (e) {
+      if (cur?.reqId !== reqId || cur.state !== 'pulling') return true
       cur = { ...cur, state: 'error', error: (e && e.message) || String(e) }
       emit()
     }
@@ -97,5 +100,5 @@ function pctOf(e, prev) {
   const total = Number(e && e.total)
   const done = Number(e && e.completed)
   if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(done)) return prev || 0
-  return Math.min(100, Math.round((done / total) * 100))
+  return Math.min(100, Math.max(0, Math.round((done / total) * 100)))
 }

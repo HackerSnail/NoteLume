@@ -138,6 +138,8 @@ Typora 编辑舒服，但一篇就是一篇，文件多了没组织；Obsidian �
 
 ### 快速开始
 
+**鸿蒙手机与电脑**共用一套编辑器和 HAP。开发构建、签名、开鸿虚拟机调试和真机验收范围见[鸿蒙开发指南](src-tauri-ohos/README.md)。
+
 **安装**：到 [Releases](https://github.com/HackerSnail/NoteLume/releases) 下载对应平台的安装包；国内网络改走 [Gitee 发行版](https://gitee.com/hackerSnail/note-lume/releases)（同一批安装包）——
 
 | 平台      | 文件                              | 安装方式            |
@@ -363,6 +365,8 @@ Typora edits beautifully, but one file is one file — past a handful of notes t
 
 
 ### Quick Start
+
+**HarmonyOS phones and PCs** share the same editor and HAP. See the [HarmonyOS development guide](src-tauri-ohos/README.md) for DevEco CLI builds, signing, KaiHong VM testing, and device validation.
 
 **Install**: grab the package for your platform from [Releases](https://github.com/HackerSnail/NoteLume/releases) —
 

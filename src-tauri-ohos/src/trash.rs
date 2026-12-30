@@ -122,20 +122,46 @@ pub(super) fn list(root: &Dir) -> Result<Value> {
     Ok(json!(items))
 }
 
-pub(super) fn restore(vault: &Vault, id: &str, path: &str, expected: &str) -> Result<()> {
+pub(super) fn restore(
+    vault: &Vault,
+    private: &Dir,
+    id: &str,
+    path: &str,
+    expected: &str,
+    name: Option<&str>,
+) -> Result<String> {
     let trash = child(&vault.root, ".trash", false)?;
     let (item, dir, meta) = inspect(&trash, id)?;
     if item.path != path || item.stamp != expected {
         return Err("conflict");
     }
-    let (dest, leaf) = vault.location(&item.path, true)?;
-    move_new(&dir, leaf, &dest, leaf, &meta)?;
+    let leaf = path.rsplit('/').next().ok_or("escape")?;
+    let new = name.unwrap_or(leaf);
+    // Renaming a restored item may change the final component only. Preserve
+    // the original extension, including for pictures with the same file kind.
+    if !check_name(new) {
+        return Err("escape");
+    }
+    if !item.folder {
+        let original_ext = leaf.rsplit_once('.').ok_or("unsupported")?.1;
+        let new_ext = new.rsplit_once('.').ok_or("unsupported")?.1;
+        if !original_ext.eq_ignore_ascii_case(new_ext) {
+            return Err("unsupported");
+        }
+    }
+    let restored = format!("{}{new}", &path[..path.len() - leaf.len()]);
+    if !safe(&restored) {
+        return Err("escape");
+    }
+    let _lock = vault.lock(private, &restored)?;
+    let (dest, _) = vault.location(&restored, true)?;
+    move_new(&dir, leaf, &dest, new, &meta)?;
     // Remove only the known empty ancestors, never recurse or follow a link.
     let mut parents = Vec::new();
     let mut cursor = trash;
     for part in std::iter::once(id).chain(path.split('/').take(path.split('/').count() - 1)) {
         let Ok(next) = child(&cursor, part, false) else {
-            return Ok(());
+            return Ok(restored);
         };
         parents.push((cursor, part));
         cursor = next;
@@ -147,5 +173,5 @@ pub(super) fn restore(vault: &Vault, id: &str, path: &str, expected: &str) -> Re
             break;
         }
     }
-    Ok(())
+    Ok(restored)
 }

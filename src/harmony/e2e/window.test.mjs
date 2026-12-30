@@ -42,11 +42,12 @@ test('system and menu close share one dirty-note guard, cancel preserves edits a
   assert.equal(await evaluate('window.noteLumeRequestClose("titlebar")'), true)
   await until('!!document.querySelector(".nl-prompt-overlay")')
   await evaluate('window.noteLumeRequestClose("titlebar")')
+  await evaluate('window.noteLumeRequestClose("titlebar-again")')
   assert.equal(await evaluate('document.querySelectorAll(".nl-prompt-overlay").length'), 1)
   await shot('close-guard-pc')
   await evaluate('window.noteLumeBack()')
   await until('actions.length>0')
-  assert.deepEqual(await evaluate('actions'), [{operation:'reviewed',ticket:'titlebar',allow:false}])
+  assert.deepEqual(await evaluate('actions'), [{operation:'reviewed',ticket:'titlebar-again',allow:false}])
   assert.ok(await evaluate(content + '.includes("' + dirty + '")'))
   await click('[data-group="file"]')
   await click('.nl-menu-pop > .cv-menu-item:last-child')
@@ -61,6 +62,37 @@ test('system and menu close share one dirty-note guard, cancel preserves edits a
   assert.equal(result.ticket, 'menu')
   assert.equal(result.inert, true)
   assert.ok(result.text.includes(dirty))
+  assert.deepEqual(errors, [])
+})
+
+test('a lost close reply can be retried and an obsolete reply never unlocks the next review', async t => {
+  const {open, until, evaluate, errors} = await launch(t)
+  await open(bridge + `
+    const original = window.__TAURI_INTERNALS__.invoke
+    window.answers = {}
+    window.__TAURI_INTERNALS__.invoke = async (cmd,a) => {
+      if (cmd==="harmony_system" && a.action==="window" && a.args.operation==="reviewed") {
+        if (a.args.ticket === 'lost') throw 'cancelled'
+        await new Promise(resolve => { answers[a.args.ticket] = resolve })
+        if (a.args.ticket === 'late') throw 'cancelled'
+      }
+      return original(cmd,a)
+    }
+  `)
+  const locked = 'document.querySelector("#app").inert'
+  await until('typeof window.noteLumeRequestClose==="function" && document.querySelector("#editor .ProseMirror")?.textContent.length')
+  await evaluate('window.noteLumeRequestClose("lost")')
+  await until('!' + locked)
+  await evaluate('window.noteLumeRequestClose("late")')
+  await until('!!answers.late && ' + locked)
+  await evaluate('window.noteLumeRequestClose("retry")')
+  await until('!!answers.retry && ' + locked)
+  await evaluate('answers.late()')
+  assert.equal(await evaluate(locked), true)
+  assert.equal(await evaluate('accepted.length'), 0)
+  await evaluate('answers.retry()')
+  await until('accepted.length===1 && !' + locked)
+  assert.equal(await evaluate('accepted[0].ticket'), 'retry')
   assert.deepEqual(errors, [])
 })
 

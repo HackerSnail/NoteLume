@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
-import { createTreeView } from '../tree-view.js'
+import { createTreeView, revealEntry } from '../tree-view.js'
 
 function fixture() {
   const { window } = new JSDOM('<aside></aside>')
@@ -53,4 +53,35 @@ test('a move carries collapsed descendants across exact path boundaries only', (
   view.rename('one', 'D/A', 'D/新目录')
   const next = paint('one', 'D/新目录', 'D/新目录/B', 'AB/B', 'D/新目录B/B', 'A', 'A/B', 'X/B')
   assert.deepEqual(next.map(node => node.open), [false, false, false, true, true, true, true])
+})
+
+test('the tab stop stays on the outer visible folder until the exact active file is revealed', () => {
+  const { tree, view } = fixture()
+  const list = document.createElement('ul')
+  list.innerHTML = '<details data-path="A"><summary data-path="A">A</summary><ul>' +
+    '<details data-path="A/B"><summary data-path="A/B">B</summary><ul>' +
+    '<li class="tree-file">同名</li></ul></details></ul></details>' +
+    '<li class="tree-file" data-path="同名.md">同名</li>'
+  const [inside, outside] = list.querySelectorAll('li')
+  inside.dataset.path = 'A/B/同名 [1] "记录".md'
+  inside.scrollIntoView = () => {}
+  view.replace(tree, list, 'vault')
+  const stops = () => [...tree.querySelectorAll('[tabindex="0"]')].map(row => row.dataset.path)
+  view.highlight(tree, inside)
+  assert.deepEqual(stops(), ['A'])
+  assert.equal(view.focus(tree, inside.dataset.path), true)
+  assert.equal(document.activeElement.dataset.path, 'A')
+  assert.equal(tree.querySelectorAll('details[open]').length, 0)
+  assert.equal(revealEntry(tree, inside.dataset.path), inside)
+  assert.equal(tree.querySelectorAll('details[open]').length, 2)
+  assert.deepEqual(stops(), [inside.dataset.path])
+  assert.equal(view.focus(tree), true)
+  assert.equal(document.activeElement, inside)
+  assert.equal(view.focus(tree, 'missing.md'), false)
+  view.highlight(tree, outside)
+  assert.equal(document.activeElement, inside)
+  assert.equal(tree.querySelector('[aria-current=true]'), outside)
+  assert.deepEqual(stops(), [inside.dataset.path])
+  view.highlight(tree, null)
+  assert.equal(tree.querySelector('[aria-current]'), null)
 })

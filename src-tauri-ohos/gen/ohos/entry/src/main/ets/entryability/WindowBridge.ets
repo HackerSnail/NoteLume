@@ -48,13 +48,16 @@ export class WindowBridge {
 
   private review = async (): Promise<boolean> => {
     if (!this.win) return false
-    if (this.ticket) return true
+    // A reply can be lost when ArkWeb is suspended. Each real close
+    // invalidates the previous reply and gives the page a chance to retry.
+    // While a save prompt is open the page updates its ticket in place.
     const ticket = util.generateRandomUUID(true)
     this.ticket = ticket
     try {
       if (await WebHost.reviewClose(ticket)) return true
+      if (this.ticket !== ticket) return true
       // During startup there is no workspace and no editor state to save.
-      if (this.ticket === ticket) this.ticket = ''
+      this.ticket = ''
       return false
     } catch (_) {
       if (this.ticket === ticket) this.ticket = ''

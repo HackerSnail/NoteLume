@@ -16,10 +16,11 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const repo = dirname(root.replace(/[\\/]$/, ''))
 const [action = 'doctor', ...args] = process.argv.slice(2)
 const kaihong = args.includes('--kaihong')
+const previewSizes = args.includes('--preview-sizes')
 const ci = args.includes('--ci')
 const template = join(root, 'tools/build-profile.template.json')
 const mainProject = join(root, 'gen/ohos')
-const project = ci ? join(root, 'gen/ci') : kaihong ? join(root, 'gen/kaihong') : mainProject
+const project = ci ? join(root, 'gen/ci') : kaihong ? join(root, previewSizes ? 'gen/kaihong-preview' : 'gen/kaihong') : mainProject
 const bundle = ci ? ciBundle : kaihong ? kaihongBundle : 'app.notelume.harmony'
 const outputs = join(project, 'entry/build/default/outputs/default')
 const unsigned = join(outputs, 'entry-default-unsigned.hap')
@@ -180,7 +181,7 @@ function stage() {
   prepareSources({ offline })
   prepareZlib(offline)
   stageAbility()
-  if (ci || kaihong) return stageTestProject(mainProject, project, template, ci)
+  if (ci || kaihong) return stageTestProject(mainProject, project, template, ci, previewSizes)
   const profile = join(mainProject, 'build-profile.json5')
   if (!existsSync(profile)) copyFileSync(template, profile)
 }
@@ -217,7 +218,8 @@ function build() {
   exec(node, [hvigor, '--mode', 'module', '-p', 'module=entry@default', '-p', 'product=default',
     '-p', 'buildMode=' + (release ? 'release' : 'debug'), 'assembleHap', '--no-daemon'], project)
   const intermediates = join(project, 'entry/build/default/intermediates/stripped_native_libs/default')
-  const metadata = verifyHap(unsigned, { kaihong, ci, intermediates: existsSync(intermediates) ? intermediates : undefined })
+  const metadata = verifyHap(unsigned, { kaihong, ci, frontend: join(root, 'dist'),
+    intermediates: existsSync(intermediates) ? intermediates : undefined })
   console.log(metadata)
   if (ci) {
     // 有示例密钥库密码才做调试签名；没有就只出未签名包并警告，不阻塞冒烟闸口。
@@ -233,6 +235,7 @@ function build() {
 
 try {
   if (ci && kaihong) throw new Error('--ci 和 --kaihong 不能同时使用。')
+  if (previewSizes && !kaihong) throw new Error('--preview-sizes 仅支持 --kaihong 调试工程。')
   if ((ci || kaihong) && (action === 'verify-release' || args.includes('--release'))) throw new Error('测试工程不能发布。')
   if (ci && !['doctor', 'setup', 'build', 'verify', 'test'].includes(action)) {
     throw new Error('--ci 仅支持 doctor、setup、build、verify 和 test。')
@@ -257,7 +260,9 @@ try {
       break
     case 'verify': {
       const file = args[0] && !args[0].startsWith('--') ? resolve(args[0]) : args.includes('--signed') ? signed : unsigned
-      console.log(verifyHap(file, { kaihong, ci }))
+      const embeddedTarget = args.includes('--embedded') ? resolve(root, env.CARGO_TARGET_DIR || 'target') : undefined
+      const frontend = embeddedTarget || args.includes('--frontend') ? join(root, 'dist') : undefined
+      console.log(verifyHap(file, { kaihong, ci, frontend, embeddedTarget }))
       if (args.includes('--signed')) console.log('签名证书 SHA-256', verifySignature(env, file))
       break
     }

@@ -1450,7 +1450,9 @@ export function createCanvasView(deps) {
     lastTap = null
     commitEdit()
     closeMenu()
-    const text = await readMdFile(deps.getVaultRoot(), path)
+    const root = deps.getVaultRoot()
+    const board = deps.readForEdit ? await deps.readForEdit(root, path) : null
+    const text = board ? board.content : await readMdFile(root, path)
     if (!current()) return
     let parsed
     try {
@@ -1458,11 +1460,13 @@ export function createCanvasView(deps) {
     } catch (err) {
       throw new Error(t('canvas.parseFailed', { err: (err && err.message) || err }))
     }
-    data = {
+    const next = {
       ...parsed,
       nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
       edges: Array.isArray(parsed.edges) ? parsed.edges : [],
     }
+    board?.accept()
+    data = next
     rel = path
     editVersion++
     dirty = false

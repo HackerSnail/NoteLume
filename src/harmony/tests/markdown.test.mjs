@@ -1,6 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { preserveParagraphSpaces } from '../markdown.js'
+import { fitsNote, preserveParagraphSpaces } from '../markdown.js'
+
+test('the note byte limit includes CJK, emoji, BOM and restored CRLF without expanding a large repeat', () => {
+  const size = 8 * 1024 * 1024
+  const format = { bom:true, eol:'\r\n' }
+  const text = 'a'.repeat(size - 12) + '山⛰\n!'
+  assert.equal(fitsNote(text, format), true)
+  assert.equal(fitsNote(text+'x', format), false)
+  assert.equal(fitsNote(text+'x', {bom:true, eol:'\n'}), true)
+  assert.equal(fitsNote(text.replace('\n','\r\n'), format), true)
+  assert.equal(fitsNote('🍃', null, size / 4), true)
+  assert.equal(fitsNote('🍃', {bom:true}, size / 4), false)
+  assert.equal(fitsNote('山'.repeat(1000), null, size), false)
+})
 
 test('editing one paragraph leaves the lone end spaces of 2175 unchanged paragraphs intact', () => {
   const paragraphs = Array.from({ length: 2175 }, (_, n) => '第 ' + n + ' 段 · A quiet afternoon. ')

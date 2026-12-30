@@ -9,7 +9,12 @@ const REFERENCE: &str = "nlkey:";
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "op",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Request {
     Store {
         host: String,
@@ -24,6 +29,13 @@ pub enum Request {
         base_url: String,
         api_key: Option<String>,
         body: Option<Value>,
+    },
+    OllamaProbe {
+        id: String,
+    },
+    OllamaPull {
+        id: String,
+        model: String,
     },
     Read {
         id: String,
@@ -105,7 +117,10 @@ fn stream_id(id: &str, generation: u64) -> Result<String> {
 
 impl Request {
     pub fn needs_access(&self) -> bool {
-        matches!(self, Self::Start { .. })
+        matches!(
+            self,
+            Self::Start { .. } | Self::OllamaProbe { .. } | Self::OllamaPull { .. }
+        )
     }
 
     pub fn prepare(self, generation: u64, unique: &str) -> Result<(&'static str, Value)> {
@@ -123,6 +138,22 @@ impl Request {
             Self::Forget { host, token } => ("aiForget", json!({"alias":alias(&host, &token)?})),
             Self::Read { id } => ("aiRead", json!({"id":stream_id(&id, generation)?})),
             Self::Cancel { id } => ("aiCancel", json!({"id":stream_id(&id, generation)?})),
+            // The local runner owns the model store. Never forward settings,
+            // credentials, note contents or a user-supplied URL to these APIs.
+            Self::OllamaProbe { id } => (
+                "aiStart",
+                json!({"id":stream_id(&id, generation)?, "url":"http://127.0.0.1:11434/api/tags"}),
+            ),
+            Self::OllamaPull { id, model } => {
+                if model != "qwen3:1.7b" {
+                    return Err("operation");
+                }
+                let body = json!({"model":model,"stream":true}).to_string();
+                (
+                    "aiStart",
+                    json!({"id":stream_id(&id, generation)?, "url":"http://127.0.0.1:11434/api/pull", "body":body}),
+                )
+            }
             Self::Start {
                 id,
                 base_url,
@@ -205,6 +236,37 @@ pub fn settings_safe(changes: &[Value]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_model_requests_restrict_the_destination_and_never_take_a_secret_or_prompt() {
+        let id = "f".repeat(32);
+        let prepare = |value| {
+            serde_json::from_value::<Request>(value)
+                .unwrap()
+                .prepare(9, "")
+        };
+        let (op, tags) = prepare(json!({"op":"ollamaProbe","id":id})).unwrap();
+        assert_eq!(op, "aiStart");
+        assert_eq!(
+            tags,
+            json!({"id":format!("9-{id}"),"url":"http://127.0.0.1:11434/api/tags"})
+        );
+        let mut pull = json!({"op":"ollamaPull","id":id,"model":"qwen3:1.7b"});
+        let (_, data) = prepare(pull.clone()).unwrap();
+        assert_eq!(data["url"], "http://127.0.0.1:11434/api/pull");
+        assert_eq!(data.as_object().unwrap().len(), 3);
+        assert_eq!(
+            serde_json::from_str::<Value>(data["body"].as_str().unwrap()).unwrap(),
+            json!({"model":"qwen3:1.7b","stream":true})
+        );
+        for field in ["baseUrl", "apiKey", "alias", "key", "body", "url"] {
+            let mut bad = pull.clone();
+            bad[field] = json!("extra");
+            assert!(serde_json::from_value::<Request>(bad).is_err());
+        }
+        pull["model"] = json!("other");
+        assert_eq!(prepare(pull), Err("operation"));
+    }
 
     #[test]
     fn requires_tls_except_on_loopback_and_restricts_paths() {

@@ -5,8 +5,8 @@ import { t } from '../i18n.js'
 import { setIcon } from '../icons.js'
 import { msg } from './messages.js'
 import { confirm, message } from './dialog.js'
-import { clipFolder, clipImage, formatClip, previewClipPath } from './clip-format.js'
-import { activeVault, captureAccess, clipDocuments, clipEntries, clipInbox, commitClip, explain, invoke, local, native, system } from './commands.js'
+import { clipFolder, clipImage, formatClip, previewClipPath, sharedClip } from './clip-format.js'
+import { activeVault, captureAccess, clipDocuments, vaultEntries, clipInbox, commitClip, explain, invoke, local, native, system } from './commands.js'
 
 function el(tag, cls, text) {
   const v = document.createElement(tag)
@@ -138,7 +138,7 @@ function review(current, item, deps) {
   const cancel = el('button', 'nl-prompt-btn', t('common.cancel'))
   cancel.autofocus = true
   const next = el('button', 'nl-prompt-btn primary', msg('file_preview'))
-  discard.hidden = !item
+  discard.hidden = item?.id == null
   back.hidden = true
   row.append(discard, back, cancel, next)
   box.append(head, form, preview, status, row)
@@ -242,7 +242,7 @@ function review(current, item, deps) {
     const payload = { ...data, title: title.value, url: url.value, tags: tags.value.split(/[,，]/),
       folder: folder.value, clipType: type.value, markdown: body.value, screenshot: shot }
     const result = formatClip(payload, config, clipDocuments(current), custom)
-    result.previewPath = previewClipPath(result.clip.path, await clipEntries(current))
+    result.previewPath = previewClipPath(result.clip.path, await vaultEntries(current))
     check()
     if (!box.open) return
     show(result)
@@ -343,14 +343,15 @@ export function createHarmonyClips(deps) {
     },
   }
   const settings = createClipSettings({ ...deps, receiver })
-  async function compose(fromExtension = false) {
+  async function compose(fromExtension = false, shared = null) {
     if (active || document.querySelector('dialog[open],.nl-prompt-overlay,.nl-docx-overlay')) return
     const current = activeVault()
     active = true
     try {
       const check = captureAccess(current)
       check()
-      const item = fromExtension ? await clipInbox(current, { op: 'peek' }) : null
+      const item = fromExtension ? await clipInbox(current, { op: 'peek' }) :
+        shared ? { payload: sharedClip(shared) } : null
       check()
       if (!fromExtension || item) await review(current, item, deps)
       if (timer) await poll(current)
@@ -363,6 +364,7 @@ export function createHarmonyClips(deps) {
   window.addEventListener('focus', () => { if (timer) void poll(activeVault()) })
   return {
     compose,
+    reviewShared: shared => compose(false, shared),
     open() {
       opened = activeVault()
       if (!opened || opened.revoked) return

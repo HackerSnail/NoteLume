@@ -17,6 +17,7 @@ function setup(read) {
   const transport = createAiTransport({
     active: () => session, foreground: () => true, explain: x => x,
     publish: event => events.push(event),
+    publishPull: event => events.push(event),
     async send(current, request) {
       commands.push(request)
       if (request.op === 'read') return read()
@@ -24,6 +25,56 @@ function setup(read) {
   })
   return { events, commands, transport, switchVault() { session = { generation: 2 } } }
 }
+
+test('local runner lists installed models and tools without a URL, secret or conversation', async () => {
+  const queue = batches(JSON.stringify({models:[
+    {name:'local-写作',capabilities:[' ToOLs ','']}, {model:'another:1.0'},
+  ]}))
+  const {transport,commands} = setup(() => queue.shift())
+  assert.deepEqual(await transport.probe(), {state:'ready',models:['another:1.0','local-写作'],toolModels:['local-写作'],hasCaps:true})
+  assert.deepEqual(commands[0],{op:'ollamaProbe',id:commands[0].id})
+  assert.equal(commands.at(-1).op,'cancel')
+  for (const data of [{models:[{}]},{data:[]},{models:null}]) {
+    await assert.rejects(setup(()=>({chunks:[bytes(JSON.stringify(data))],done:true,code:200})).transport.probe(), e=>e==='ai_format')
+  }
+  const empty = await setup(()=>({chunks:[bytes('{"models":[]}')],done:true,code:200})).transport.probe()
+  assert.equal(empty.state,'no_models')
+  const old = await setup(()=>({chunks:[bytes('{"models":[{"name":"old"}]}')],done:true,code:200})).transport.probe()
+  assert.equal(old.hasCaps,false)
+})
+
+test('local model progress spans UTF-8 chunks, requires a success record and cannot relay server errors', async () => {
+  const args = {...cfg,apiKey:'secret',model:'qwen3:1.7b'}
+  const line = JSON.stringify({status:'阶段一',completed:32,total:100})+'\r\n'
+  const queue = batches(line+'{"status":"success"}')
+  const {transport,events,commands} = setup(()=>queue.shift())
+  await transport.pull(args)
+  assert.deepEqual(commands[0],{op:'ollamaPull',id:commands[0].id,model:args.model})
+  assert.deepEqual(events.map(e=>e.kind),['progress','done'])
+  assert.equal(events[0].completed,32)
+  assert.equal(events[0].status,'阶段一')
+  await assert.rejects(transport.pull({...args,model:'other'}), e=>e==='operation')
+  for (const [body,code,expected] of [[line,200,'ai_truncated'],['{"status":"success"}',307,'ai_redirect'],
+    ['{"error":"private details"}',200,'ai_provider'],['{"unknown":true}',200,'ai_format']]) {
+    const run = setup(()=>({chunks:[bytes(body)],done:true,code}))
+    await run.transport.pull(args)
+    assert.equal(run.events.at(-1).kind,'error')
+    assert.equal(run.events.at(-1).error,expected)
+    assert.equal(run.commands.at(-1).op,'cancel')
+  }
+})
+
+test('backgrounding a local download discards late progress and notifies the shared cancellation control', async () => {
+  const waiting = Promise.withResolvers()
+  const {transport,events,commands} = setup(()=>waiting.promise)
+  const result = transport.pull({reqId:'local',model:'qwen3:1.7b'})
+  await new Promise(resolve=>setImmediate(resolve))
+  transport.cancelAll()
+  waiting.resolve({chunks:[bytes('{"status":"success"}')],done:true,code:200})
+  await result
+  assert.deepEqual(events,[{reqId:'local',model:'qwen3:1.7b',kind:'error',error:'cancelled'}])
+  assert.equal(commands.at(-1).op,'cancel')
+})
 
 test('HTTPS or local loopback only, including manually requested model lists', () => {
   assert.equal(requireEndpoint(cfg.baseUrl).port, '8443')
@@ -135,6 +186,34 @@ test('model list, server failure, incomplete SSE and HTTP redirects have distinc
     assert.equal(events.at(-1).error, error)
     assert.ok(!JSON.stringify(events).includes('secret'))
     assert.ok(!events.some(e => e.kind === 'done'))
+  }
+})
+
+test('legacy loopback streams can show only numeric progress until the final HTTP status arrives', async () => {
+  const secret = '{"status":"not for display","completed":37,"total":100}\n{"status":"private"}\n{"status":"success"}\n'
+  for (const code of [200,503]) {
+    const queue = [
+      {done:false,code:0,progressOnly:true,chunks:[bytes(secret)]},
+      {done:true,code,chunks:[]},
+    ]
+    const {transport,events} = setup(()=>queue.shift())
+    await transport.pull({reqId:'test',model:'qwen3:1.7b'})
+    assert.deepEqual(events.map(e=>e.kind),['progress',code===200?'done':'error'])
+    assert.equal(events[0].status,'')
+    assert.equal(events[0].completed,37)
+    if (code===503) assert.equal(events[1].error,'HTTP 503')
+  }
+})
+
+test('a native heartbeat is allowed but an unverified response cannot render progress or text', async () => {
+  for (const kind of ['chat', 'pull']) {
+    const text = kind === 'chat' ? packet({ content: 'private' }) : '{"status":"private"}\n'
+    const queue = [{done:false,code:0,chunks:[]},{done:false,code:0,chunks:[bytes(text)]}]
+    const {transport,events} = setup(()=>queue.shift())
+    await transport[kind]({...cfg,model:'qwen3:1.7b'})
+    assert.equal(queue.length,0)
+    assert.deepEqual(events.map(e=>e.kind),['error'])
+    assert.equal(events[0].error,'ai_network')
   }
 })
 

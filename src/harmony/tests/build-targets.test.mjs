@@ -2,13 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { brotliCompressSync } from 'node:zlib'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join, dirname, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { stageTestProject, ciBundle, kaihongBundle } from '../../../src-tauri-ohos/tools/kaihong.mjs'
 import { signCiDebug } from '../../../src-tauri-ohos/tools/signature.mjs'
-import { verifyHap } from '../../../src-tauri-ohos/tools/verify.mjs'
+import { verifyHap, checkEmbedded } from '../../../src-tauri-ohos/tools/verify.mjs'
 
 const tools = fileURLToPath(new URL('../../../src-tauri-ohos/tools/', import.meta.url))
 const template = join(tools, 'build-profile.template.json')
@@ -61,9 +62,33 @@ test('staging either test target twice leaves the main project, local profiles a
   assert.deepEqual(read(privateProfile), signed)
 })
 
+test('the native size preview can only wrap the page of its own Kaihong test project', t => {
+  const { dir, project } = fixture(t)
+  const page = 'entry/src/main/ets/pages/Index.ets'
+  const main = 'struct Index {\n  build() {\n    Stack() {}\n  }\n}\n'
+  mkdirSync(dirname(join(project, page)), {recursive:true})
+  writeFileSync(join(project, page), main)
+  const preview = join(dir,'preview')
+  for (let i=0; i<2; i++) stageTestProject(project,preview,template,false,true)
+  assert.equal(readFileSync(join(project,page),'utf8'), main)
+  const wrapped = readFileSync(join(preview,page),'utf8')
+  assert.match(wrapped, /build\(\) \{\s+Stack\(\) \{\s+KaihongPreview\(\)/)
+  assert.equal(wrapped.match(/KaihongPreview\(\)/g).length, 1)
+  assert.ok(existsSync(join(preview,'entry/src/main/ets/pages/KaihongPreview.ets')))
+  assert.equal(read(join(preview,'AppScope/app.json5')).app.bundleName, kaihongBundle)
+  assert.throws(()=>stageTestProject(project,join(dir,'bad'),template,true,true), /尺寸预览/)
+  const normal = join(dir,'kaihong')
+  stageTestProject(project,normal,template)
+  assert.equal(readFileSync(join(normal,page),'utf8'), main)
+  assert.equal(existsSync(join(normal,'entry/src/main/ets/pages/KaihongPreview.ets')), false)
+})
+
 test('CLI refuses mixed, release and device actions on CI before loading the SDK', () => {
   for (const [args, msg] of [
     [['build', '--ci', '--kaihong'], /不能同时/],
+    [['build', '--preview-sizes'], /仅支持/],
+    [['build', '--ci', '--preview-sizes'], /仅支持/],
+    [['build', '--kaihong', '--preview-sizes', '--release'], /不能发布/],
     [['build', '--release', '--ci'], /不能发布/],
     [['verify-release', '--kaihong'], /不能发布/],
     [['run', '--ci'], /仅支持/],
@@ -74,6 +99,36 @@ test('CLI refuses mixed, release and device actions on CI before loading the SDK
     assert.match(result.stderr, msg)
   }
   assert.throws(() => verifyHap('none', { ci: true, kaihong: true }), /Ambiguous/)
+})
+
+test('embedded verification requires the current streams, asset bytes and HTML entry points', t => {
+  const { dir } = fixture(t)
+  const assets = ['assets/entry.js','assets/entry.css','assets/QuickJS-LICENSE.txt']
+  const content = ['export default 7', 'body { color: orange }', 'license text',
+    '<script src="./assets/entry.js"></script><link href="./assets/entry.css">']
+  const output = join(dir, 'CARGO outputs')
+  const cache = 'build/notelume-harmony-1c2f/out/tauri-codegen-assets'
+  mkdirSync(join(output,cache), { recursive: true })
+  mkdirSync(join(dir,'assets'))
+  const deps = [], streams = []
+  for (const [i,name] of [...assets,'index.html'].entries()) {
+    const blob = cache + '/' + String(i).repeat(64) + '.' + name.split('.').at(-1)
+    deps.push('path\\ with\\ spaces/' + (i%2 ? blob.replaceAll('/', '\\') : blob))
+    const compressed = brotliCompressSync(Buffer.from(content[i]))
+    writeFileSync(join(output,blob),compressed)
+    streams.push(compressed)
+    writeFileSync(join(dir,name),name==='index.html' ? '<html>'+content[i]+'</html>' : content[i])
+  }
+  writeFileSync(join(output,'libnotelume_ohos.d'), 'out: '+deps.join(' ')+'\n')
+  const lib = Buffer.concat([Buffer.from(assets.join(' ')), ...streams])
+  checkEmbedded(lib,output,dir,assets)
+  assert.throws(()=>checkEmbedded(lib.subarray(0,-2),output,dir,assets), /missing embedded bytes/)
+  writeFileSync(join(dir,assets[2]), 'outdated license')
+  assert.throws(()=>checkEmbedded(lib,output,dir,assets), /differs for assets\/QuickJS-LICENSE/)
+  writeFileSync(join(dir,assets[2]), content[2])
+  writeFileSync(join(dir,'index.html'), content[3].replace('entry.js','old.js'))
+  assert.throws(()=>checkEmbedded(lib,output,dir,assets), /entry points/)
+  assert.throws(()=>verifyHap('none',{embeddedTarget:dir}), /matching frontend/)
 })
 
 test('debug signer checks identity, API, architecture and bytes before invoking a signing tool', t => {
