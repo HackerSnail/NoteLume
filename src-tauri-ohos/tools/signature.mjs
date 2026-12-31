@@ -20,7 +20,13 @@ function certificates(path) {
 // Never echo a subprocess command, the device ID, or the key store password.
 function javaTool(env, cwd, name, args) {
   try {
-    return execFileSync(join(env.JAVA_HOME, 'bin', process.platform === 'win32' ? name + '.exe' : name), args, {
+    // The DevEco container has Java on PATH but does not always export
+    // JAVA_HOME. Keep local DevEco installs working when JAVA_HOME exists,
+    // and fall back to the PATH command in CI when it does not.
+    const executable = env.JAVA_HOME
+      ? join(env.JAVA_HOME, 'bin', process.platform === 'win32' ? name + '.exe' : name)
+      : (process.platform === 'win32' ? name + '.exe' : name)
+    return execFileSync(executable, args, {
       cwd, encoding: 'utf8', env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
     })
   } catch (error) {
