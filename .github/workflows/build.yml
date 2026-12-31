@@ -334,9 +334,17 @@ jobs:
           done
           sign_dir="$RUNNER_TEMP/notelume-ohos-sign"
           mkdir -p "$sign_dir"
+          # Hvigor gives gen/ohos/.sign/sign-config.json5 precedence over the
+          # generated build-profile.json5. Never let a stale local DevEco
+          # configuration override the release material injected from Secrets.
+          rm -rf src-tauri-ohos/gen/ohos/.sign
           printf '%s' "$OHOS_RELEASE_STORE_B64" | base64 --decode > "$sign_dir/notelume-release.p12"
           printf '%s' "$OHOS_RELEASE_PROFILE_B64" | base64 --decode > "$sign_dir/notelume-release.p7b"
           printf '%s' "$OHOS_RELEASE_CERT_B64" | base64 --decode > "$sign_dir/notelume-release.cer"
+          for file in "$sign_dir/notelume-release.p12" "$sign_dir/notelume-release.p7b" "$sign_dir/notelume-release.cer"; do
+            test -s "$file"
+          done
+          test ! -e src-tauri-ohos/gen/ohos/.sign/sign-config.json5
           SIGN_DIR="$sign_dir" /usr/local/bin/node --input-type=module <<'NODE'
           import { readFileSync, writeFileSync } from 'node:fs'
           const profilePath = 'src-tauri-ohos/tools/build-profile.template.json'

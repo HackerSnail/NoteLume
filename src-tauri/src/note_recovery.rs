@@ -227,14 +227,26 @@ fn list(dir: &Path) -> Result<DraftList, String> {
 fn recovered(dir: &Path, id: &str, token: &str, forget: bool) -> Result<Draft, String> {
     let (path, lock) = paths(dir, id)?;
     let lease = try_lease(&lock, !forget)?.ok_or_else(|| ui_msg!("draftBusy"))?;
-    let (draft, actual) = read_record(&path, id)?;
+    let (draft, actual) = match read_record(&path, id) {
+        Ok(record) => record,
+        Err(error) => {
+            drop(lease);
+            return Err(error);
+        }
+    };
     if actual != token {
+        drop(lease);
         return Err(ui_msg!("draftBusy"));
     }
     if forget {
         fs::remove_file(path).map_err(|e| e.to_string())?;
         drop(lease);
         let _ = fs::remove_file(lock);
+    } else {
+        // Release the OS lock before returning the record. Keeping this
+        // explicit avoids a short-lived lock window between consecutive
+        // recovery actions on CI and on fast restart paths.
+        drop(lease);
     }
     Ok(draft)
 }
