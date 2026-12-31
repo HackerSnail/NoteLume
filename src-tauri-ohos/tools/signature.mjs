@@ -52,6 +52,29 @@ export function verifySignature(env, hap) {
   }
 }
 
+// Release signing is deliberately done after Hvigor has produced the unsigned
+// HAP. This keeps CI independent from DevEco's project-level .sign overlay and
+// makes the exact keystore, profile, and certificate files explicit.
+export function signHarmonyRelease({ env, dir, unsigned, signed, metadata, storeFile, storePassword, keyAlias, keyPassword, profile, certpath }) {
+  if (!metadata || metadata.debug || metadata.bundle !== 'com.huangzhanyi.notelume' ||
+      metadata.minApi !== 26 || metadata.targetApi !== 26 || !metadata.abis?.length) {
+    throw new Error('只允许为 NoteLume HarmonyOS API 26 发布包签名。')
+  }
+  for (const [name, file] of Object.entries({ storeFile, profile, certpath })) {
+    if (!file || !existsSync(file)) throw new Error(`缺少发布签名文件：${name}`)
+  }
+  for (const [name, value] of Object.entries({ storePassword, keyAlias, keyPassword })) {
+    if (!value) throw new Error(`缺少发布签名配置：${name}`)
+  }
+  mkdirSync(dir, { recursive: true })
+  const options = ['-keyPwd', keyPassword, '-keystorePwd', storePassword, '-keystoreFile', storeFile]
+  signer(env, dir, 'sign-app', '-keyAlias', keyAlias, '-appCertFile', certpath,
+    '-profileFile', profile, '-inFile', unsigned, '-outFile', signed,
+    '-compatibleVersion', String(metadata.minApi), '-mode', 'localSign',
+    '-signAlg', 'SHA256withECDSA', ...options)
+  return verifySignature(env, signed)
+}
+
 // OpenHarmony SDK demo signer, exclusively for an authorized KaiHong test VM.
 // This never edits the SDK key store and cannot sign the main app or release builds.
 export function signKaihong({ env, dir, unsigned, signed, metadata, udid }) {

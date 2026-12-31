@@ -320,13 +320,9 @@ jobs:
           OHOS_RELEASE_STORE_B64: ${{ secrets.OHOS_RELEASE_STORE_B64 }}
           OHOS_RELEASE_PROFILE_B64: ${{ secrets.OHOS_RELEASE_PROFILE_B64 }}
           OHOS_RELEASE_CERT_B64: ${{ secrets.OHOS_RELEASE_CERT_B64 }}
-          OHOS_RELEASE_STORE_PASSWORD: ${{ secrets.OHOS_RELEASE_STORE_PASSWORD }}
-          OHOS_RELEASE_KEY_ALIAS: ${{ secrets.OHOS_RELEASE_KEY_ALIAS }}
-          OHOS_RELEASE_KEY_PASSWORD: ${{ secrets.OHOS_RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in OHOS_RELEASE_STORE_B64 OHOS_RELEASE_PROFILE_B64 OHOS_RELEASE_CERT_B64 \
-              OHOS_RELEASE_STORE_PASSWORD OHOS_RELEASE_KEY_ALIAS OHOS_RELEASE_KEY_PASSWORD; do
+          for name in OHOS_RELEASE_STORE_B64 OHOS_RELEASE_PROFILE_B64 OHOS_RELEASE_CERT_B64; do
             if [ -z "${!name:-}" ]; then
               echo "::error::缺少 GitHub Secret: $name"
               exit 1
@@ -345,28 +341,7 @@ jobs:
             test -s "$file"
           done
           test ! -e src-tauri-ohos/gen/ohos/.sign/sign-config.json5
-          SIGN_DIR="$sign_dir" /usr/local/bin/node --input-type=module <<'NODE'
-          import { readFileSync, writeFileSync } from 'node:fs'
-          const profilePath = 'src-tauri-ohos/tools/build-profile.template.json'
-          const outputPath = 'src-tauri-ohos/gen/ohos/build-profile.json5'
-          const profile = JSON.parse(readFileSync(profilePath, 'utf8'))
-          const dir = process.env.SIGN_DIR
-          profile.app.signingConfigs = [{
-            name: 'release',
-            type: 'HarmonyOS',
-            material: {
-              storeFile: `${dir}/notelume-release.p12`,
-              storePassword: process.env.OHOS_RELEASE_STORE_PASSWORD,
-              keyAlias: process.env.OHOS_RELEASE_KEY_ALIAS,
-              keyPassword: process.env.OHOS_RELEASE_KEY_PASSWORD,
-              signAlg: 'SHA256withECDSA',
-              profile: `${dir}/notelume-release.p7b`,
-              certpath: `${dir}/notelume-release.cer`,
-            },
-          }]
-          profile.app.products[0].signingConfig = 'release'
-          writeFileSync(outputPath, JSON.stringify(profile, null, 2) + '\n')
-          NODE
+          cp src-tauri-ohos/tools/build-profile.template.json src-tauri-ohos/gen/ohos/build-profile.json5
 
       # TARGET_TRIPLE 驱动 env.sh 设置当前 OHOS ABI 的 CC/链接器。
       # 前端工具用镜像的 host Node 24（/usr/local/bin/node）；Hvigor/OHPM 由 deveco.mjs 内部切到
@@ -377,6 +352,40 @@ jobs:
           export TARGET_TRIPLE=${{ matrix.triple }}
           source /opt/tauri-harmony/env.sh
           /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs build ${{ matrix.flags }}
+
+      - name: Sign Harmony HAP
+        if: matrix.kind == 'harmony'
+        env:
+          OHOS_RELEASE_STORE_PASSWORD: ${{ secrets.OHOS_RELEASE_STORE_PASSWORD }}
+          OHOS_RELEASE_KEY_ALIAS: ${{ secrets.OHOS_RELEASE_KEY_ALIAS }}
+          OHOS_RELEASE_KEY_PASSWORD: ${{ secrets.OHOS_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export TARGET_TRIPLE=${{ matrix.triple }}
+          source /opt/tauri-harmony/env.sh
+          sign_dir="$RUNNER_TEMP/notelume-ohos-sign"
+          /usr/local/bin/node --input-type=module <<'NODE'
+          import { signHarmonyRelease } from './src-tauri-ohos/tools/signature.mjs'
+          import { verifyHap } from './src-tauri-ohos/tools/verify.mjs'
+          const arch = process.env.TARGET_TRIPLE.startsWith('aarch64') ? 'arm64-v8a' : 'x86_64'
+          const unsigned = `src-tauri-ohos/gen/ohos/entry/build/default/outputs/default/entry-default-unsigned.hap`
+          const signed = `src-tauri-ohos/gen/ohos/entry/build/default/outputs/default/entry-default-signed.hap`
+          const metadata = verifyHap(unsigned, { abis: [arch] })
+          const fingerprint = signHarmonyRelease({
+            env: process.env,
+            dir: process.env.RUNNER_TEMP + '/notelume-ohos-sign',
+            unsigned,
+            signed,
+            metadata,
+            storeFile: process.env.RUNNER_TEMP + '/notelume-ohos-sign/notelume-release.p12',
+            storePassword: process.env.OHOS_RELEASE_STORE_PASSWORD,
+            keyAlias: process.env.OHOS_RELEASE_KEY_ALIAS,
+            keyPassword: process.env.OHOS_RELEASE_KEY_PASSWORD,
+            profile: process.env.RUNNER_TEMP + '/notelume-ohos-sign/notelume-release.p7b',
+            certpath: process.env.RUNNER_TEMP + '/notelume-ohos-sign/notelume-release.cer',
+          })
+          console.log('Harmony release HAP signed, certificate SHA-256 ' + fingerprint)
+          NODE
 
       - name: Sign Kaihong HAP
         if: matrix.kind == 'kaihong'
