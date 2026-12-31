@@ -229,6 +229,9 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/master')
     strategy:
       fail-fast: false
+      # API 26 SDK 体积较大，串行矩阵项可让第一个任务填充 Actions 缓存，
+      # 后续任务直接复用同一份 CLI tools，避免三个任务各自下载一遍。
+      max-parallel: 1
       matrix:
         include:
           - name: Harmony HAP (arm64)
@@ -265,6 +268,43 @@ jobs:
       # 容器以 root 跑 GitHub Actions，checkout 出来的工作区属主不同，git 会报 dubious ownership。
       - name: Mark workspace safe
         run: git config --global --add safe.directory "$PWD"
+
+      # 基础镜像自带 API 20。主工程要求 HarmonyOS API 26，使用 ErBWs 发布的
+      # 26.0.1.450 CLI tools，缓存到 $HOME/ohos-sdk 后由三个矩阵项共享。
+      - name: Install HarmonyOS API 26 SDK
+        run: |
+          set -euo pipefail
+          if ! command -v gh >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends gh
+            rm -rf /var/lib/apt/lists/*
+          fi
+        shell: bash
+
+      - name: Setup HarmonyOS API 26 CLI tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: 26.0.1.450
+          cache: true
+
+      - name: Select HarmonyOS API 26 SDK
+        run: |
+          set -euo pipefail
+          sdk_root="$HOME/ohos-sdk/command-line-tools/sdk"
+          ohos_root="$sdk_root/default/openharmony"
+          test -f "$sdk_root/default/sdk-pkg.json"
+          api=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')).data.apiVersion)" "$sdk_root/default/sdk-pkg.json")
+          if [ "$api" -lt 26 ]; then
+            echo "::error::HarmonyOS SDK API $api is lower than required API 26"
+            exit 1
+          fi
+          echo "DEVECO_SDK_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "HARMONY_TOOLS_DIR=$HOME/ohos-sdk" >> "$GITHUB_ENV"
+          echo "OHOS_HOME=$ohos_root" >> "$GITHUB_ENV"
+          echo "OHOS_NDK_HOME=$ohos_root" >> "$GITHUB_ENV"
+          echo "OHOS_BASE_SDK_HOME=$ohos_root" >> "$GITHUB_ENV"
+          echo "OHOS_NATIVE_HOME=$ohos_root/native" >> "$GITHUB_ENV"
+          echo "HarmonyOS SDK API $api selected from $sdk_root"
 
       - name: Frontend deps
         run: |
@@ -337,6 +377,7 @@ jobs:
           OHOS_SDK_TEST_PASSWORD: ${{ secrets.OHOS_SDK_TEST_PASSWORD }}
         run: |
           set -euo pipefail
+          export TARGET_TRIPLE=${{ matrix.triple }}
           source /opt/tauri-harmony/env.sh
           if [ -z "${KAIHONG_DEVICE_UDID:-}" ]; then
             echo "::error::缺少 GitHub Secret: KAIHONG_DEVICE_UDID"
@@ -353,6 +394,7 @@ jobs:
           NOTELUME_RELEASE_CERT_SHA256: ${{ secrets.NOTELUME_RELEASE_CERT_SHA256 }}
         run: |
           set -euo pipefail
+          export TARGET_TRIPLE=${{ matrix.triple }}
           source /opt/tauri-harmony/env.sh
           if [ "${{ matrix.kind }}" = "harmony" ]; then
             /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs verify --arch ${{ matrix.arch }} --signed
