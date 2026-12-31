@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { ciBundle, kaihongBundle } from './kaihong.mjs'
 
@@ -89,19 +89,26 @@ export function signHarmonyRelease({ env, dir, unsigned, signed, metadata, store
       metadata.minApi !== 26 || metadata.targetApi !== 26 || !metadata.abis?.length) {
     throw new Error('只允许为 NoteLume HarmonyOS API 26 发布包签名。')
   }
-  for (const [name, file] of Object.entries({ storeFile, profile, certpath })) {
+  const files = {
+    storeFile: resolve(storeFile),
+    profile: resolve(profile),
+    certpath: resolve(certpath),
+    unsigned: resolve(unsigned),
+    signed: resolve(signed),
+  }
+  for (const [name, file] of Object.entries(files).filter(([name]) => name !== 'signed')) {
     if (!file || !existsSync(file)) throw new Error(`缺少发布签名文件：${name}`)
   }
   for (const [name, value] of Object.entries({ storePassword, keyAlias, keyPassword })) {
     if (!value) throw new Error(`缺少发布签名配置：${name}`)
   }
   mkdirSync(dir, { recursive: true })
-  const options = ['-keyPwd', keyPassword, '-keystorePwd', storePassword, '-keystoreFile', storeFile]
-  signer(env, dir, 'sign-app', '-keyAlias', keyAlias, '-appCertFile', certpath,
-    '-profileFile', profile, '-inFile', unsigned, '-outFile', signed,
+  const options = ['-keyPwd', keyPassword, '-keystorePwd', storePassword, '-keystoreFile', files.storeFile]
+  signer(env, dir, 'sign-app', '-keyAlias', keyAlias, '-appCertFile', files.certpath,
+    '-profileFile', files.profile, '-inFile', files.unsigned, '-outFile', files.signed,
     '-compatibleVersion', String(metadata.minApi), '-mode', 'localSign',
     '-signAlg', 'SHA256withECDSA', ...options)
-  return verifySignature(env, signed)
+  return verifySignature(env, files.signed)
 }
 
 // OpenHarmony SDK demo signer, exclusively for an authorized KaiHong test VM.
