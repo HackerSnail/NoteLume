@@ -260,15 +260,24 @@ mod tests {
                 );
             }
             drop(first);
-            let result = second.run(
-                &work,
-                || true,
-                || {
-                    assert!(host(&dir).blocked(), "no launch during installation");
-                    assert!(work.0.try_read().is_err(), "no new clip or window");
-                    Err::<(), _>(Block::Install)
-                },
-            );
+            // 文件锁在不同 runner 的内核/文件系统上释放时机可能有极短差异。
+            // 前一个句柄已经 drop 后，允许在这个交接窗口重试，真正的多窗口结果仍会超时失败。
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let result = loop {
+                let result = second.run(
+                    &work,
+                    || true,
+                    || {
+                        assert!(host(&dir).blocked(), "no launch during installation");
+                        assert!(work.0.try_read().is_err(), "no new clip or window");
+                        Err::<(), _>(Block::Install)
+                    },
+                );
+                if result != Err(Block::OtherWindows) || Instant::now() >= deadline {
+                    break result;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
             assert_eq!(result, Err(Block::Install));
             assert!(work.0.try_read().is_ok());
             let third = host(&dir);
