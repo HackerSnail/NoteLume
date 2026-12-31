@@ -18,6 +18,24 @@ function certificates(path) {
 }
 
 // Never echo a subprocess command, the device ID, or the key store password.
+function diagnostic(error, env) {
+  let detail = [error?.stderr, error?.stdout, error?.message]
+    .filter(value => typeof value === 'string' && value.trim())
+    .join('\n')
+  const secrets = [
+    env.OHOS_RELEASE_STORE_PASSWORD,
+    env.OHOS_RELEASE_KEY_PASSWORD,
+    env.OHOS_SDK_TEST_PASSWORD,
+    env.OHOS_RELEASE_KEY_ALIAS,
+  ].filter(Boolean).sort((a, b) => b.length - a.length)
+  for (const secret of secrets) detail = detail.replaceAll(secret, '<redacted>')
+  detail = detail
+    .replace(/(-keyPwd|-keystorePwd|-storepass)\s+\S+/gi, '$1 <redacted>')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return detail.length > 1600 ? detail.slice(0, 1600) + '…' : detail
+}
+
 function javaTool(env, cwd, name, args) {
   try {
     // The DevEco container has Java on PATH but does not always export
@@ -34,14 +52,19 @@ function javaTool(env, cwd, name, args) {
     const code = error.code || error.status
     const sdk = [error.stdout, error.stderr].join('\n').match(/ERROR: (\d+)/)?.[1]
     if (sdk) console.warn('SDK error ' + sdk)
-    throw new Error(name + ' ' + operation + ' 执行失败 (' + code + ')。请检查调试证书和签名工具配置。')
+    const detail = diagnostic(error, env)
+    throw new Error(name + ' ' + operation + ' 执行失败 (' + code + ')。' +
+      (detail ? '工具输出：' + detail : '请检查调试证书和签名工具配置。'))
   }
 }
 
 function signer(env, cwd, operation, ...args) {
   const jar = join(env.OHOS_HOME, 'toolchains/lib/hap-sign-tool.jar')
   const result = javaTool(env, cwd, 'java', ['-jar', jar, operation, ...args])
-  if (!result.toLowerCase().includes(operation + ' success')) throw new Error('HAP ' + operation + ' 失败')
+  if (!result.toLowerCase().includes(operation + ' success')) {
+    const detail = diagnostic({ stdout: result }, env)
+    throw new Error('HAP ' + operation + ' 失败。' + (detail ? '工具输出：' + detail : ''))
+  }
 }
 
 export function verifySignature(env, hap) {
