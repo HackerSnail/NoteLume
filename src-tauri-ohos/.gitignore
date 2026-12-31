@@ -39,3 +39,5 @@ gen/ohos/.cache/
 *.profile
 signing/
 material/
+# DevEco local signing material and passwords.
+gen/ohos/.sign/
