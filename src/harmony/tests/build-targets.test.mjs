@@ -29,7 +29,7 @@ function fixture(t) {
     'ability/src/main/module.json5', 'ability/index.ets', 'ability/hvigorfile.ts', 'ability/oh-package.json5',
     'ability/build-profile.json5', 'ability/LICENSE', 'local.properties', 'entry/libs/x86_64/old.so']) {
     mkdirSync(dirname(join(project, name)), { recursive: true })
-    writeFileSync(join(project, name), name === 'AppScope/app.json5' ? '{"app":{"bundleName":"app.notelume.harmony"}}' : 'fixture')
+    writeFileSync(join(project, name), name === 'AppScope/app.json5' ? '{"app":{"bundleName":"com.huangzhanyi.notelume"}}' : 'fixture')
   }
   const privateProfile = join(project, 'build-profile.json5')
   const signed = read(template)
@@ -54,7 +54,7 @@ test('staging either test target twice leaves the main project, local profiles a
     assert.equal(readFileSync(join(dest, 'entry/src/main/ets/entryability/StoreUpdate.ets'), 'utf8'),
       readFileSync(join(tools, 'KaihongUpdate.ets'), 'utf8'))
     assert.deepEqual(read(privateProfile), signed)
-    assert.equal(read(join(project, 'AppScope/app.json5')).app.bundleName, 'app.notelume.harmony')
+    assert.equal(read(join(project, 'AppScope/app.json5')).app.bundleName, 'com.huangzhanyi.notelume')
   }
   assert.throws(() => stageTestProject(project, join(dir, 'bad'), privateProfile, true), /签名/)
   assert.ok(!existsSync(join(dir, 'bad')))
@@ -139,7 +139,7 @@ test('debug signer checks identity, API, architecture and bytes before invoking 
     abis: ['arm64-v8a'], path: unsigned, sha256: createHash('sha256').update('test only').digest('hex') }
   const attempt = override => signCiDebug({ env: {}, dir, unsigned, signed: join(dir, 'out.hap'), metadata: { ...metadata, ...override } })
   assert.throws(() => attempt({}), /OHOS_SDK_TEST_PASSWORD/)
-  for (const override of [{ debug: false }, { bundle: 'app.notelume.harmony' }, { bundle: kaihongBundle },
+  for (const override of [{ debug: false }, { bundle: 'com.huangzhanyi.notelume' }, { bundle: kaihongBundle },
     { minApi: 26 }, { targetApi: 23 }, { abis: ['x86_64'] }, { abis: ['arm64-v8a', 'x86_64'] }, { path: 'other' }]) {
     assert.throws(() => attempt(override), /API 20 ARM64/)
   }

@@ -1,6 +1,6 @@
 {
   "app": {
-    "bundleName": "app.notelume.harmony",
+    "bundleName": "com.huangzhanyi.notelume",
     "vendor": "NoteLume",
     "versionCode": 1,
     "versionName": "0.3.4",

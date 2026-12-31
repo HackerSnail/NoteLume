@@ -110,7 +110,7 @@ Phase 0 从后一套清单验证 API 26 SDK，记录实际可用的整套版本�
 
 ### 3.4 包名与签名
 
-首版拟用 `app.notelume.harmony`，发布前确认包名与签名、市场登记一致。`AppScope/app.json5` 的 `versionName` 随项目发布版本，`versionCode` 独立维护为单调递增整数。测试签名、发布签名和市场权限分别验收。首版计划通过 AppGallery 分发，不做应用内自动更新。
+首版拟用 `com.huangzhanyi.notelume`，发布前确认包名与签名、市场登记一致。`AppScope/app.json5` 的 `versionName` 随项目发布版本，`versionCode` 独立维护为单调递增整数。测试签名、发布签名和市场权限分别验收。首版计划通过 AppGallery 分发，不做应用内自动更新。
 
 ### 3.5 移动界面
 
