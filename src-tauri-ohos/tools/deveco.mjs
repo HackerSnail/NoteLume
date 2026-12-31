@@ -60,6 +60,7 @@ const hdc = join(ohos, 'toolchains', exe('hdc'))
 const javaHome = cliRoot ? (env.JAVA_HOME || '/usr/lib/jvm/default-java') : join(ide, 'jbr')
 const selectedArches = ci ? ['aarch64'] : normalizedArch ? [normalizedArch] : kaihong ? ['x86_64'] : ['aarch64', 'x86_64']
 const targets = selectedArches.map(arch => arch + '-unknown-linux-ohos')
+const selectedAbis = selectedArches.map(arch => arch === 'aarch64' ? 'arm64-v8a' : 'x86_64')
 const path = env.PATH || env.Path || ''
 for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
 Object.assign(env, {
@@ -148,8 +149,10 @@ function testVm() {
 
 function sign() {
   if (!kaihong) throw new Error('主包使用 DevEco 的本机签名配置。')
-  const { send } = testVm()
-  const udid = send('shell', 'bm get -u').match(/[a-f0-9]{64}/i)?.[0]
+  const udid = env.KAIHONG_DEVICE_UDID || (() => {
+    const { send } = testVm()
+    return send('shell', 'bm get -u').match(/[a-f0-9]{64}/i)?.[0]
+  })()
   const metadata = verifyHap(unsigned, { kaihong })
   signKaihong({ env, dir: join(root, '.deps/kaihong-sign'), unsigned, signed, metadata, udid })
   console.log(verifyHap(signed, { kaihong }))
@@ -209,18 +212,17 @@ function build() {
   const vite = join(repo, 'src/node_modules/vite/bin/vite.js')
   if (!existsSync(vite)) throw new Error('请先在仓库根目录执行 npm ci --prefix src。')
   exec(process.execPath, [vite, 'build', '--config', 'src/harmony/vite.config.mjs'], repo)
-  // Build both ABIs from this exact frontend. A stale library left by a previous
-  // single-target build must never be mistaken for an up-to-date universal HAP.
+  // Build the selected ABI set from this exact frontend. A stale library left by
+  // a previous target must never be mistaken for an up-to-date HAP.
   const release = args.includes('--release')
   const libs = join(project, 'entry/libs')
   // 每次构建只编当前选择的 ABI。CI 容器的 env.sh 一次只设置一个 TARGET_TRIPLE，
   // 本机未指定 --arch 时仍保持双 ABI 构建。
-  const abis = selectedArches.map(arch => arch === 'aarch64' ? 'arm64-v8a' : 'x86_64')
   const arches = selectedArches.map(arch => arch === 'aarch64' ? 'arm64' : 'x86_64')
-  for (const abi of abis) rmSync(join(libs, abi, 'libnotelume_ohos.so'), { force: true })
+  for (const abi of ['arm64-v8a', 'x86_64']) rmSync(join(libs, abi, 'libnotelume_ohos.so'), { force: true })
   exec('ohrs', ['build', ...arches.flatMap(arch => ['--arch', arch]), '--dist', libs,
     ...(release ? ['--release'] : []), '--', '--locked'], root, false, nativeEnvironment())
-  for (const abi of abis) {
+  for (const abi of selectedAbis) {
     if (!existsSync(join(libs, abi, 'libnotelume_ohos.so'))) throw new Error('缺少新构建的动态库 ' + abi)
   }
   rmSync(unsigned, { force: true })
@@ -228,7 +230,7 @@ function build() {
   exec(node, [hvigor, '--mode', 'module', '-p', 'module=entry@default', '-p', 'product=default',
     '-p', 'buildMode=' + (release ? 'release' : 'debug'), 'assembleHap', '--no-daemon'], project)
   const intermediates = join(project, 'entry/build/default/intermediates/stripped_native_libs/default')
-  const metadata = verifyHap(unsigned, { kaihong, ci, frontend: join(root, 'dist'),
+  const metadata = verifyHap(unsigned, { kaihong, ci, abis: selectedAbis, frontend: join(root, 'dist'),
     intermediates: existsSync(intermediates) ? intermediates : undefined })
   console.log(metadata)
   if (ci) {
@@ -238,7 +240,7 @@ function build() {
     } else {
       const fp = signCiDebug({ env, dir: join(root, '.deps/ci-sign'), unsigned, signed, metadata })
       console.log('CI 调试签名完成，证书 SHA-256 ' + fp)
-      console.log(verifyHap(signed, { kaihong, ci }))
+      console.log(verifyHap(signed, { kaihong, ci, abis: selectedAbis }))
     }
   }
 }
@@ -272,7 +274,7 @@ try {
       const file = args[0] && !args[0].startsWith('--') ? resolve(args[0]) : args.includes('--signed') ? signed : unsigned
       const embeddedTarget = args.includes('--embedded') ? resolve(root, env.CARGO_TARGET_DIR || 'target') : undefined
       const frontend = embeddedTarget || args.includes('--frontend') ? join(root, 'dist') : undefined
-      console.log(verifyHap(file, { kaihong, ci, frontend, embeddedTarget }))
+      console.log(verifyHap(file, { kaihong, ci, abis: selectedAbis, frontend, embeddedTarget }))
       if (args.includes('--signed')) console.log('签名证书 SHA-256', verifySignature(env, file))
       break
     }

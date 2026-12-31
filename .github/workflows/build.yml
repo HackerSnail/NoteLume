@@ -220,8 +220,7 @@ jobs:
 
   # ── 鸿蒙 / 深开鸿 HAP 构建 ──
   # 每个矩阵项只编一个 Rust 目标，避免容器里的 TARGET_TRIPLE 与另一套链接器混用。
-  # CI 不携带本机 release 私钥，因此产物是未签名 HAP，下载后可在 DevEco Studio
-  # 或深开鸿签名工具中绑定对应证书再安装。
+  # 签名材料只从 GitHub Actions Secrets 注入，不进入仓库和 artifact。
   harmony:
     name: ${{ matrix.name }}
     if: >
@@ -233,16 +232,22 @@ jobs:
       matrix:
         include:
           - name: Harmony HAP (arm64)
+            kind: harmony
+            arch: arm64
             triple: aarch64-unknown-linux-ohos
             flags: --arch arm64 --release
             project: gen/ohos
             artifact: NoteLume-Harmony-arm64
           - name: Harmony HAP (x86_64)
+            kind: harmony
+            arch: x86_64
             triple: x86_64-unknown-linux-ohos
             flags: --arch x86_64 --release
             project: gen/ohos
             artifact: NoteLume-Harmony-x86_64
           - name: Kaihong HAP (x86_64)
+            kind: kaihong
+            arch: x86_64
             triple: x86_64-unknown-linux-ohos
             flags: --kaihong --arch x86_64
             project: gen/kaihong
@@ -269,6 +274,52 @@ jobs:
       - name: Test Harmony frontend and isolated build targets
         run: npm run test:harmony
 
+      - name: Prepare Harmony release signing
+        if: matrix.kind == 'harmony'
+        env:
+          OHOS_RELEASE_STORE_B64: ${{ secrets.OHOS_RELEASE_STORE_B64 }}
+          OHOS_RELEASE_PROFILE_B64: ${{ secrets.OHOS_RELEASE_PROFILE_B64 }}
+          OHOS_RELEASE_CERT_B64: ${{ secrets.OHOS_RELEASE_CERT_B64 }}
+          OHOS_RELEASE_STORE_PASSWORD: ${{ secrets.OHOS_RELEASE_STORE_PASSWORD }}
+          OHOS_RELEASE_KEY_ALIAS: ${{ secrets.OHOS_RELEASE_KEY_ALIAS }}
+          OHOS_RELEASE_KEY_PASSWORD: ${{ secrets.OHOS_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in OHOS_RELEASE_STORE_B64 OHOS_RELEASE_PROFILE_B64 OHOS_RELEASE_CERT_B64 \
+              OHOS_RELEASE_STORE_PASSWORD OHOS_RELEASE_KEY_ALIAS OHOS_RELEASE_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::缺少 GitHub Secret: $name"
+              exit 1
+            fi
+          done
+          sign_dir="$RUNNER_TEMP/notelume-ohos-sign"
+          mkdir -p "$sign_dir"
+          printf '%s' "$OHOS_RELEASE_STORE_B64" | base64 --decode > "$sign_dir/notelume-release.p12"
+          printf '%s' "$OHOS_RELEASE_PROFILE_B64" | base64 --decode > "$sign_dir/notelume-release.p7b"
+          printf '%s' "$OHOS_RELEASE_CERT_B64" | base64 --decode > "$sign_dir/notelume-release.cer"
+          SIGN_DIR="$sign_dir" /usr/local/bin/node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs'
+          const profilePath = 'src-tauri-ohos/tools/build-profile.template.json'
+          const outputPath = 'src-tauri-ohos/gen/ohos/build-profile.json5'
+          const profile = JSON.parse(readFileSync(profilePath, 'utf8'))
+          const dir = process.env.SIGN_DIR
+          profile.app.signingConfigs = [{
+            name: 'release',
+            type: 'HarmonyOS',
+            material: {
+              storeFile: `${dir}/notelume-release.p12`,
+              storePassword: process.env.OHOS_RELEASE_STORE_PASSWORD,
+              keyAlias: process.env.OHOS_RELEASE_KEY_ALIAS,
+              keyPassword: process.env.OHOS_RELEASE_KEY_PASSWORD,
+              signAlg: 'SHA256withECDSA',
+              profile: `${dir}/notelume-release.p7b`,
+              certpath: `${dir}/notelume-release.cer`,
+            },
+          }]
+          profile.app.products[0].signingConfig = 'release'
+          writeFileSync(outputPath, JSON.stringify(profile, null, 2) + '\n')
+          NODE
+
       # TARGET_TRIPLE 驱动 env.sh 设置当前 OHOS ABI 的 CC/链接器。
       # 前端工具用镜像的 host Node 24（/usr/local/bin/node）；Hvigor/OHPM 由 deveco.mjs 内部切到
       # command-line-tools 自带的 node。
@@ -279,11 +330,50 @@ jobs:
           source /opt/tauri-harmony/env.sh
           /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs build ${{ matrix.flags }}
 
+      - name: Sign Kaihong HAP
+        if: matrix.kind == 'kaihong'
+        env:
+          KAIHONG_DEVICE_UDID: ${{ secrets.KAIHONG_DEVICE_UDID }}
+          OHOS_SDK_TEST_PASSWORD: ${{ secrets.OHOS_SDK_TEST_PASSWORD }}
+        run: |
+          set -euo pipefail
+          source /opt/tauri-harmony/env.sh
+          if [ -z "${KAIHONG_DEVICE_UDID:-}" ]; then
+            echo "::error::缺少 GitHub Secret: KAIHONG_DEVICE_UDID"
+            exit 1
+          fi
+          if [ -z "${OHOS_SDK_TEST_PASSWORD:-}" ]; then
+            echo "::error::缺少 GitHub Secret: OHOS_SDK_TEST_PASSWORD"
+            exit 1
+          fi
+          /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs sign --kaihong --arch x86_64
+
+      - name: Verify signed HAP
+        env:
+          NOTELUME_RELEASE_CERT_SHA256: ${{ secrets.NOTELUME_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          source /opt/tauri-harmony/env.sh
+          if [ "${{ matrix.kind }}" = "harmony" ]; then
+            /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs verify --arch ${{ matrix.arch }} --signed
+            /usr/local/bin/node --input-type=module <<'NODE'
+            import { verifySignature } from './src-tauri-ohos/tools/signature.mjs'
+            const expected = (process.env.NOTELUME_RELEASE_CERT_SHA256 || '').replaceAll(':', '').toLowerCase()
+            if (!/^[a-f0-9]{64}$/.test(expected)) throw new Error('缺少或格式错误的 NOTELUME_RELEASE_CERT_SHA256')
+            const file = `src-tauri-ohos/gen/ohos/entry/build/default/outputs/default/entry-default-signed.hap`
+            const actual = verifySignature(process.env, file)
+            if (actual !== expected) throw new Error(`发布证书指纹不匹配: ${actual}`)
+            console.log('发布证书指纹已核对')
+            NODE
+          else
+            /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs verify --kaihong --arch x86_64 --signed
+          fi
+
       - name: Upload HAP
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: src-tauri-ohos/${{ matrix.project }}/entry/build/default/outputs/default/*.hap
+          path: src-tauri-ohos/${{ matrix.project }}/entry/build/default/outputs/default/entry-default-signed.hap
           if-no-files-found: error
 
   # ── 打包（Linux）：AppImage + deb + rpm，在 ubuntu:22.04 容器内构建 ──

@@ -49,6 +49,10 @@ npm.cmd run harmony -- run --device $target
 
 开鸿设备需开启 HDC 并授权。测试签名用到的 `OHOS_SDK_TEST_PASSWORD` 取自当前 OpenHarmony SDK 的示例密钥库，仅提供给构建进程。此凭据不能用于发布签名。开鸿签名命令会检查设备类型、系统版本、架构与设备标识。
 
+GitHub Actions 的 Harmony 矩阵会拒绝未配置签名材料的运行。主包需要配置以下 Secrets：`OHOS_RELEASE_STORE_B64`、`OHOS_RELEASE_PROFILE_B64`、`OHOS_RELEASE_CERT_B64`、`OHOS_RELEASE_STORE_PASSWORD`、`OHOS_RELEASE_KEY_ALIAS`、`OHOS_RELEASE_KEY_PASSWORD` 和 `NOTELUME_RELEASE_CERT_SHA256`。前三项分别是 `.p12`、`.p7b`、`.cer` 的 Base64 内容，路径由工作流在临时目录中生成。
+
+深开鸿包需要配置 `KAIHONG_DEVICE_UDID` 和 `OHOS_SDK_TEST_PASSWORD`。它使用 SDK 示例密钥库生成绑定该 UDID 的调试签名，profile 有效期不超过 30 天。私钥、证书、密码和 UDID 只放在 GitHub Secrets，不要提交到仓库。
+
 ```powershell
 npm.cmd run harmony -- build --kaihong --offline
 npm.cmd run harmony -- sign --kaihong --device $target

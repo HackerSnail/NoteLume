@@ -69,10 +69,10 @@ function archive(path) {
 
 // The outer archive is the source of truth: a successful ArkTS task alone can
 // produce a tiny HAP without the native library that RustAbility loads.
-export function verifyHap(path, { kaihong = false, ci = false, intermediates, frontend, embeddedTarget } = {}) {
+export function verifyHap(path, { kaihong = false, ci = false, abis, intermediates, frontend, embeddedTarget } = {}) {
   assert.ok(!(kaihong && ci), 'Ambiguous HAP target')
   assert.ok(!embeddedTarget || frontend, 'Embedded content check needs the matching frontend')
-  const abis = kaihong ? ['x86_64'] : ci ? ['arm64-v8a'] : ['arm64-v8a', 'x86_64']
+  const expectedAbis = abis || (kaihong ? ['x86_64'] : ci ? ['arm64-v8a'] : ['arm64-v8a', 'x86_64'])
   const api = kaihong ? 23 : ci ? 20 : 26
   const hap = archive(path)
   const names = hap.list().toString().trim().split(/\r?\n/)
@@ -143,10 +143,10 @@ export function verifyHap(path, { kaihong = false, ci = false, intermediates, fr
     }
   }
   const arches = { 'arm64-v8a': 183, x86_64: 62 }
-  assert.deepEqual([...new Set(names.filter(name => /^libs\/[^/]+\/.+\.so$/.test(name)).map(name => name.split('/')[1]))].sort(), abis)
+  assert.deepEqual([...new Set(names.filter(name => /^libs\/[^/]+\/.+\.so$/.test(name)).map(name => name.split('/')[1]))].sort(), [...expectedAbis].sort())
   assert.deepEqual(names.filter(name => name.endsWith('/libnotelume_ohos.so')).sort(),
-    abis.map(abi => 'libs/' + abi + '/libnotelume_ohos.so'))
-  for (const abi of abis) {
+    expectedAbis.map(abi => 'libs/' + abi + '/libnotelume_ohos.so').sort())
+  for (const abi of expectedAbis) {
     const lib = read('libs/' + abi + '/libnotelume_ohos.so')
     if (intermediates) assert.ok(lib.equals(readFileSync(join(intermediates, abi, 'libnotelume_ohos.so'))),
       'Packaged library differs from build output for ' + abi)
@@ -169,7 +169,7 @@ export function verifyHap(path, { kaihong = false, ci = false, intermediates, fr
   }
   return {
     path, bundle: app.bundleName, version: app.versionName, versionCode: app.versionCode,
-    debug: !!app.debug, devices: module.deviceTypes, sdk: app.compileSdkVersion, minApi: api, targetApi: api, abis,
+    debug: !!app.debug, devices: module.deviceTypes, sdk: app.compileSdkVersion, minApi: api, targetApi: api, abis: expectedAbis,
     ...(assets ? { frontendAssets: assets.length, editor: assets.find(name => /^assets\/main-.*\.js$/.test(name)) } : {}),
     ...(embeddedTarget ? { embeddedBytesVerified: true } : {}),
     sha256: createHash('sha256').update(readFileSync(path)).digest('hex')
