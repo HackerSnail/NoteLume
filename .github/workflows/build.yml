@@ -439,7 +439,7 @@ jobs:
             const actual = verifySignature(process.env, file)
             if (actual !== expected) throw new Error(`发布证书指纹不匹配: ${actual}`)
             console.log('发布证书指纹已核对')
-            NODE
+          NODE
           else
             /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs verify --kaihong --arch x86_64 --signed
           fi
