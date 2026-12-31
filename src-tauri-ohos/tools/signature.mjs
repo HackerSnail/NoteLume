@@ -72,7 +72,7 @@ export function verifySignature(env, hap) {
   try {
     const args = ['-inFile', hap, '-outCertChain', 'chain.cer', '-outProfile', 'profile.p7b']
     try {
-      signer(env, dir, 'verify-app', ...args, '-outProof', 'proof.bin')
+      signer(env, dir, 'verify-app', ...args, '-outproof', 'proof.bin')
     } catch (error) {
       // API 26's signer requires outProof, while older DevEco SDKs reject the
       // newer option. Retry only for that compatibility error, preserving all
