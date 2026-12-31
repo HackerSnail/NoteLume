@@ -4,7 +4,7 @@
 
 | 用途 | 工程目录 | 包名 | 最低与目标 API | 架构 |
 | --- | --- | --- | --- | --- |
-| 手机及电脑主包 | `gen/ohos` | `app.notelume.harmony` | 26 | `arm64-v8a` 和 `x86_64` |
+| 手机及电脑主包 | `gen/ohos` | `com.huangzhanyi.notelume` | 26 | `arm64-v8a` 和 `x86_64` |
 | 开鸿 PC 兼容测试 | `gen/kaihong` | `app.notelume.kaihong` | 23 | `x86_64` |
 | CI 交叉编译检查 | `gen/ci` | `app.notelume.ci` | 20 | `arm64-v8a` |
 
