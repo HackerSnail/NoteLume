@@ -1,3 +1,5 @@
+mod ai;
+mod clip_inbox;
 mod vault;
 
 // Keep the desktop implementations of leases, the operation journal, recovery
@@ -16,7 +18,7 @@ mod note_recovery;
 #[path = "../../src-tauri/src/note_storage.rs"]
 #[allow(dead_code)]
 mod note_storage;
-#[cfg(target_env = "ohos")]
+#[cfg(any(target_env = "ohos", test))]
 #[path = "../../src-tauri/src/qd/mod.rs"]
 mod qd;
 #[cfg(target_env = "ohos")]

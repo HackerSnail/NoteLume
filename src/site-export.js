@@ -99,7 +99,7 @@ export function buildBacklinks(graph) {
   return bl
 }
 
-/** 从库树（scanVault TreeNode）扁平化出图片 rel 列表 + basename→rel 索引（首个命中）。
+/** 从库树（scanVault TreeNode）扁平化出图片 rel 列表 + basename→rel 索引（重名留空）。
  *  兼容两种入参形状：scan_vault 实际返回的是顶层 TreeNode **数组**（库根下的各子项），
  *  而单测/调用方也可能传入一个合成的根节点——故对数组逐元素递归，对单节点按原逻辑走。*/
 export function collectImages(tree) {
@@ -117,7 +117,7 @@ export function collectImages(tree) {
       const rel = normRel(node.path)
       images.push(rel)
       const b = baseName(rel).toLowerCase()
-      if (!byBase.has(b)) byBase.set(b, rel)
+      byBase.set(b, byBase.has(b) && byBase.get(b) !== rel ? null : rel)
     }
   })(tree)
   return { images, byBase }
@@ -128,9 +128,27 @@ export function collectImages(tree) {
 export function resolveImageRel(fromDir, rawSrc, imageSet, byBase) {
   const clean = normRel(rawSrc.split('#')[0].split('?')[0])
   if (!clean || isExternal(rawSrc)) return null
-  const cands = [resolveRel(fromDir, clean), clean]
-  const b = baseName(clean).toLowerCase()
-  if (byBase.has(b)) cands.push(byBase.get(b))
+  // Markdown-it normalizes spaces and non-ASCII characters in image src.
+  // Try the actual spelling before the decoded one, and use a basename
+  // fallback only after all relative candidates have been exhausted.
+  const names = [clean]
+  try {
+    const decoded = decodeURIComponent(clean)
+    if (decoded !== clean && !isExternal(decoded)) names.push(decoded)
+  } catch { /* a literal percent sign in a filename */ }
+  const cands = []
+  for (const name of names) {
+    const path = normRel(name)
+    if (isExternal(path)) continue
+    if (!path.startsWith('/')) cands.push(resolveRel(fromDir, path))
+    if (!path.startsWith('../')) cands.push(resolveRel('', path))
+  }
+  for (const name of names) {
+    // Missing explicit paths must never pull unrelated files with the same basename.
+    if (/[/\\]/.test(name)) continue
+    const match = byBase.get(name.toLowerCase())
+    if (match) cands.push(match)
+  }
   for (const c of cands) {
     if (imageSet.has(c)) return c
   }
@@ -220,6 +238,10 @@ export function buildBacklinksHtml(selfRel, backlinks, titleOf, fromDir) {
 
 function ensureRenderRules() {
   const R = tokenizer.renderer.rules
+  const imageUrl = (env, rel) => {
+    env.assets.add(rel)
+    return env.imageUrl ? env.imageUrl(rel) : relpath(env.imageDir ?? env.fromDir, rel)
+  }
 
   R.wiki_link = (tokens, idx, options, env) => {
     const t = tokens[idx]
@@ -237,12 +259,11 @@ function ensureRenderRules() {
     const target = t.attrGet('src') || ''
     const alt = t.attrGet('alt') || target
     const rel = env && env.__site
-      ? resolveImageRel(env.fromDir, target, env.imageSet, env.imgByBase)
+      ? resolveImageRel(env.imageDir ?? env.fromDir, target, env.imageSet, env.imgByBase)
       : null
     if (!rel) return `<span class="nl-wiki nl-wiki-missing">![[${esc(target)}]]</span>`
-    env.assets.add(rel)
     const w = t.attrGet('width')
-    return `<img class="nl-embed" src="${escAttr(relpath(env.fromDir, rel))}" alt="${escAttr(alt)}"${w ? ` style="width:${escAttr(w)}px"` : ''}>`
+    return `<img class="nl-embed" src="${escAttr(imageUrl(env, rel))}" alt="${escAttr(alt)}"${w ? ` style="width:${escAttr(w)}px"` : ''}>`
   }
 
   R.tag = (tokens, idx) => {
@@ -298,8 +319,8 @@ function ensureRenderRules() {
     const titleAttr = t.attrGet('title')
     let src = rawSrc
     if (env && env.__site) {
-      const rel = resolveImageRel(env.fromDir, rawSrc, env.imageSet, env.imgByBase)
-      if (rel) { env.assets.add(rel); src = relpath(env.fromDir, rel) }
+      const rel = resolveImageRel(env.imageDir ?? env.fromDir, rawSrc, env.imageSet, env.imgByBase)
+      if (rel) src = imageUrl(env, rel)
     }
     let out = `<img src="${escAttr(src)}" alt="${alt}"`
     if (titleAttr) out += ` title="${escAttr(titleAttr)}"`
@@ -335,10 +356,9 @@ function ensureRenderRules() {
     if (env && env.__site) {
       return sanitizeHtml(content, {
         image: (raw) => {
-          const rel = resolveImageRel(env.fromDir, raw, env.imageSet, env.imgByBase)
+          const rel = resolveImageRel(env.imageDir ?? env.fromDir, raw, env.imageSet, env.imgByBase)
           if (!rel) return null
-          env.assets.add(rel)
-          return relpath(env.fromDir, rel)
+          return imageUrl(env, rel)
         },
       })
     }
@@ -613,15 +633,16 @@ export async function exportSite({ vaultRoot, outDir, io, setStatus = () => {}, 
     say(t('site.exporting', { done: done + 1, total: docs.length, rel: d.rel }))
     try {
       const raw = await io.readMd(vaultRoot, d.rel)
+      const imageDir = dirname(io.sourceRel ? io.sourceRel(d.rel) : d.rel)
       let body = stripFrontmatter(raw)
       // Quarkdown 开关开启时先求值展开（evalMd 由调用方注入，模块保持无 Tauri 依赖）。
       // 第二参 = 该篇文档自己的目录，供 .read / .listfiles 等文件类函数解析相对路径。
       if (evalMd) {
-        const from = dirname(d.rel)
+        const from = imageDir
         const docDir = from ? String(vaultRoot).replace(/[\\/]+$/, '') + '/' + from : String(vaultRoot).replace(/[\\/]+$/, '')
         body = (await evalMd(body, docDir)).expanded
       }
-      const ctx = { __site: true, selfRel: d.rel, fromDir: dirname(d.rel), wikiMap, imageSet, imgByBase, assets }
+      const ctx = { __site: true, selfRel: d.rel, fromDir: dirname(d.rel), imageDir, wikiMap, imageSet, imgByBase, assets }
       const bodyHtml = renderWithHtml(body, ctx)
       searchEntries.push({ rel: d.rel, title: d.title, text: htmlToText(bodyHtml) })
       const fromDir = dirname(d.rel)
@@ -634,6 +655,7 @@ export async function exportSite({ vaultRoot, outDir, io, setStatus = () => {}, 
       })
       await io.writeFile(joinOut(swapExtHtml(d.rel)), page)
     } catch (e) {
+      if (io.strict) throw e
       failed++
       console.warn(t('site.skipWarn'), d.rel, e)
     }
@@ -648,6 +670,7 @@ export async function exportSite({ vaultRoot, outDir, io, setStatus = () => {}, 
     await io.writeFile(joinOut('search-index.json'), JSON.stringify(buildSearchIndex(searchEntries), null, 0))
     await io.writeFile(joinOut('assets/site.css'), siteCss() + (headingNumbering ? '\n' + numberingCss('article') : '') + (listNumbering ? '\n' + listNumberingCss('article') : ''))
   } catch (e) {
+    if (io.strict) throw e
     console.warn(t('site.skeletonFailed'), e)
   }
 
@@ -655,6 +678,7 @@ export async function exportSite({ vaultRoot, outDir, io, setStatus = () => {}, 
   try {
     if (assets.size) await io.copyAssets(vaultRoot, [...assets], outDir)
   } catch (e) {
+    if (io.strict) throw e
     console.warn(t('site.assetsFailed'), e)
   }
 

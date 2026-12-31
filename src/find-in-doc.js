@@ -9,6 +9,8 @@
 
 import { Plugin, PluginKey, TextSelection } from 'prosemirror-state'
 import { Decoration, DecorationSet } from 'prosemirror-view'
+import { Fragment } from 'prosemirror-model'
+import { closeHistory } from 'prosemirror-history'
 import { setIcon } from './icons.js'
 import { t } from './i18n.js'
 import { confirmDialog } from './tauri-bridge.js'
@@ -16,6 +18,20 @@ import { unfoldCovering } from './fold-plugin.js'
 
 
 export const findKey = new PluginKey('nl-find')
+
+// Case conversion can change the number of UTF-16 units (e.g. İ). Measure
+// matches on the original string to avoid replacing adjacent characters.
+function literalSearch(query, caseSensitive) {
+  const pattern = new RegExp(query.replace(/[.*+?^$()|[\]{}\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu')
+  const matches = []
+  function scan(text, pos = 0) {
+    let hit
+    while ((hit = pattern.exec(text))) {
+      matches.push({ from: pos + hit.index, to: pos + pattern.lastIndex })
+    }
+  }
+  return { scan, matches }
+}
 
 /**
  * 纯逻辑：按文档序收集 query 在 doc 中的所有命中区间（PM 文档坐标）。
@@ -25,20 +41,11 @@ export const findKey = new PluginKey('nl-find')
  * @returns {Array<{from:number,to:number}>}
  */
 export function findMatches(doc, query, caseSensitive = false) {
-  const matches = []
-  if (!query) return matches
-  const needle = caseSensitive ? query : query.toLowerCase()
+  if (!query) return []
+  const { scan, matches } = literalSearch(query, caseSensitive)
   doc.descendants((node, pos) => {
     // 只在文本节点内匹配：块（段落/标题/列表项/代码行）之间不跨越
-    if (!node.isText || !node.text) return
-    const hay = caseSensitive ? node.text : node.text.toLowerCase()
-    let i = 0
-    for (;;) {
-      const idx = hay.indexOf(needle, i)
-      if (idx < 0) break
-      matches.push({ from: pos + idx, to: pos + idx + needle.length })
-      i = idx + needle.length // 不重叠：下一处从本次结束继续
-    }
+    if (node.isText) scan(node.text, pos)
   })
   return matches
 }
@@ -53,19 +60,57 @@ export function findMatches(doc, query, caseSensitive = false) {
  * @returns {Array<{from:number,to:number}>} 文本偏移（CodeMirror 坐标）
  */
 export function findMatchesInText(text, query, caseSensitive = false) {
-  const matches = []
-  if (!query || !text) return matches
-  const hay = caseSensitive ? text : text.toLowerCase()
-  const needle = caseSensitive ? query : query.toLowerCase()
-  if (!needle) return matches
-  let i = 0
-  for (;;) {
-    const idx = hay.indexOf(needle, i)
-    if (idx < 0) break
-    matches.push({ from: idx, to: idx + needle.length })
-    i = idx + needle.length // 不重叠，与 findMatches 同口径
-  }
+  if (!query || !text) return []
+  const { scan, matches } = literalSearch(query, caseSensitive)
+  scan(text)
   return matches
+}
+
+// Each ordinary PM step retains the preceding document. Thousands of
+// replacements would keep thousands of versions of the same long note.
+// findMatches never spans text nodes. Rebuild each changed node once.
+function replaceMany(state, targets, replacement) {
+  const sorted = targets.slice().sort((a, b) => a.from - b.from)
+  let i = 0
+  function rewrite(parent, base) {
+    const children = []
+    parent.forEach((node, offset) => {
+      const pos = base + offset
+      const end = pos + node.nodeSize
+      if (i === sorted.length || sorted[i].from >= end) children.push(node)
+      else if (!node.isText) children.push(node.copy(rewrite(node, pos + 1)))
+      else {
+        const parts = []
+        let cursor = pos
+        while (i < sorted.length && sorted[i].from < end) {
+          const { from, to } = sorted[i++]
+          if (from < cursor || to > end || to <= from) throw new RangeError('Invalid text match')
+          parts.push(node.text.slice(cursor - pos, from - pos), replacement)
+          cursor = to
+        }
+        parts.push(node.text.slice(cursor - pos))
+        const text = parts.join('')
+        if (text) children.push(state.schema.text(text, node.marks))
+      }
+    })
+    return Fragment.fromArray(children)
+  }
+  const content = rewrite(state.doc, 0)
+  if (i !== sorted.length) throw new RangeError('Match outside document')
+  const tr = closeHistory(state.tr).replaceWith(0, state.doc.content.size, content)
+  // The full replace would otherwise send the cursor to the very end.
+  const map = pos => {
+    let delta = 0
+    for (const m of sorted) {
+      if (pos <= m.from) break
+      if (pos < m.to) return m.from + delta + replacement.length
+      delta += replacement.length - (m.to - m.from)
+    }
+    return pos + delta
+  }
+  const sel = state.selection
+  if (sel instanceof TextSelection) tr.setSelection(TextSelection.create(tr.doc, map(sel.anchor), map(sel.head)))
+  return tr
 }
 
 /**
@@ -80,7 +125,8 @@ export function findMatchesInText(text, query, caseSensitive = false) {
  */
 export function buildReplaceTr(state, targets, replacement) {
   if (!targets || !targets.length) return null
-  const tr = state.tr
+  if (targets.length >= 512) return replaceMany(state, targets, replacement)
+  const tr = closeHistory(state.tr)
   // 降序处理：先替换靠后的，靠前命中的原始坐标不受后方改动影响（前面文本长度未变）
   const sorted = targets.slice().sort((a, b) => b.from - a.from)
   for (const m of sorted) {
@@ -116,7 +162,11 @@ export function findPlugin(hooksRef) {
   return new Plugin({
     key: findKey,
     state: {
-      init() {
+      init(_, state) {
+        // Recutting a virtual document creates a fresh EditorState but all
+        // matches still refer to the same master. Each note has its own schema.
+        const previous = hooks?.()?.previousWindow
+        if (previous?.schema === state.schema && findKey.getState(previous)) return findKey.getState(previous)
         return { query: '', matches: [], activeIndex: -1, caseSensitive: false }
       },
       apply(tr, old) {
@@ -149,14 +199,25 @@ export function findPlugin(hooksRef) {
         // 高亮由 CodeMirror 自己那份 Decoration 承担（见 source-editor.js 的 buildFindSupport）
         if (h && h.isSource) return null
         const decos = []
-        st.matches.forEach((m, i) => {
+        let start = 0
+        if (h?.range) {
+          let end = st.matches.length
+          while (start < end) {
+            const mid = (start + end) >>> 1
+            if (st.matches[mid].from < h.range.start) start = mid + 1
+            else end = mid
+          }
+        }
+        for (let i = start; i < st.matches.length; i++) {
+          const m = st.matches[i]
+          if (h?.range && m.from >= h.range.end) break
           // 虚拟模式：master 坐标 → 窗口坐标，窗外命中不铺装饰（滚动到时由 reveal 移窗）
           let from = m.from
           let to = m.to
           if (h) {
             const f = h.toWin(from)
             const t = h.toWin(to)
-            if (f == null || t == null || t <= f) return
+            if (f == null || t == null || t <= f) continue
             from = f
             to = t
           }
@@ -165,7 +226,7 @@ export function findPlugin(hooksRef) {
               class: 'nl-find-match' + (i === st.activeIndex ? ' nl-find-match-active' : ''),
             })
           )
-        })
+        }
         if (!decos.length) return null
         return DecorationSet.create(state.doc, decos)
       },
@@ -215,15 +276,23 @@ export function nearestScroller(from, fallback, getStyle) {
  *     getMasterState() master 的 EditorState（替换事务的构造底座）
  *     applyMasterTr(tr) master 事务应用（内核回灌 + 窗口同步，替换进 master 历史）
  */
-export function createFindBar({ view, paneEl, hooks }) {
+export function createFindBar({ view, paneEl, hooks, getVersion, serialize, allowReplacement, touchInput }) {
   let bar, input, replaceInput, countEl, caseBtn, replaceRow
   let caseSensitive = false
   let visible = false
   let lastMatches = []
+  let lastVersion, refreshTimer, sizes, resizeFrame, textWidth
 
   function build() {
     bar = document.createElement('div')
     bar.className = 'nl-find-bar'
+    // An already focused field can summon a floating keyboard without a
+    // resize. Re-evaluate the insets even if its text has not changed.
+    if (touchInput) bar.addEventListener('click', event => {
+      if (!event.target.matches('.nl-find-input')) return
+      bar.toggleAttribute('data-touch', !!touchInput())
+      resizeFind([{target:bar}])
+    })
 
     // —— 第一行：查找输入 + 计数 + 大小写 + 上下 + 关闭 ——
     const row1 = document.createElement('div')
@@ -244,11 +313,14 @@ export function createFindBar({ view, paneEl, hooks }) {
     caseBtn.type = 'button'
     caseBtn.textContent = 'Aa'
     caseBtn.title = t('find.caseTip')
+    caseBtn.setAttribute('aria-label', caseBtn.title)
+    caseBtn.setAttribute('aria-pressed', 'false')
     caseBtn.addEventListener('click', () => {
       caseSensitive = !caseSensitive
+      caseBtn.setAttribute('aria-pressed', String(caseSensitive))
       caseBtn.classList.toggle('on', caseSensitive)
       runFind(true)
-      input.focus()
+      focusField(input)
     })
 
     const mk = (label, title, fn, cls) => {
@@ -257,6 +329,7 @@ export function createFindBar({ view, paneEl, hooks }) {
       b.type = 'button'
       b.textContent = label
       b.title = title
+      b.setAttribute('aria-label', title)
       b.addEventListener('click', fn)
       return b
     }
@@ -265,9 +338,10 @@ export function createFindBar({ view, paneEl, hooks }) {
       setIcon(b, icon, '')
       return b
     }
-    const prev = mkIcon('arrow-up', t('find.prevTip'), () => { step(-1); input.focus() })
-    const next = mkIcon('arrow-down', t('find.nextTip'), () => { step(1); input.focus() })
+    const prev = mkIcon('arrow-up', t('find.prevTip'), () => { step(-1); focusField(input) })
+    const next = mkIcon('arrow-down', t('find.nextTip'), () => { step(1); focusField(input) })
     const closeBtn = mkIcon('close', t('find.closeTip'), () => closeBar())
+    closeBtn.classList.add('nl-find-close')
 
     row1.append(input, countEl, caseBtn, prev, next, closeBtn)
 
@@ -284,16 +358,23 @@ export function createFindBar({ view, paneEl, hooks }) {
     replaceInput.placeholder = t('find.replacePh')
     replaceInput.setAttribute('aria-label', t('find.replaceAria'))
 
-    const replaceOneBtn = mk(t('find.replaceOne'), t('find.replaceOneTip'), () => { doReplaceOne(); replaceInput.focus() }, 'nl-find-replace-btn')
+    const replaceOneBtn = mk(t('find.replaceOne'), t('find.replaceOneTip'), () => { doReplaceOne(); focusField(replaceInput) }, 'nl-find-replace-btn')
     const replaceAllBtn = mk(t('find.replaceAll'), t('find.replaceAllTip'), () => { doReplaceAll() }, 'nl-find-replace-btn')
 
     row2.append(replaceInput, replaceOneBtn, replaceAllBtn)
     bar.append(row1, row2)
-    paneEl.appendChild(bar)
+    // Keep the floating bar in a sticky zero-height layer. Tracking scrollTop
+    // from a scroll listener leaves stale button coordinates for one frame
+    // and can extend the scroll range when a virtual document shrinks.
+    const anchor = document.createElement('div')
+    anchor.className = 'nl-find-anchor'
+    anchor.appendChild(bar)
+    paneEl.appendChild(anchor)
 
     // 查找框：输入实时刷新；Enter 下一个、Shift+Enter 上一个、Esc 关闭
     input.addEventListener('input', () => runFind(true))
     input.addEventListener('keydown', (e) => {
+      if (e.isComposing) return
       if (e.key === 'Enter') {
         e.preventDefault()
         step(e.shiftKey ? -1 : 1)
@@ -305,6 +386,7 @@ export function createFindBar({ view, paneEl, hooks }) {
     })
     // 替换框：Enter 替换当前项、Shift+Enter 上一个、Esc 关闭
     replaceInput.addEventListener('keydown', (e) => {
+      if (e.isComposing) return
       if (e.key === 'Enter') {
         e.preventDefault()
         if (e.shiftKey) step(-1)
@@ -317,11 +399,56 @@ export function createFindBar({ view, paneEl, hooks }) {
     })
   }
 
-  // 把查找栏钉在滚动容器可视顶部（pane 本身滚动，绝对定位会随内容走，需补 scrollTop）。
-  // 偏移含窗格标签条高度（完整分栏后每条 pane 顶部有 sticky 条子，压上去会重叠）
-  const STRIP_H = 34
-  function pin() {
-    if (bar) bar.style.top = paneEl.scrollTop + 12 + STRIP_H + 'px'
+  // At scrollTop 0 there is no room to move a hit down if the floating
+  // bar covers the first lines. The phone's sticky bar is already in flow.
+  function reserveTop() {
+    if (!visible) return
+    const body = paneEl.querySelector(':scope > .nl-pane-body')
+    if (!body) return
+    const floating = bar.ownerDocument.defaultView.getComputedStyle(bar).position === 'absolute'
+    const start = activeHooks()?.kind === 'source' ? 24 : 48
+    const strip = paneEl.querySelector(':scope > .nl-pane-strip')?.offsetHeight || 0
+    bar.style.top = floating ? strip + 12 + 'px' : ''
+    const inset = floating ? Math.max(0, strip + 12 + bar.offsetHeight + 8 - body.offsetTop - start) : 0
+    paneEl.style.setProperty('--nl-find-inset', inset + 'px')
+  }
+
+  function focusField(field) {
+    field.focus({ preventScroll: true })
+  }
+
+  function resizeFind(entries) {
+    // Line numbers can change the text width one frame after the pane
+    // resizes. Ignore height-only changes when scrolling a virtual window.
+    if (textWidth === view.dom.clientWidth && entries.every(e => e.target === view.dom)) return
+    textWidth = view.dom.clientWidth
+    reserveTop()
+    // After rotation the virtual view first restores the paragraph at the
+    // top of the old layout. A hit near its bottom can now be off screen.
+    // Let that pass settle before following the current hit. If the reader
+    // has left the fields to edit the document, never change the selection.
+    if (resizeFrame) cancelAnimationFrame(resizeFrame)
+    if (!visible || !bar.contains(document.activeElement)) return
+    const matches = lastMatches
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0
+        if (!visible || view.isDestroyed || matches !== lastMatches ||
+            !paneEl.clientHeight || !bar.contains(document.activeElement)) return
+        const st = findState()
+        if (current(st) && st.activeIndex >= 0) reveal(st.activeIndex)
+      })
+    })
+  }
+
+  function margins() {
+    const height = paneEl.clientHeight
+    const covered = bar.getBoundingClientRect().bottom - paneEl.getBoundingClientRect().top
+    const top = Math.min(Math.max(72, covered + 8), Math.max(0, height - 40))
+    const body = touchInput && paneEl.querySelector(':scope > .nl-pane-body')
+    const inset = body ? parseFloat(getComputedStyle(body).paddingBottom) || 0 : 0
+    const room = Math.max(0, height - top - 30)
+    return { top, bottom: Math.max(Math.min(inset + 12, room), Math.min(72, Math.max(8, room / 3))) }
   }
 
   function setState(patch) {
@@ -354,7 +481,30 @@ export function createFindBar({ view, paneEl, hooks }) {
     return h && h.kind !== 'source' ? h.getDoc() : view.state.doc
   }
 
-  function runFind(resetIndex) {
+  function version() {
+    if (getVersion) return getVersion()
+    const h = activeHooks()
+    return h?.kind === 'source' ? h.getText() : scopeDoc()
+  }
+
+  function current(st) {
+    return visible && !view.isDestroyed && st.matches === lastMatches && st.query === input.value &&
+      st.caseSensitive === caseSensitive && lastVersion === version()
+  }
+
+  // Undo, typing and IME can change text while the search controls stay
+  // open. Refresh counts and highlights without changing the user's caret.
+  function refresh() {
+    if (!visible) return
+    clearTimeout(refreshTimer)
+    refreshTimer = setTimeout(() => {
+      if (visible && !view.isDestroyed && !current(findState())) runFind(false, false)
+    }, 150)
+  }
+
+  function runFind(resetIndex, navigate = true) {
+    clearTimeout(refreshTimer)
+    lastVersion = version()
     const query = input.value
     const h = activeHooks()
     // 源码态查 CodeMirror 的原文（含 ** / # / ``` 这些标记），WYSIWYG 查 PM doc
@@ -369,10 +519,11 @@ export function createFindBar({ view, paneEl, hooks }) {
     updateCount()
     // 源码态的高亮铺在 CodeMirror 里，每次重算都要同步一次（PM 那份此时不生效）
     if (h && h.kind === 'source') h.setMarks(lastMatches, idx)
-    if (idx >= 0) reveal(idx)
+    if (navigate && idx >= 0) reveal(idx)
   }
 
   function step(dir) {
+    if (!current(findState())) runFind(false, false)
     const st = findState()
     const n = st.matches.length
     if (!n) return
@@ -401,20 +552,18 @@ export function createFindBar({ view, paneEl, hooks }) {
     // 源码态：位置是 CM 纯文本偏移。选中、滚动、高亮全在 CodeMirror 侧完成——
     // PM 此刻 display:none，往它身上 setSelection / coordsAtPos 都拿不到真实几何。
     if (h && h.kind === 'source') {
-      h.reveal(m.from, m.to)
+      h.reveal(m.from, m.to, margins())
       return
     }
     let from = m.from
     let to = m.to
     // 非源码态的钩子 = 虚拟模式（历史约定：虚拟钩子不带 kind）
     if (h) {
-      const f = h.toWin(m.from)
-      if (f == null) {
-        h.jumpTo(m.from) // 移窗 + 内核落光标（master 坐标）
-        from = h.toWin(m.from)
-        to = h.toWin(m.to)
-        if (from == null || to == null) return
-      }
+      if (h.toWin(m.from) == null) h.jumpTo(m.from)
+      // The spacer shifts positions even when the hit was already visible.
+      from = h.toWin(m.from)
+      to = h.toWin(m.to)
+      if (from == null || to == null) return
       // 新窗口里的目标也可能被折叠藏起来：两种路径都在落选区前展开
       if (h.unfoldAt) h.unfoldAt(from)
     } else {
@@ -452,14 +601,14 @@ export function createFindBar({ view, paneEl, hooks }) {
       const b = view.coordsAtPos(Math.max(0, Math.min(m.to, view.state.doc.content.size)))
       return { top: Math.min(a.top, b.top), bottom: Math.max(a.bottom, b.bottom) }
     }
-    const MARGIN = 72
-    if (bottom - top >= rect.height - MARGIN * 2) {
+    const margin = margins()
+    if (bottom - top >= rect.height - margin.top - margin.bottom) {
       // 命中比可视区还高（超长块内命中）：对齐顶部
-      scroller.scrollTop += top - MARGIN - rect.top
-    } else if (top < rect.top + MARGIN) {
-      scroller.scrollTop -= rect.top + MARGIN - top
-    } else if (bottom > rect.bottom - MARGIN) {
-      scroller.scrollTop += bottom - (rect.bottom - MARGIN)
+      scroller.scrollTop += top - margin.top - rect.top
+    } else if (top < rect.top + margin.top) {
+      scroller.scrollTop -= rect.top + margin.top - top
+    } else if (bottom > rect.bottom - margin.bottom) {
+      scroller.scrollTop += bottom - (rect.bottom - margin.bottom)
     }
     // 写完再验一次：仍不在可视区（写到了不滚的元素上 / 被样式挡住）就走浏览器原生兜底。
     // 兜底只在主路径没生效时执行，正常路径下一次都不触发，不会有额外开销或视图跳动。
@@ -475,60 +624,49 @@ export function createFindBar({ view, paneEl, hooks }) {
     }
   }
 
-  // 替换当前高亮项，随后重算命中（被替换项消失后 activeIndex 自然落到下一个）。
-  // 虚拟模式命中是 master 坐标：替换事务构造于 master state、经内核回灌窗口，
-  // 与窗口编辑共用同一条 master 历史（一步可撤销）。
+  // A size-limited vault checks the proposed transaction before it can
+  // mark a note dirty, enter the undo history, or schedule a draft.
+  function applyReplacement(targets, all) {
+    const text = replaceInput.value
+    if (allowReplacement && !allowReplacement(text, targets.length)) return
+    const h = activeHooks()
+    if (h?.kind === 'source') {
+      if (h.replace(targets, text, allowReplacement) === false) return
+    } else {
+      const tr = buildReplaceTr(h ? h.getMasterState() : view.state, targets, text)
+      if (!tr || (allowReplacement && !allowReplacement(serialize(tr.doc)))) return
+      if (h) h.applyMasterTr(tr)
+      else view.dispatch(tr)
+    }
+    runFind(all)
+    if (all) {
+      if (h?.kind === 'source') h.focus?.()
+      else view.focus()
+    }
+  }
+
   function doReplaceOne() {
     const st = findState()
+    if (!current(st)) return runFind(false)
     if (st.activeIndex < 0 || !st.matches[st.activeIndex]) return
-    const h = activeHooks()
-    // 源码态：改 CodeMirror 的文档（进它自己的 history，Ctrl+Z 一步撤回）
-    if (h && h.kind === 'source') {
-      h.replace([st.matches[st.activeIndex]], replaceInput.value)
-      runFind(false)
-      return
-    }
-    // 走到这里的非空钩子 = 虚拟模式（源码态已在上面 return）
-    if (h) {
-      const tr = buildReplaceTr(h.getMasterState(), [st.matches[st.activeIndex]], replaceInput.value)
-      if (tr) h.applyMasterTr(tr)
-    } else {
-      const tr = buildReplaceTr(view.state, [st.matches[st.activeIndex]], replaceInput.value)
-      if (tr) view.dispatch(tr)
-    }
-    runFind(false)
+    applyReplacement([st.matches[st.activeIndex]], false)
   }
 
   // 全部替换：一个事务改完全部命中（一步撤销即可全撤回）
   async function doReplaceAll() {
     const st = findState()
+    if (!current(st)) return runFind(false)
     if (!st.matches.length) return
     // 替换框留空 = 删除全部命中，属破坏性操作，先确认（确认框不可用则视为放弃，不静默删文）
     if (replaceInput.value === '') {
       try {
         const ok = await confirmDialog(t('find.confirmDeleteAll', { n: st.matches.length }), t('find.replaceAll'))
-        if (!ok) return
+        if (!ok || replaceInput.value !== '' || !current(st) || findState().matches !== st.matches) return
       } catch (_) {
         return
       }
     }
-    const h = activeHooks()
-    if (h && h.kind === 'source') {
-      h.replace(st.matches, replaceInput.value)
-      runFind(true)
-      h.focus && h.focus()
-      return
-    }
-    // 走到这里的非空钩子 = 虚拟模式（源码态已在上面 return）
-    if (h) {
-      const tr = buildReplaceTr(h.getMasterState(), st.matches, replaceInput.value)
-      if (tr) h.applyMasterTr(tr)
-    } else {
-      const tr = buildReplaceTr(view.state, st.matches, replaceInput.value)
-      if (tr) view.dispatch(tr)
-    }
-    runFind(true)
-    view.focus() // 焦点留在替换框时 Ctrl+Z 撤的是输入框内容，撤不到刚做的替换
+    applyReplacement(st.matches, true)
   }
 
   // focus：'find'（Ctrl+F / 查找按钮）或 'replace'（Ctrl+H / 替换按钮）；
@@ -536,10 +674,18 @@ export function createFindBar({ view, paneEl, hooks }) {
   function openBar(focus = 'find') {
     if (!bar) build()
     visible = true
+    if (touchInput) bar.toggleAttribute('data-touch', !!touchInput())
     bar.classList.add('show')
     if (replaceRow) replaceRow.style.display = focus === 'replace' ? '' : 'none'
-    paneEl.addEventListener('scroll', pin)
-    pin()
+    reserveTop()
+    if (typeof ResizeObserver !== 'undefined') {
+      sizes ??= new ResizeObserver(resizeFind)
+      sizes.observe(paneEl)
+      sizes.observe(view.dom)
+      sizes.observe(bar)
+      const strip = paneEl.querySelector(':scope > .nl-pane-strip')
+      if (strip) sizes.observe(strip)
+    }
     // 若编辑器有非空文本选区，用它预填查找词并立刻定位（源码态取 CodeMirror 的选区）
     const h = activeHooks()
     let selText = ''
@@ -551,19 +697,24 @@ export function createFindBar({ view, paneEl, hooks }) {
     }
     if (selText && !/[\n\r]/.test(selText)) input.value = selText
     runFind(true)
-    if (focus === 'replace') replaceInput.focus()
+    if (focus === 'replace') focusField(replaceInput)
     else {
-      input.focus()
+      focusField(input)
       input.select()
     }
   }
 
-  function closeBar() {
-    if (!bar) return
+  function closeBar(restoreFocus = true) {
+    if (!visible) return
+    clearTimeout(refreshTimer)
     visible = false
     bar.classList.remove('show')
-    paneEl.removeEventListener('scroll', pin)
+    if (resizeFrame) cancelAnimationFrame(resizeFrame)
+    resizeFrame = 0
+    sizes?.disconnect()
+    paneEl.style.removeProperty('--nl-find-inset')
     lastMatches = []
+    lastVersion = undefined
     setState({ query: '', matches: [], activeIndex: -1 })
     const h = activeHooks()
     if (h && h.kind === 'source') {
@@ -571,17 +722,17 @@ export function createFindBar({ view, paneEl, hooks }) {
       // 会覆盖命中词，与 WYSIWYG 侧 QA GU-012 同一条），再把焦点还给编辑器
       if (h.setMarks) h.setMarks([], -1)
       if (h.collapse) h.collapse()
-      if (h.focus) h.focus()
+      if (restoreFocus && h.focus) h.focus()
       return
     }
     // reveal() 留下的是范围选区：不收掉的话 Esc 关栏后命中词仍是选中态，接着打字
     // 会把正文覆盖掉（QA GU-012）。收成光标再还焦点
     const sel = view.state.selection
     if (sel && !sel.empty) {
-      const tr = view.state.tr.setSelection(TextSelection.create(view.state.doc, sel.from))
+      const tr = view.state.tr.setSelection(TextSelection.near(sel.$from))
       view.dispatch(tr)
     }
-    view.focus()
+    if (restoreFocus) view.focus()
   }
 
   function toggle(focus) {
@@ -593,6 +744,7 @@ export function createFindBar({ view, paneEl, hooks }) {
     open: openBar, // open('find' | 'replace')
     openReplace: () => openBar('replace'),
     close: closeBar,
+    refresh,
     toggle,
     isOpen: () => visible,
   }

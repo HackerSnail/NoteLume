@@ -14,6 +14,116 @@ import { EditorView } from 'prosemirror-view'
 import { VirtualEditor } from './virtual-editor.js'
 import { serializeMarkdown } from '../editor-schema.js'
 
+// The application keeps its EditorView when a pane switches notes or modes.
+// Use the pane that currently owns it, including after a split rearranges the DOM.
+export function watchVirtualPane(view, editor) {
+  let frame = 0, width = 0, disposed = false
+  let reading = null
+  const { dom } = view
+  const schedule = () => {
+    if (!disposed && !frame) frame = requestAnimationFrame(measure)
+  }
+  function measure() {
+    frame = 0
+    const pane = dom.closest('.nl-pane')
+    if (disposed || view.isDestroyed || view.composing || !pane?.clientHeight ||
+        !dom.clientWidth || view.state.doc !== editor.winState.doc) return
+    const edge = pane.getBoundingClientRect()
+    const rects = []
+    // nodeDOM skips decorations, e.g. gutter widgets and gap cursors.
+    view.state.doc.forEach((_, offset) => rects.push(view.nodeDOM(offset)?.getBoundingClientRect()))
+    if (rects.length < 3 || rects.some(r => !r)) return
+    const top = rects.shift(), bottom = rects.pop()
+    const { i0, i1, blockCount, overscan, windowSize } = editor
+    const resized = width !== dom.clientWidth
+    let line = edge.top
+    for (const el of pane.querySelectorAll(':scope > .nl-find-anchor > .nl-find-bar.show, :scope > .nl-fmt-bar, :scope > .nl-pane-strip')) {
+      if (el.offsetHeight && getComputedStyle(el).position === 'sticky') line = Math.max(line, el.getBoundingClientRect().bottom)
+    }
+    // Rotation can reflow the old DOM before ResizeObserver runs. Remember the
+    // paragraph under the toolbar from the previous layout, not its pixel offset.
+    const restore = resized && reading?.doc === editor.doc && reading.block >= i0 && reading.block < i1
+    const start = restore ? reading.start : pane.scrollTop < 1
+    const end = restore ? reading.end : !start && pane.scrollHeight - pane.scrollTop - pane.clientHeight < 2
+    const anchor = restore ? reading.block - i0 : rects.findIndex(r => r.bottom > line && r.height > 0 && r.top < edge.bottom)
+    let target = i0 + Math.max(0, anchor)
+    const gap = top.bottom > edge.top ? top : bottom.top < edge.bottom ? bottom : null
+    // A scrollbar drag may land entirely in an unloaded region. Its height
+    // represents the omitted blocks, so no visible DOM node is required.
+    if (start) target = 0
+    else if (end) target = blockCount - 1
+    else if (anchor < 0 && gap) {
+      const a = gap === top ? 0 : i1
+      const b = gap === top ? i0 : blockCount
+      let y = Math.max(0, edge.top - gap.top)
+      target = a
+      while (target < b - 1) {
+        const h = editor.heights.get(target) ?? editor.estimateHeight
+        if (y < h) break
+        y -= h
+        target++
+      }
+    }
+    const fraction = restore ? reading.fraction : anchor < 0 ? 0 :
+      (line - rects[anchor].top) / rects[anchor].height
+    reading = { doc: editor.doc, block: target, fraction, start, end }
+    if (resized) {
+      width = dom.clientWidth
+      editor.heights.clear()
+    }
+    const heights = []
+    rects.forEach((r, index) => {
+      const h = (rects[index + 1] || bottom).top - r.top
+      if (r.height && h > 0) {
+        editor.setBlockHeight(i0 + index, h)
+        heights.push(h)
+      }
+    })
+    if (resized && heights.length) {
+      heights.sort((a, b) => a - b)
+      editor.estimateHeight = heights[Math.floor(heights.length / 2)]
+    }
+    if (i0 === 0 && i1 === blockCount) return
+    if (!resized && !(start && i0 > 0) && !(end && i1 < blockCount) &&
+        !(i0 > 0 && top.bottom > edge.top - pane.clientHeight / 2) &&
+        !(i1 < blockCount && bottom.top < edge.bottom + pane.clientHeight / 2)) return
+    const count = Math.max(windowSize, Math.ceil(pane.clientHeight * 2 / editor.estimateHeight) + overscan * 2)
+    const first = Math.max(0, Math.min(blockCount - count, target - Math.floor(count / 2)))
+    const last = Math.min(first + count, blockCount)
+    const y = anchor >= 0 ? line - fraction * rects[anchor].height : line
+    if (first === i0 && last === i1) {
+      if (resized) editor.refreshSpacers()
+    } else {
+      editor.openWindow(first, last)
+    }
+    // Preserve the visible paragraph across remeasurement. Explicit edge
+    // gestures should still reach the very first and last lines.
+    if (start) pane.scrollTop = 0
+    else if (end) pane.scrollTop = pane.scrollHeight
+    else {
+      const pos = editor.masterToWinPos(editor.blockAt(target).offset)
+      const node = pos == null ? null : view.nodeDOM(pos)
+      if (node) pane.scrollTop += node.getBoundingClientRect().top - y
+    }
+  }
+  const scroll = e => {
+    if (e.target === dom.closest('.nl-pane')) schedule()
+  }
+  const sizes = new ResizeObserver(schedule)
+  sizes.observe(dom)
+  if (dom.closest('.nl-pane')) sizes.observe(dom.closest('.nl-pane'))
+  document.addEventListener('scroll', scroll, true)
+  dom.addEventListener('compositionend', schedule)
+  schedule()
+  return () => {
+    disposed = true
+    sizes.disconnect()
+    document.removeEventListener('scroll', scroll, true)
+    dom.removeEventListener('compositionend', schedule)
+    if (frame) cancelAnimationFrame(frame)
+  }
+}
+
 /**
  * @param {HTMLElement} mountEl 编辑器挂载点
  * @param {Node} masterDoc 完整文档（原编辑器 schema；Rust 解析或 JS 解析产物皆可）

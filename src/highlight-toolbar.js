@@ -14,7 +14,7 @@
 
 import { HL_PRESETS } from './editor-schema.js'
 import { setIcon } from './icons.js'
-import { t, onLocaleChange } from './i18n.js'
+import { t } from './i18n.js'
 
 /** 自选色调色板（三排：暖色 / 冷色 / 浅色，与七个预设色同一 7 列节奏），点一下直接上色 */
 export const HL_CUSTOM_PALETTE = [
@@ -48,8 +48,7 @@ export function createHighlightToolbar(deps) {
   let popCustomLabel = null
   let paletteBtns = []
   let aiBtns = []
-  let lastRect = null
-  let scrolling = false
+  let observer = null
 
   function build() {
     bar = document.createElement('div')
@@ -208,8 +207,12 @@ export function createHighlightToolbar(deps) {
     const ph = pop.offsetHeight
     let left = r.left + r.width / 2 - pw / 2
     left = Math.max(6, Math.min(left, window.innerWidth - pw - 6))
-    let top = r.top - ph - 8 // 默认展开在按钮上方，按钮靠近顶边时翻到下方
-    if (top < 6) top = r.bottom + 8
+    const frame = paneEl.closest('#app')?.getBoundingClientRect()
+    const minTop = (frame?.top || 0) + 6
+    const maxBottom = (frame?.bottom || window.innerHeight) - 6
+    let top = r.top - ph - 8
+    if (top < minTop) top = r.bottom + 8
+    top = Math.max(minTop, Math.min(top, maxBottom - ph))
     pop.style.left = Math.round(left) + 'px'
     pop.style.top = Math.round(top) + 'px'
   }
@@ -252,13 +255,18 @@ export function createHighlightToolbar(deps) {
 
   function place(rect) {
     const pane = paneEl.getBoundingClientRect()
+    // 标签条和格式栏在正文上方吸顶，不能让选区工具条挡住它们。
+    let top = pane.top
+    for (const header of paneEl.querySelectorAll(':scope > .nl-pane-strip, :scope > .nl-fmt-bar')) {
+      if (header.offsetHeight) top = Math.max(top, header.getBoundingClientRect().bottom)
+    }
     const bw = bar.offsetWidth
     const bh = bar.offsetHeight
     let x = rect.left + rect.width / 2 - bw / 2
     x = Math.max(pane.left + 6, Math.min(x, pane.right - bw - 6))
     let y = rect.top - bh - 8
-    if (y < pane.top + 4) y = rect.bottom + 8 // 上方贴边：改到选区下方
-    y = Math.min(y, pane.bottom - bh - 4)
+    if (y < top + 4) y = rect.bottom + 8
+    y = Math.max(top + 4, Math.min(y, pane.bottom - bh - 4))
     // 容器是滚动容器：坐标换算成内容坐标（与查找栏同一套补正）
     bar.style.left = x - pane.left + paneEl.scrollLeft + 'px'
     bar.style.top = y - pane.top + paneEl.scrollTop + 'px'
@@ -306,7 +314,7 @@ export function createHighlightToolbar(deps) {
 
   function onScroll() {
     closePalette()
-    if (lastRect && bar.classList.contains('show')) place(lastRect)
+    if (bar.classList.contains('show')) sync()
   }
 
   /** 每次选区变化（PM 事务 / 语言切换）后调用：按 readState 决定显隐与位置 */
@@ -317,11 +325,14 @@ export function createHighlightToolbar(deps) {
       hide()
       return
     }
-    lastRect = st.rect
     if (!bar.classList.contains('show')) {
       bar.classList.add('show')
       paneEl.addEventListener('scroll', onScroll)
       document.addEventListener('keydown', onEsc, true)
+      if (typeof ResizeObserver !== 'undefined') {
+        observer ??= new ResizeObserver(onScroll)
+        observer.observe(paneEl)
+      }
     }
     place(st.rect)
     refreshActive(st)
@@ -346,9 +357,15 @@ export function createHighlightToolbar(deps) {
     if (!bar) return
     closePalette()
     bar.classList.remove('show')
+    observer?.disconnect()
     paneEl.removeEventListener('scroll', onScroll)
     document.removeEventListener('keydown', onEsc, true)
   }
 
-  return { sync, hide, relabel }
+  function destroy() {
+    hide()
+    pop?.remove()
+    bar?.remove()
+  }
+  return { sync, hide, relabel, destroy }
 }

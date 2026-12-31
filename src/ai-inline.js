@@ -6,6 +6,7 @@
 // 单例：同屏只允许一张浮层，再触发先关旧的。
 
 import { t, onLocaleChange } from './i18n.js'
+import { writeClipboardText } from './platform.js'
 import { setIcon } from './icons.js'
 import { aiChatStream, aiChatCancel, aiChatListen } from './tauri-bridge.js'
 import { aiConfigured, stripFences } from './ai-tasks.js'
@@ -213,9 +214,9 @@ export function openAiInline(opts) {
   })
   copyBtn.addEventListener('click', async () => {
     try {
-      await navigator.clipboard.writeText(stripFences(text))
+      await writeClipboardText(stripFences(text))
       if (setStatus) setStatus(t('ai.copied'))
-    } catch { /* 剪贴板失败静默：浮层内已有内容可看 */ }
+    } catch { if (setStatus) setStatus(t('ai.copyFail')) }
   })
 
   // 点浮层外面关（含滚轮 / Esc，与 placeMenu 的关闭行为一致）

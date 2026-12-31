@@ -4,6 +4,13 @@ use super::*;
 use git2::{BranchType, DiffOptions, ErrorCode, Oid, Repository, RepositoryState, Status};
 use serde_json::{json, Value};
 
+const INITIAL_IGNORE: &[u8] = b".notelume-backup/\n.notelume-ai/\n.trash/\n.notelume-*.tmp\n";
+
+#[path = "git_remote.rs"]
+pub(super) mod remote;
+#[path = "git_transport.rs"]
+pub(super) mod transport;
+
 fn git_err(e: git2::Error) -> &'static str {
     match e.code() {
         ErrorCode::Exists => "exists",
@@ -33,7 +40,7 @@ fn picker_git_config(home: &Path, path: &Path, root: &Dir) -> Result<()> {
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
     let text = format!("[safe]\n\tdirectory = \"{escaped}\"\n");
     store_private(&dir, ".gitconfig", text.as_bytes())?;
-    // SAFETY: Bridge::access serializes all libgit2 calls in the HAP.
+    // SAFETY: Bridge::git serializes all libgit2 calls in the HAP.
     // This code never runs in the desktop process or threaded host tests.
     unsafe {
         git2::opts::set_search_path(git2::ConfigLevel::Global, config_dir.as_path())
@@ -106,7 +113,11 @@ fn validate_config(meta: &Dir) -> Result<()> {
     let content = std::str::from_utf8(&bytes).map_err(|_| "encoding")?;
     for line in content.lines() {
         let norm = line.trim().to_ascii_lowercase();
-        if norm.starts_with('[') && norm[1..].trim_start().starts_with("include") {
+        if norm.starts_with('[')
+            && ["include", "url"]
+                .iter()
+                .any(|section| norm[1..].trim_start().starts_with(section))
+        {
             return Err("git_layout");
         }
         let key = norm.split(['=', ' ', '\t']).next().unwrap_or_default();
@@ -349,9 +360,14 @@ fn patch(repo: &Repository, path: Option<&str>, against: &str) -> Result<Value> 
 }
 
 fn valid_branch(name: &str) -> bool {
-    git2::Branch::name_is_valid(name).unwrap_or(false)
+    !name.is_empty()
+        && !name.contains('\0')
+        && git2::Branch::name_is_valid(name).unwrap_or(false)
         && !name.starts_with('-')
         && name.len() <= 200
+        && !name
+            .chars()
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 fn clean(repo: &Repository) -> Result<()> {
@@ -366,6 +382,10 @@ fn check_diff(repo: &Repository, head: &git2::Tree<'_>, target: &git2::Tree<'_>)
     let diff = repo
         .diff_tree_to_tree(Some(head), Some(target), None)
         .map_err(git_err)?;
+    let mut bytes = 0usize;
+    if diff.deltas().len() > 5000 {
+        return Err("too_large");
+    }
     for delta in diff.deltas() {
         for f in [delta.old_file(), delta.new_file()] {
             if !f.exists() {
@@ -379,16 +399,37 @@ fn check_diff(repo: &Repository, head: &git2::Tree<'_>, target: &git2::Tree<'_>)
                 return Err("git_layout");
             }
         }
+        let file = delta.new_file();
+        if file.exists() {
+            let path = file.path().and_then(Path::to_str).ok_or("encoding")?;
+            let image = files::image_mime(path).is_some();
+            let limit = if image { files::MAX_IMAGE } else { MAX_NOTE };
+            let (size, kind) = repo
+                .odb()
+                .and_then(|db| db.read_header(file.id()))
+                .map_err(git_err)?;
+            if kind != git2::ObjectType::Blob {
+                return Err("git_layout");
+            }
+            bytes = bytes.saturating_add(size);
+            if size > limit || bytes > 128 * 1024 * 1024 {
+                return Err("too_large");
+            }
+            if !image {
+                let blob = repo.find_blob(file.id()).map_err(git_err)?;
+                std::str::from_utf8(blob.content()).map_err(|_| "encoding")?;
+            }
+        }
     }
     Ok(())
 }
 
 fn checkout(repo: &Repository, args: &Value) -> Result<Value> {
-    clean(repo)?;
-    if args["remote"] == true {
-        return Err("unavailable");
-    }
     let name = string(args, "refName")?;
+    if args["remote"] == true {
+        return remote::checkout_remote(repo, name);
+    }
+    clean(repo)?;
     let branch = if valid_branch(name) {
         repo.find_branch(name, BranchType::Local).ok()
     } else {
@@ -466,7 +507,7 @@ fn revert(repo: &Repository, args: &Value) -> Result<Value> {
 }
 
 impl Vault {
-    pub fn git(&self, home: &Path, action: &str, args: Value) -> Result<Value> {
+    fn open_git(&self, home: &Path, create: bool) -> Result<Option<Repository>> {
         let scratch = home.join("scratch");
         let path = self.location.as_deref().unwrap_or(&scratch);
         same_dir(&self.root, path)?;
@@ -476,14 +517,8 @@ impl Vault {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(io_error(e)),
         };
-        if !exists && action == "git_open" {
-            return Ok(json!({"isRepo":false,"hasHead":false}));
-        }
-        if !exists && action == "git_config_identity" {
-            return Ok(Value::Null);
-        }
-        if !exists && action != "git_init" {
-            return Err("git_no_head");
+        if !exists && !create {
+            return Ok(None);
         }
         check_tree(&self.root, "", 0, &mut 0)?;
         #[cfg(target_env = "ohos")]
@@ -499,13 +534,6 @@ impl Vault {
             identity_config(&new_repo)?
                 .set_bool("core.autocrlf", false)
                 .map_err(git_err)?;
-            if !self.root.exists(".gitignore") {
-                Stage::prepare(
-                    &self.root,
-                    b".notelume-backup/\n.notelume-ai/\n.trash/\n.notelume-*.tmp\n",
-                )?
-                .commit(".gitignore", true)?;
-            }
         }
         let meta = self.root.open_dir_nofollow(".git").map_err(io_error)?;
         validate_config(&meta)?;
@@ -519,6 +547,23 @@ impl Vault {
         same_dir(&self.root, repo.workdir().ok_or("git_layout")?)?;
         repo.add_ignore_rule(".trash/\n.notelume-*.tmp\n.notelume-backup/\n.notelume-ai/\n")
             .map_err(git_err)?;
+        // An empty vault may be about to receive an existing repository.
+        // Don't introduce an untracked file that collides with its first tree.
+        // The in-memory rules above protect private files in either case.
+        if !exists && !self.root.exists(".gitignore") && !changes(&repo)?.is_empty() {
+            Stage::prepare(&self.root, INITIAL_IGNORE)?.commit(".gitignore", true)?;
+        }
+        Ok(Some(repo))
+    }
+
+    pub fn git(&self, home: &Path, action: &str, args: Value) -> Result<Value> {
+        let Some(repo) = self.open_git(home, action == "git_init")? else {
+            return match action {
+                "git_open" => Ok(json!({"isRepo":false,"hasHead":false})),
+                "git_config_identity" => Ok(Value::Null),
+                _ => Err("git_no_head"),
+            };
+        };
         match action {
             "git_open" | "git_init" => Ok(info(&repo)),
             "git_status" => Ok(Value::Array(
@@ -537,16 +582,24 @@ impl Vault {
             ),
             "git_r_commit_files" => patch(&repo, None, string(&args, "hash")?),
             "git_r_merge_state" => Ok(json!(repo.state() == RepositoryState::Merge)),
+            "git_r_remote_list" => remote::list(&repo),
+            "git_r_remote_add" | "git_r_remote_set_url" => {
+                remote::configure(&repo, &args, action == "git_r_remote_add")
+            }
+            "git_r_upstream" | "git_r_ahead_behind" => {
+                remote::tracking(&repo, action == "git_r_upstream")
+            }
+            "git_r_plan" => remote::describe_plan(&repo, &args),
+            "git_r_conflict_text" => remote::conflict_text(&repo, &args),
+            "git_r_finish" => remote::resolve_merge(&repo, &args),
             "git_r_branch_list" => {
                 let mut out = Vec::new();
-                for b in repo
-                    .branches(Some(BranchType::Local))
-                    .map_err(git_err)?
-                    .take(1000)
-                {
-                    let (branch, _) = b.map_err(git_err)?;
+                for b in repo.branches(None).map_err(git_err)?.take(1000) {
+                    let (branch, kind) = b.map_err(git_err)?;
                     let name = branch.name().map_err(git_err)?.ok_or("encoding")?;
-                    out.push(json!({"name":name,"remote":false,"current":branch.is_head()}));
+                    if valid_branch(name) && branch.get().symbolic_target().is_none() {
+                        out.push(json!({"name":name,"remote":kind == BranchType::Remote,"current":branch.is_head()}));
+                    }
                 }
                 Ok(Value::Array(out))
             }

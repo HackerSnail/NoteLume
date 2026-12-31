@@ -30,6 +30,9 @@ const MM_W = 180, MM_H = 120, MM_PAD = 8 // 缩略图尺寸与内边距
 function uid() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
 }
+export function blankCanvas() {
+  return { nodes: [{ id: uid(), type: 'text', x: 0, y: 0, ...DEFAULT_SIZE, text: '' }], edges: [] }
+}
 function el(tag, attrs) {
   const e = document.createElementNS(SVGNS, tag)
   if (attrs) for (const k in attrs) e.setAttribute(k, attrs[k])
@@ -41,7 +44,7 @@ function resolveColor(c) {
 }
 
 export function createCanvasView(deps) {
-  const { mountEl, setStatus, onDirty, onOpenFile } = deps
+  const { mountEl, setStatus, onDirty, onOpenFile, touchAware = false } = deps
 
   let data = { nodes: [], edges: [] }
   let rel = null // 当前画布库内相对路径
@@ -49,8 +52,12 @@ export function createCanvasView(deps) {
   let editVersion = 0
   const view = { tx: 0, ty: 0, k: 1 }
   const selected = new Set()
+  const cardHtml = new WeakMap()
   let drag = null // 进行中的交互
   let editing = null // 正在编辑文本的 textarea
+  let editBtn = null
+  let lastTap = null, lastTouchAction = -Infinity
+  let previousSize = null, fitted = false
   let zoomLabel = null // 工具条缩放百分比标签（buildToolbar 内赋值，需先于调用声明）
   let undoBtn = null // 撤销/重做按钮（buildToolbar 内赋值，置灰态由 updateHistoryButtons 驱动）
   let redoBtn = null
@@ -91,6 +98,22 @@ export function createCanvasView(deps) {
   mountEl.appendChild(toolbar)
   mountEl.appendChild(surface)
   buildToolbar()
+  const resizeObserver = touchAware && typeof ResizeObserver === 'function' ? new ResizeObserver(resizeSurface) : null
+  resizeObserver?.observe(surface)
+
+  function resizeSurface() {
+    const { width, height } = svg.getBoundingClientRect()
+    if (width < 10 || height < 10) return
+    const old = previousSize
+    previousSize = { width, height }
+    if (!old || (width === old.width && height === old.height)) return
+    if (drag) cancelDrag()
+    if (fitted && !editing) return fitView()
+    // Keep the same world point at the center when rotating or opening the keyboard.
+    view.tx += (width - old.width) / 2
+    view.ty += (height - old.height) / 2
+    applyView()
+  }
 
   // —— 坐标变换 ——
   function screenToWorld(clientX, clientY) {
@@ -101,6 +124,7 @@ export function createCanvasView(deps) {
     viewport.setAttribute('transform', `translate(${view.tx} ${view.ty}) scale(${view.k})`)
     if (zoomLabel) zoomLabel.textContent = Math.round(view.k * 100) + '%'
     if (mmViewportRect) updateMinimapViewport()
+    if (touchAware && editing) positionEditor(editing)
   }
 
   function nodeById(id) {
@@ -142,6 +166,13 @@ export function createCanvasView(deps) {
 
   // —— 渲染 ——
   function render() {
+    if (editBtn) {
+      const id = selected.size === 1 ? [...selected][0] : null
+      const node = id && nodeById(id)
+      editBtn.disabled = !node && !(id && data.edges.some(edge => edge.id === id))
+      editBtn.title = t(node?.type === 'file' ? 'canvas.openFile' : id && (!node || node.type === 'group') ? 'canvas.editLabel' : 'canvas.editText')
+      editBtn.setAttribute('aria-label', editBtn.title)
+    }
     edgeLayer.innerHTML = ''
     nodeLayer.innerHTML = ''
     for (const e of data.edges) {
@@ -152,13 +183,16 @@ export function createCanvasView(deps) {
       if (e.fromEnd === 'arrow') path.setAttribute('marker-start', 'url(#cv-arrow)')
       if (selected.has(e.id)) path.classList.add('selected')
       path.addEventListener('pointerdown', (ev) => {
+        if (touchAware && ev.pointerType === 'touch') return
         ev.stopPropagation()
+        commitEdit()
         selected.clear()
         selected.add(e.id)
         render()
       })
       path.addEventListener('dblclick', (ev) => {
         ev.stopPropagation()
+        if (performance.now() - lastTouchAction < 500) return
         startEditEdge(e)
       })
       edgeLayer.appendChild(path)
@@ -217,16 +251,14 @@ export function createCanvasView(deps) {
       setIcon(box, 'file', name)
       box.title = n.file || ''
     } else {
-      // markdown-lite 渲染：按 text 缓存 HTML（存于下划线临时字段 _md/_mdSrc，save/snapshot 会剔除）
-      if (n._mdSrc !== n.text) {
-        try {
-          n._md = mdLite.render(n.text || '')
-        } catch (err) {
-          n._md = null
-        }
-        n._mdSrc = n.text
+      // A document cannot seed the renderer cache. Only display locally rendered Markdown.
+      let cached = cardHtml.get(n)
+      if (!cached || cached.text !== n.text) {
+        cached = { text: n.text, html: null }
+        try { cached.html = mdLite.render(n.text || '') } catch {}
+        cardHtml.set(n, cached)
       }
-      if (n._md != null) box.innerHTML = n._md
+      if (cached.html != null) box.innerHTML = cached.html
       else box.textContent = n.text || ''
     }
     fo.appendChild(box)
@@ -256,9 +288,15 @@ export function createCanvasView(deps) {
   // —— 撤销 / 重做（快照式历史栈，按手势/离散操作粒度入栈）——
   const undoStack = []
   const redoStack = []
+  function serialize(withInput = true) {
+    return JSON.stringify(data, (k, v) => {
+      if (k === '_mid' || k === '_md' || k === '_mdSrc') return undefined
+      if (withInput && editing && v === editing.node) return { ...v, [editing.field]: editing.ta.value }
+      return v
+    }, 2)
+  }
   function snapshot() {
-    // 深拷数据，并剔除下划线开头的渲染临时字段（_mid 等）
-    return JSON.parse(JSON.stringify(data, (k, v) => (k.startsWith('_') ? undefined : v)))
+    return JSON.parse(serialize(false))
   }
   function updateHistoryButtons() {
     if (undoBtn) undoBtn.disabled = !undoStack.length
@@ -318,13 +356,33 @@ export function createCanvasView(deps) {
   // —— 交互：pointerdown 分派 ——
   svg.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return
+    const touch = touchAware && e.pointerType === 'touch'
+    if (drag) {
+      if (touch && drag.touch && drag.kind !== 'pinch' && drag.pointerId !== e.pointerId) {
+        const first = { id: drag.pointerId, x: drag.x, y: drag.y }
+        cancelDrag()
+        const points = [first, { id: e.pointerId, x: e.clientX, y: e.clientY }]
+        const { x, y, distance } = pinchGeometry(points)
+        drag = { kind: 'pinch', points, distance, k: view.k, anchor: screenToWorld(x, y) }
+        trackDrag(e)
+      }
+      e.preventDefault()
+      return
+    }
     commitEdit()
     const portEl = e.target.closest('[data-port]')
     const resizeEl = e.target.closest('[data-resize]')
     const nodeEl = e.target.closest('[data-node-id]')
+    const edgeEl = touch && e.target.closest('[data-edge-id]')
     const w = screenToWorld(e.clientX, e.clientY)
 
-    if (portEl && nodeEl) {
+    if (edgeEl) {
+      const id = edgeEl.getAttribute('data-edge-id')
+      selected.clear()
+      selected.add(id)
+      render()
+      drag = { kind: 'edge', id }
+    } else if (portEl && nodeEl) {
       drag = { kind: 'connect', fromNode: nodeEl.getAttribute('data-node-id'), fromSide: portEl.getAttribute('data-port'), cur: w, hover: null, snapshot: snapshot() }
     } else if (resizeEl && nodeEl) {
       const n = nodeById(nodeEl.getAttribute('data-node-id'))
@@ -348,7 +406,7 @@ export function createCanvasView(deps) {
           for (const m of membersOf(nn)) if (!starts[m.id]) starts[m.id] = { x: m.x, y: m.y }
         }
       }
-      drag = { kind: 'move', starts, origin: w, moved: false, snapshot: snapshot() }
+      drag = { kind: 'move', id, starts, origin: w, moved: false, snapshot: snapshot() }
     } else if (e.shiftKey) {
       // 背景 + Shift：框选（marquee），不平移
       drag = { kind: 'marquee', origin: w, base: new Set(selected) }
@@ -356,15 +414,79 @@ export function createCanvasView(deps) {
       // 背景：平移；若几乎没移动则视为点击 → 取消选择
       drag = { kind: 'pan', sx: e.clientX, sy: e.clientY, tx0: view.tx, ty0: view.ty, moved: false }
     }
-    window.addEventListener('pointermove', onDragMove)
-    window.addEventListener('pointerup', onDragEnd)
+    Object.assign(drag, { pointerId: e.pointerId, touch, x: e.clientX, y: e.clientY, started: performance.now() })
+    trackDrag(e)
     e.preventDefault()
   })
 
+  function trackDrag(e) {
+    if (touchAware && e.pointerType === 'touch') {
+      // Selection redraws the SVG nodes under the finger. Capture on their stable parent.
+      try { svg.setPointerCapture(e.pointerId) } catch {}
+    }
+    window.addEventListener('pointermove', onDragMove)
+    window.addEventListener('pointerup', onDragEnd)
+    window.addEventListener('pointercancel', onDragEnd)
+    window.addEventListener('blur', cancelDrag)
+  }
+  function untrackDrag() {
+    window.removeEventListener('pointermove', onDragMove)
+    window.removeEventListener('pointerup', onDragEnd)
+    window.removeEventListener('pointercancel', onDragEnd)
+    window.removeEventListener('blur', cancelDrag)
+  }
+  function cancelDrag() {
+    const d = drag
+    if (!d) return
+    drag = null
+    lastTap = null
+    untrackDrag()
+    if (d.kind === 'move') {
+      for (const [id, pos] of Object.entries(d.starts)) {
+        const node = nodeById(id)
+        if (node) Object.assign(node, pos)
+      }
+    } else if (d.kind === 'resize') {
+      d.node.width = d.startW
+      d.node.height = d.startH
+    } else if (d.kind === 'marquee') {
+      selected.clear()
+      for (const id of d.base) selected.add(id)
+    }
+    clearGuides()
+    clearMarquee()
+    removeTempEdge()
+    render()
+  }
+  function pinchGeometry([a, b]) {
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) }
+  }
+
   function onDragMove(e) {
     if (!drag) return
+    if (drag.kind === 'pinch') {
+      const point = drag.points.find(p => p.id === e.pointerId)
+      if (!point) return
+      Object.assign(point, { x: e.clientX, y: e.clientY })
+      const { x, y, distance } = pinchGeometry(drag.points)
+      const r = svg.getBoundingClientRect()
+      fitted = false
+      view.k = Math.min(3, Math.max(0.2, drag.k * distance / drag.distance))
+      view.tx = x - r.left - drag.anchor.x * view.k
+      view.ty = y - r.top - drag.anchor.y * view.k
+      applyView()
+      return
+    }
+    if (drag.pointerId !== e.pointerId) return
+    if (drag.touch && !drag.traveled) {
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return
+      drag.traveled = true
+    }
+    drag.x = e.clientX
+    drag.y = e.clientY
     const w = screenToWorld(e.clientX, e.clientY)
     if (drag.kind === 'pan') {
+      fitted = false
       view.tx = drag.tx0 + (e.clientX - drag.sx)
       view.ty = drag.ty0 + (e.clientY - drag.sy)
       if (Math.abs(e.clientX - drag.sx) + Math.abs(e.clientY - drag.sy) > 3) drag.moved = true
@@ -414,9 +536,10 @@ export function createCanvasView(deps) {
   }
 
   function onDragEnd(e) {
-    window.removeEventListener('pointermove', onDragMove)
-    window.removeEventListener('pointerup', onDragEnd)
     if (!drag) return
+    if (drag.kind === 'pinch' ? !drag.points.some(p => p.id === e.pointerId) : drag.pointerId !== e.pointerId) return
+    if (e.type === 'pointercancel') return cancelDrag()
+    untrackDrag()
     const d = drag
     drag = null
     if (d.kind === 'pan') {
@@ -456,6 +579,18 @@ export function createCanvasView(deps) {
       }
       render()
     }
+    if (d.touch && !d.traveled && performance.now() - d.started < 450 && ['move', 'edge', 'pan'].includes(d.kind)) {
+      const now = performance.now()
+      const prev = lastTap
+      if (prev && prev.id === d.id && now - prev.time < 400 && Math.hypot(prev.x - e.clientX, prev.y - e.clientY) < 20) {
+        lastTap = null
+        lastTouchAction = now
+        if (d.id) editItem(d.id)
+        else addAtPoint(e)
+      } else {
+        lastTap = { id: d.id, x: e.clientX, y: e.clientY, time: now }
+      }
+    } else lastTap = null
   }
 
   function hitNode(w, margin = 0) {
@@ -552,20 +687,22 @@ export function createCanvasView(deps) {
   }
 
   // 双击：节点编辑文字 / 背景新建卡片 / 文件节点打开
-  svg.addEventListener('dblclick', (e) => {
-    const nodeEl = e.target.closest('[data-node-id]')
-    if (nodeEl) {
-      const n = nodeById(nodeEl.getAttribute('data-node-id'))
-      if (!n) return
-      if (n.type === 'file') {
-        onOpenFile && onOpenFile(n.file)
-        return
-      }
-      startEdit(n, n.type === 'group' ? 'label' : 'text')
-      return
-    }
+  function editItem(id) {
+    const node = nodeById(id)
+    if (node?.type === 'file') return onOpenFile?.(node.file)
+    if (node) return startEdit(node, node.type === 'group' ? 'label' : 'text')
+    const edge = data.edges.find(item => item.id === id)
+    if (edge) startEditEdge(edge)
+  }
+  function addAtPoint(e) {
     const w = screenToWorld(e.clientX, e.clientY)
     addNode(w.x - DEFAULT_SIZE.width / 2, w.y - DEFAULT_SIZE.height / 2)
+  }
+  svg.addEventListener('dblclick', (e) => {
+    if (performance.now() - lastTouchAction < 500) return
+    const nodeEl = e.target.closest('[data-node-id]')
+    if (nodeEl) editItem(nodeEl.getAttribute('data-node-id'))
+    else addAtPoint(e)
   })
 
   // 滚轮缩放（以光标为锚）
@@ -576,34 +713,45 @@ export function createCanvasView(deps) {
       const r = svg.getBoundingClientRect()
       const sx = e.clientX - r.left
       const sy = e.clientY - r.top
-      const wx = (sx - view.tx) / view.k
-      const wy = (sy - view.ty) / view.k
-      const factor = Math.exp(-e.deltaY * 0.0015)
-      view.k = Math.min(3, Math.max(0.2, view.k * factor))
-      view.tx = sx - wx * view.k
-      view.ty = sy - wy * view.k
-      applyView()
+      zoomAt(Math.exp(-e.deltaY * 0.0015), sx, sy)
     },
     { passive: false }
   )
 
   // —— 文本编辑浮层 ——
-  function startEdit(n, field = 'text') {
+  function positionEditor({ node, ta, field, edge }) {
+    const label = field === 'label'
+    const origin = edge ? node._mid || { x: 0, y: 0 } : node
+    let x = origin.x * view.k + view.tx - (edge ? 70 : 0)
+    let y = origin.y * view.k + view.ty - (edge ? 13 : label ? 30 : 0)
+    let width = edge ? 140 : Math.max(label ? 160 : 0, node.width * view.k)
+    let height = edge ? 26 : label ? 32 : node.height * view.k
+    if (touchAware) {
+      const r = surface.getBoundingClientRect()
+      if (r.width > 12 && r.height > 12) {
+        width = Math.min(r.width - 12, Math.max(180, width))
+        height = Math.min(r.height - 12, Math.max(label ? 38 : 100, height))
+        x = Math.max(6, Math.min(r.width - width - 6, x))
+        y = Math.max(6, Math.min(r.height - height - 6, y))
+      }
+    }
+    Object.assign(ta.style, { left: x + 'px', top: y + 'px', width: width + 'px', height: height + 'px' })
+  }
+  function startEdit(n, field = 'text', edge = false) {
     commitEdit()
     const undoPrev = snapshot()
     const ta = document.createElement('textarea')
     ta.className = field === 'label' ? 'cv-edit cv-edit-edge' : 'cv-edit'
     ta.value = n[field] || ''
-    const sx = n.x * view.k + view.tx
-    const sy = n.y * view.k + view.ty
-    ta.style.left = sx + 'px'
-    ta.style.top = (field === 'label' ? sy - 30 : sy) + 'px'
-    ta.style.width = (field === 'label' ? Math.max(160, n.width * view.k) : n.width * view.k) + 'px'
-    ta.style.height = (field === 'label' ? 32 : n.height * view.k) + 'px'
+    editing = { node: n, ta, field, undoPrev, edge }
+    positionEditor(editing)
     surface.appendChild(ta)
-    ta.focus()
+    ta.focus({ preventScroll: touchAware })
     ta.setSelectionRange(ta.value.length, ta.value.length)
-    editing = { node: n, ta, field, undoPrev }
+    if (touchAware && deps.onDraftInput) ta.addEventListener('input', () => {
+      editVersion++
+      deps.onDraftInput(ta.value !== (n[field] || '') || dirty)
+    })
     ta.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         ev.stopPropagation()
@@ -627,29 +775,7 @@ export function createCanvasView(deps) {
   }
 
   function startEditEdge(edge) {
-    commitEdit()
-    const undoPrev = snapshot()
-    const ta = document.createElement('textarea')
-    ta.className = 'cv-edit cv-edit-edge'
-    ta.value = edge.label || ''
-    const mid = edge._mid || { x: 0, y: 0 }
-    const sx = mid.x * view.k + view.tx
-    const sy = mid.y * view.k + view.ty
-    ta.style.left = sx - 70 + 'px'
-    ta.style.top = sy - 13 + 'px'
-    ta.style.width = '140px'
-    ta.style.height = '26px'
-    surface.appendChild(ta)
-    ta.focus()
-    ta.setSelectionRange(ta.value.length, ta.value.length)
-    editing = { node: edge, ta, field: 'label', undoPrev }
-    ta.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') {
-        ev.stopPropagation()
-        commitEdit()
-      }
-    })
-    ta.addEventListener('blur', () => commitEdit())
+    startEdit(edge, 'label', true)
   }
 
   // —— 模型操作 ——
@@ -820,10 +946,13 @@ export function createCanvasView(deps) {
   }
   function fitView() {
     const r = svg.getBoundingClientRect()
+    fitted = true
     if (r.width < 10 || r.height < 10) {
+      if (resizeObserver) { previousSize = { width: 0, height: 0 }; return }
       requestAnimationFrame(fitView) // 容器尚未完成布局（0×0），下一帧再试，避免用零尺寸算出负平移把卡片甩出屏幕
       return
     }
+    previousSize = { width: r.width, height: r.height }
     if (!data.nodes.length) {
       view.k = 1
       view.tx = 40
@@ -838,7 +967,7 @@ export function createCanvasView(deps) {
       maxX = Math.max(maxX, n.x + n.width)
       maxY = Math.max(maxY, n.y + n.height)
     }
-    const pad = 60
+    const pad = touchAware ? Math.min(60, Math.min(r.width, r.height) * 0.1) : 60
     const k = Math.min(1, Math.max(0.2, Math.min((r.width - pad * 2) / (maxX - minX || 1), (r.height - pad * 2) / (maxY - minY || 1))))
     view.k = k
     view.tx = (r.width - (maxX + minX) * k) / 2
@@ -848,6 +977,7 @@ export function createCanvasView(deps) {
 
   // 缩放控件：以视口中心为锚（键盘/按钮用）
   function zoomAt(factor, sx, sy) {
+    fitted = false
     const r = svg.getBoundingClientRect()
     if (sx == null) {
       sx = r.width / 2
@@ -861,6 +991,7 @@ export function createCanvasView(deps) {
     applyView()
   }
   function resetZoom() {
+    fitted = false
     const r = svg.getBoundingClientRect()
     const sx = r.width / 2
     const sy = r.height / 2
@@ -1041,7 +1172,8 @@ export function createCanvasView(deps) {
       if (e.key === 'Escape') closeMenu()
       return
     }
-    if (editing) return
+    if (editing || (touchAware && (drag || mountEl.closest('.nl-pane:not(.focused), [inert]') || e.target.closest?.('input, textarea, select, [contenteditable=true], [inert], [role=dialog]') ||
+      document.querySelector('dialog[open],.nl-prompt-overlay,.nl-docx-overlay,.nl-daily-overlay:not(.hidden)')))) return
     const mod = e.ctrlKey || e.metaKey
     if (mod && (e.key === 'z' || e.key === 'Z')) {
       e.preventDefault()
@@ -1138,6 +1270,12 @@ export function createCanvasView(deps) {
       const c = centerWorld()
       addNode(c.x - DEFAULT_SIZE.width / 2, c.y - DEFAULT_SIZE.height / 2)
     }))
+    if (touchAware) {
+      editBtn = mk('pen', null, t('canvas.editText'), () => editItem([...selected][0]))
+      editBtn.className = 'cv-edit-selected'
+      editBtn.disabled = true
+      toolbar.appendChild(editBtn)
+    }
     toolbar.appendChild(mk('trash', t('canvas.delete'), t('canvas.deleteTip'), deleteSelection))
     toolbar.appendChild(mk('fit', t('canvas.fitBtn'), t('canvas.fitTip'), fitView))
 
@@ -1255,6 +1393,7 @@ export function createCanvasView(deps) {
   function minimapRecenter(e) {
     const r = minimapEl.getBoundingClientRect()
     if (!r.width || !r.height) return
+    fitted = false
     const mx = ((e.clientX - r.left) / r.width) * MM_W
     const my = ((e.clientY - r.top) / r.height) * MM_H
     const wx = (mx - mmOffX) / mmScale
@@ -1273,12 +1412,14 @@ export function createCanvasView(deps) {
     minimapRecenter(e)
     window.addEventListener('pointermove', onMinimapMove)
     window.addEventListener('pointerup', onMinimapUp)
+    window.addEventListener('pointercancel', onMinimapUp)
   }
   function onMinimapMove(e) { if (mmDragging) minimapRecenter(e) }
   function onMinimapUp() {
     mmDragging = false
     window.removeEventListener('pointermove', onMinimapMove)
     window.removeEventListener('pointerup', onMinimapUp)
+    window.removeEventListener('pointercancel', onMinimapUp)
   }
   function buildMinimap() {
     if (minimapEl) return
@@ -1304,20 +1445,28 @@ export function createCanvasView(deps) {
   }
 
   // —— 对外 API ——
-  async function open(path) {
+  async function open(path, current = () => true) {
+    cancelDrag()
+    lastTap = null
     commitEdit()
     closeMenu()
-    const text = await readMdFile(deps.getVaultRoot(), path)
+    const root = deps.getVaultRoot()
+    const board = deps.readForEdit ? await deps.readForEdit(root, path) : null
+    const text = board ? board.content : await readMdFile(root, path)
+    if (!current()) return
     let parsed
     try {
-      parsed = text.trim() ? JSON.parse(text) : { nodes: [], edges: [] }
+      parsed = text.trim() ? JSON.parse(text.replace(/^\uFEFF/, '')) : { nodes: [], edges: [] }
     } catch (err) {
       throw new Error(t('canvas.parseFailed', { err: (err && err.message) || err }))
     }
-    data = {
+    const next = {
+      ...parsed,
       nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
       edges: Array.isArray(parsed.edges) ? parsed.edges : [],
     }
+    board?.accept()
+    data = next
     rel = path
     editVersion++
     dirty = false
@@ -1331,6 +1480,9 @@ export function createCanvasView(deps) {
   }
 
   async function newBlank(path) {
+    cancelDrag()
+    commitEdit()
+    lastTap = null
     closeMenu()
     data = { nodes: [], edges: [] }
     rel = path
@@ -1348,10 +1500,10 @@ export function createCanvasView(deps) {
     updateHistoryButtons()
   }
 
-  async function save() {
+  async function save(root = deps.getVaultRoot()) {
     if (!rel) return
     const version = editVersion
-    await writeMdFile(deps.getVaultRoot(), rel, JSON.stringify(data, (k, v) => (k.startsWith('_') ? undefined : v), 2))
+    await writeMdFile(root, rel, serialize())
     if (version !== editVersion) return false
     dirty = false
     onDirty && onDirty(false)
@@ -1364,14 +1516,26 @@ export function createCanvasView(deps) {
   function currentRel() {
     return rel
   }
+  function retarget(from, to, writtenVersion) {
+    if (rel !== from) return
+    rel = to
+    if (writtenVersion === editVersion) {
+      dirty = false
+      onDirty?.(false)
+    }
+    editVersion++
+  }
   function destroy() {
+    resizeObserver?.disconnect()
+    cancelDrag()
+    onMinimapUp()
+    clearTimeout(nudgeTimer)
+    clearTimeout(hintTimer)
     document.removeEventListener('keydown', onKeyDown)
     document.removeEventListener('pointerdown', onDocPointerForMenu, true)
     document.removeEventListener('wheel', onWinDismissMenu, true)
     window.removeEventListener('resize', onWinDismissMenu)
     window.removeEventListener('blur', onWinDismissMenu)
-    window.removeEventListener('pointermove', onMinimapMove)
-    window.removeEventListener('pointerup', onMinimapUp)
     closeMenu()
   }
 
@@ -1379,5 +1543,5 @@ export function createCanvasView(deps) {
   updateHistoryButtons()
   buildMinimap()
   const busy = () => !!drag || !!editing
-  return { open, newBlank, save, isDirty, currentRel, busy, commitEdit, getVersion: () => editVersion, render, destroy }
+  return { open, newBlank, save, isDirty, currentRel, retarget, busy, commitEdit, cancelDrag, serialize, getVersion: () => editVersion, render, destroy }
 }

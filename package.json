@@ -14,6 +14,7 @@
     "build:harmony:web": "node src/node_modules/vite/bin/vite.js build --config src/harmony/vite.config.mjs",
     "dev:harmony:web": "node src/node_modules/vite/bin/vite.js --config src/harmony/vite.config.mjs",
     "test:harmony": "node --test src/harmony/tests/*.test.mjs",
+    "test:harmony:browser": "npm run build:harmony:web && node --test --test-concurrency=1 src/harmony/e2e/*.test.mjs",
     "tauri": "node src/node_modules/@tauri-apps/cli/tauri.js",
     "test:update-manifest": "cargo build --release --locked --manifest-path scripts/update-manifest/Cargo.toml && node scripts/update-manifest/test.mjs",
     "test:roundtrip": "npm --prefix ./src run test:roundtrip",

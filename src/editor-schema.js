@@ -1254,11 +1254,11 @@ function cellToMarkdown(cell) {
   return s
 }
 
-function alignColMarker(align) {
-  if (align === 'center') return ':---:'
-  if (align === 'left') return ':---'
-  if (align === 'right') return '---:'
-  return '---'
+function alignColMarker(align, width) {
+  // GFM only recognizes alignment colons at the ends of the delimiter.
+  const left = align === 'left' || align === 'center' ? ':' : ''
+  const right = align === 'right' || align === 'center' ? ':' : ''
+  return left + '-'.repeat(Math.max(3, width - left.length - right.length)) + right
 }
 
 // —— 功能项 J：合并表的 HTML 序列化（与两阶段解析对倒）——
@@ -1402,7 +1402,7 @@ function serializeTable(state, node) {
   noteRowAnchor(state, rowPms[0], rowEnds[0], headLine)
   state.write('\n')
   // 分隔行
-  const sep = aligns.map((a, i) => ' ' + alignColMarker(a).padEnd(widths[i], '-') + ' ').join('|')
+  const sep = aligns.map((a, i) => ' ' + alignColMarker(a, widths[i]) + ' ').join('|')
   state.write('|' + sep + '|')
   // 数据行
   for (let r = 1; r < rows.length; r++) {

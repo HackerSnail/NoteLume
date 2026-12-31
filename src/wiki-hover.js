@@ -14,6 +14,16 @@ export function attachWikiHover(mountEl, getVault) {
   let showTimer = null
   let card = null
   let currentTarget = null
+  let request = 0
+
+  function dismiss() {
+    request++
+    clearTimeout(showTimer)
+    clearTimeout(hideTimer)
+    showTimer = hideTimer = null
+    currentTarget = null
+    if (card) card.style.display = 'none'
+  }
 
   function ensureCard() {
     if (card) return card
@@ -34,10 +44,7 @@ export function attachWikiHover(mountEl, getVault) {
 
   function scheduleHide() {
     if (hideTimer) clearTimeout(hideTimer)
-    hideTimer = setTimeout(() => {
-      if (card) card.style.display = 'none'
-      currentTarget = null
-    }, HIDE_DELAY)
+    hideTimer = setTimeout(dismiss, HIDE_DELAY)
   }
 
   function placeCard(anchorRect) {
@@ -60,10 +67,19 @@ export function attachWikiHover(mountEl, getVault) {
   }
 
   async function showFor(el) {
+    showTimer = null
     const target = el.getAttribute('data-target')
-    if (!target) return
+    if (!target || !el.isConnected || !mountEl.contains(el)) return
+    clearTimeout(hideTimer)
+    hideTimer = null
+    const id = ++request
     currentTarget = el
     const ctx = getVault()
+    const current = () => {
+      if (request !== id || !el.isConnected || !mountEl.contains(el) || el.getAttribute('data-target') !== target) return false
+      const now = getVault()
+      return ctx.vaultRoot === now.vaultRoot && ctx.mdRel === now.mdRel
+    }
     ensureCard()
     card.innerHTML = '<div class="muted">' + t('common.loading') + '</div>'
     placeCard(el.getBoundingClientRect())
@@ -73,6 +89,7 @@ export function attachWikiHover(mountEl, getVault) {
     try {
       // 优先索引里的快照（含标题/摘要）
       const infoCache = await tryResolveViaIndex(ctx, target)
+      if (!current()) return
       if (infoCache) {
         title = infoCache.title || target
         summary = infoCache.summary || ''
@@ -84,6 +101,7 @@ export function attachWikiHover(mountEl, getVault) {
     } catch (e) {
       summary = t('hover.previewFailed', { err: (e && e.message) || e })
     }
+    if (!current()) return
     const safeTitle = escapeHtml(title)
     const safeSum = escapeHtml(summary || t('hover.noContent'))
     card.innerHTML =
@@ -107,7 +125,8 @@ export function attachWikiHover(mountEl, getVault) {
     }
   }
 
-  mountEl.addEventListener('mouseover', (e) => {
+  function over(e) {
+    if (e.sourceCapabilities?.firesTouchEvents) return
     const wiki = e.target.closest && e.target.closest('.nl-wiki')
     if (!wiki) return
     if (wiki === currentTarget && hideTimer) {
@@ -117,8 +136,8 @@ export function attachWikiHover(mountEl, getVault) {
     }
     if (showTimer) clearTimeout(showTimer)
     showTimer = setTimeout(() => showFor(wiki), SHOW_DELAY)
-  })
-  mountEl.addEventListener('mouseout', (e) => {
+  }
+  function out(e) {
     const wiki = e.target.closest && e.target.closest('.nl-wiki')
     if (!wiki) return
     if (showTimer) {
@@ -126,13 +145,29 @@ export function attachWikiHover(mountEl, getVault) {
       showTimer = null
     }
     scheduleHide()
-  })
-  // 编辑器滚动时立即隐藏，避免卡片锚点漂移
-  mountEl.addEventListener('scroll', () => {
-    if (card && card.style.display !== 'none') {
-      card.style.display = 'none'
-    }
-  })
+  }
+  // A tap can synthesize mouseover followed by click, with no mouseout
+  // after navigation. Also dismiss previews when the outer pane scrolls.
+  const scroll = e => {
+    if ((showTimer || currentTarget) && (e.target === mountEl || e.target.contains?.(mountEl))) dismiss()
+  }
+  mountEl.addEventListener('mouseover', over)
+  mountEl.addEventListener('mouseout', out)
+  mountEl.addEventListener('click', dismiss, true)
+  document.addEventListener('scroll', scroll, true)
+  window.addEventListener('resize', dismiss)
+  return {
+    dismiss,
+    destroy() {
+      dismiss()
+      card?.remove()
+      mountEl.removeEventListener('mouseover', over)
+      mountEl.removeEventListener('mouseout', out)
+      mountEl.removeEventListener('click', dismiss, true)
+      document.removeEventListener('scroll', scroll, true)
+      window.removeEventListener('resize', dismiss)
+    },
+  }
 }
 
 function escapeHtml(s) {

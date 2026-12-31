@@ -3,10 +3,10 @@
 // 点击链接跳转、大纲与标签提取。纯渲染/交互层，模型转换在 editor-schema.js。
 
 import { EditorView } from 'prosemirror-view'
-import { EditorState, TextSelection, NodeSelection, Plugin } from 'prosemirror-state'
+import { AllSelection, EditorState, Selection, TextSelection, NodeSelection, Plugin } from 'prosemirror-state'
 import { Fragment, Node, Slice } from 'prosemirror-model'
 import { keymap } from 'prosemirror-keymap'
-import { history, undo, redo } from 'prosemirror-history'
+import { history, undo, redo, undoDepth, redoDepth, closeHistory } from 'prosemirror-history'
 import { baseKeymap, toggleMark, exitCode } from 'prosemirror-commands'
 import { gapCursor } from 'prosemirror-gapcursor'
 import { schema, parseMarkdown, serializeMarkdown, serializeMarkdownMapped } from './editor-schema.js'
@@ -41,9 +41,11 @@ import { createFoldPlugin, foldSectionCommand, unfoldCovering } from './fold-plu
 import { footnotePlugin, insertFootnote, deleteFootnote } from './footnotes.js'
 import { normalizeBinding } from './keymap.js'
 import { buildAnchorMap } from './anchor-link.js'
+import { anchorSlug } from './heading-anchor.js'
 import { findPlugin } from './find-in-doc.js'
 import { setHighlightMark, selectionHasHighlight, highlightColorAt } from './highlight-mark.js'
 import { VirtualEditor } from './virtual/virtual-editor.js'
+import { watchVirtualPane } from './virtual/virtual-view.js'
 import { t } from './i18n.js'
 
 // —— 批次 D：编辑器命令表 + 动态 keymap ——
@@ -148,7 +150,6 @@ PM_COMMANDS['editor.block.table'] = (state, dispatch, view) => {
 // 窗口 state 不挂 history 插件，直接用 prosemirror-history 的 undo 会静默无操作。
 function buildEditorKeymap(overrides, virtualApi) {
   const map = {
-    'Shift-Mod-z': redo,
     'Enter': nlEnter,
     'Shift-Enter': nlHardBreak,
     Backspace: nlBackspace,
@@ -161,6 +162,7 @@ function buildEditorKeymap(overrides, virtualApi) {
     }
     return id === 'editor.undo' ? undo(state, dispatch, view) : redo(state, dispatch, view)
   }
+  map['Shift-Mod-z'] = historyCmd('editor.redo')
   const ov = overrides && typeof overrides === 'object' ? overrides : {}
   for (const def of EDITOR_COMMANDS) {
     const chosen = Object.prototype.hasOwnProperty.call(ov, def.id) ? ov[def.id] : def.defaultKey
@@ -192,16 +194,27 @@ export function createEditor(opts) {
   let fmRaw = null // 当前文档 YAML frontmatter 原文（不含围栏）；null=无
   // 源码模式（CodeMirror）：与 WYSIWYG 整篇互切
   let sourceMode = false
-  let rawSource = null // 进入源码应展示的文本：打开即原始字节；WYSIWYG 改后置为最新全文
-  let modelDirty = false // 自上次同步以来 WYSIWYG 是否改过模型（决定进源码展示 raw 还是序列化）
+  let rawSource = null // 打开时或最近一次源码编辑时的全文
+  let rawDoc = null // 由这份原文解析出的不可变模型。只查看源码时保留它，撤销后可逐字还原。
   let src = null // 懒建的 CodeMirror 封装实例
+  let srcLoading = null
+  let sourceTransition = 0
+  let sourceSynced = false // 只看源码再返回时，保留原编辑器的历史。换笔记必定重置。
+  let documentId = 0
   let wantsEditable = true // 空态（没打开文档）时为 false；懒建的 CM 也要继承它
   let srcChangeTimer = null
+  let sourceNavigation = null
+  let readingWatcher
   // 专注/打字机模式插件（初始态由 main.js 从 localStorage 传入）
   const modes = createModesPlugin({ focus: !!opts.initialFocus, typewriter: !!opts.initialTypewriter })
   // 虚拟模式状态：非 null 时 view.state 是窗口 state，编辑经内核回灌 master（超大文档专用）。
   // 声明在最前：下面各插件的坐标钩子都以闭包读它（调用时已初始化）。
   let virtual = null
+  let stopVirtualScroll = null
+  function detachVirtualScroll() {
+    stopVirtualScroll?.()
+    stopVirtualScroll = null
+  }
 
   // 标题折叠（仅渲染层）：换文档时由 setMarkdown 清空，源码模式往返则保留。
   // 虚拟模式下折叠集合存 master 坐标（窗口标题 pos + 内核 delta），重切失位自然失效。
@@ -300,13 +313,54 @@ export function createEditor(opts) {
     },
   })
 
+  // 命令与紧邻的键入分开撤销。虚拟模式的历史位于全文模型。
+  function dispatchStandalone(tr) {
+    const master = virtual
+    if (master) master.closeHistoryGroup()
+    view.dispatch(closeHistory(tr))
+    if (master) master.closeHistoryGroup()
+    else view.dispatch(closeHistory(view.state.tr))
+  }
+
+  // A native Picker can outlive the original tab. Only insert into the
+  // captured, unchanged editor and keep the entire batch in one undo step.
+  function addImages(view, pos, files) {
+    const ctx = opts.getVault()
+    if (!ctx?.images?.insert) {
+      if (files) insertImageFiles(view, pos, files, opts)
+      return false
+    }
+    if (!wantsEditable || !ctx.mdRel) return true
+    const doc = view.state.doc, version = editVersion, id = documentId
+    const source = sourceMode ? src : null
+    const selection = source?.getSelection()
+    const current = () => {
+      if (view.isDestroyed || !wantsEditable || documentId !== id || sourceMode !== !!source ||
+          doc !== view.state.doc || version !== editVersion) return false
+      const now = opts.getVault()
+      return now?.vaultRoot === ctx.vaultRoot && now.mdRel === ctx.mdRel && now.attachDir === ctx.attachDir
+    }
+    void ctx.images.insert(ctx, files, current, links => {
+      if (source) {
+        const text = links.map(rel => '![](' + rel.replace(/[()\\]/g, c => '\\' + c) + ')').join('\n')
+        source.insertAt(selection.from, text)
+        return
+      }
+      const tr = view.state.tr
+      const nodes = links.map(rel => view.state.schema.nodes.image.create({ src: rel, alt: '', title: null }))
+      tr.insert(Math.min(pos, doc.content.size), nodes)
+      dispatchStandalone(tr.scrollIntoView())
+    })
+    return true
+  }
+
   // —— 粘贴图片 ——
   const pasteImagesPlugin = new Plugin({
     props: {
       handlePaste(view, event) {
         const files = imageFiles(event.clipboardData)
         if (!files.length) return false
-        insertImageFiles(view, view.state.selection.from, files, opts)
+        addImages(view, view.state.selection.from, files)
         return true
       },
     },
@@ -314,9 +368,28 @@ export function createEditor(opts) {
 
   // 编辑器 keymap：由「默认键 ∪ 覆盖」动态生成（标记 __nlKeymap，供热重配时原地替换）
   // 虚拟模式（超大文档窗口化）下 undo/redo 走 master 历史经 virtualApi 分流
+  // 窗口输入、直接操作全文的撤销和查找替换都必须更新保存版本。
+  function editVirtual(apply, selectionSet = false) {
+    if (!virtual) return false
+    const before = virtual.doc
+    const result = apply(virtual)
+    if (virtual.doc !== before) {
+      editVersion++
+      sourceSynced = false
+      opts.onEdit?.()
+      if (!dirty) {
+        dirty = true
+        opts.onDirty?.(true)
+      }
+      emitMeta(view, opts, virtual.doc)
+      opts.onDocChange?.(virtual.doc, before)
+    }
+    if (selectionSet || virtual.doc !== before) opts.onSelectionChange?.(view.state)
+    return result
+  }
   const virtualApi = {
-    undo: () => (virtual ? virtual.undo() : false),
-    redo: () => (virtual ? virtual.redo() : false),
+    undo: () => editVirtual(v => v.undo()),
+    redo: () => editVirtual(v => v.redo()),
   }
   const nlKeymapPlugin = buildEditorKeymap(opts.keymapOverrides || {}, virtualApi)
   nlKeymapPlugin.__nlKeymap = true
@@ -347,7 +420,7 @@ export function createEditor(opts) {
     tocPlugin(opts.getFeatures),
     csvPlugin(opts.getFeatures),
     bibtexPlugin(),
-    qdPlugin(opts.getFeatures, opts.evalQd),
+    qdPlugin(opts.getFeatures, opts.evalQd, opts.getQdScope),
     mermaidPlugin(),
     footnotePlugin(),
     // 查找装饰的窗口化：钩子动态判模式（普通模式返回 null，行为与原先一致）。
@@ -359,6 +432,8 @@ export function createEditor(opts) {
         ? {
             getDoc: () => virtual.doc,
             toWin: (p) => virtual.masterToWinPos(p),
+            previousWindow: virtual.winState,
+            range: virtual.masterWinRange(),
           }
         : null
     }),
@@ -367,6 +442,8 @@ export function createEditor(opts) {
     // 行号装订线的全文前缀：虚拟模式行号从窗口前的估算行数续起
     createLineNumbersPlugin(opts.getFeatures, {
       getStartN: () => (virtual ? virtual.linePrefix(virtual.i0) : 0),
+      estimatedLines: () => virtual ? virtual.blockCount * Math.max(1, Math.round(virtual.estimateHeight / virtual.lineHeight)) : 0,
+      beforeResize: opts.readNavigation ? preserveGutterPosition : undefined,
     }),
     ...tablePlugins(),
     // 块间隙光标：表格 / 代码块 / 公式在文末时给它下方一个可点可打字的位置，
@@ -377,8 +454,36 @@ export function createEditor(opts) {
 
   const state = EditorState.create({ schema, doc: parseMarkdown(''), plugins: allPlugins })
 
+  function copiedSlice(slice) {
+    if (virtual && view.state.selection instanceof AllSelection &&
+        virtual.masterState.selection instanceof AllSelection) return virtual.masterState.selection.content()
+    return slice
+  }
+
   const view = new EditorView(opts.mountEl, {
     state,
+    handleKeyDown(v, event) {
+      // Native jumps can leave the heading behind the sticky toolbar. A
+      // virtual window also needs its master selection moved to the edge.
+      if (sourceMode || event.isComposing || v.composing || event.shiftKey || event.altKey ||
+          !(event.ctrlKey || event.metaKey) || !['Home', 'End'].includes(event.key)) return false
+      const end = event.key === 'End'
+      if (virtual) jumpToPos(end ? virtual.doc.content.size : 0, true)
+      else {
+        const doc = v.state.doc
+        const sel = Selection.findFrom(doc.resolve(end ? doc.content.size : 0), end ? -1 : 1, true)
+        if (!sel) return false
+        const open = unfoldCovering(v.state, sel.head)
+        if (open) v.dispatch(open)
+        v.dispatch(v.state.tr.setSelection(sel))
+      }
+      const pane = editorPane()
+      if (pane) pane.scrollTop = end ? pane.scrollHeight : 0
+      if (!virtual) revealRichCaret()
+      return true
+    },
+    transformCopied: copiedSlice,
+    clipboardTextSerializer: slice => clipboardText(slice, '\n\n'),
     // 富文本粘贴先摘结构垃圾（复制按钮、行号装订线、空段落串联）再进 schema 解析；
     // 纯文本粘贴不走这条，Ctrl+Shift+V 在 main.js 另有通路
     transformPastedHTML(html) {
@@ -402,21 +507,7 @@ export function createEditor(opts) {
       if (virtual) {
         // 虚拟路径：窗口 tr 转交内核（回灌 master + 同步窗口，onChange 里 view.updateState）。
         // master 是唯一事实源：脏标记 / 元数据 / 回调全部基于 master doc。
-        const prevMaster = virtual.doc
-        virtual.applyWindowTr(tr)
-        if (tr.docChanged) {
-          editVersion++
-
-          modelDirty = true
-          opts.onEdit?.()
-          if (!dirty) {
-            dirty = true
-            opts.onDirty && opts.onDirty(true)
-          }
-          emitMeta(view, opts, virtual.doc)
-          opts.onDocChange && opts.onDocChange(virtual.doc, prevMaster)
-        }
-        if (tr.selectionSet || tr.docChanged) opts.onSelectionChange && opts.onSelectionChange(view.state)
+        editVirtual(v => v.applyWindowTr(tr), tr.selectionSet || tr.storedMarksSet)
         return
       }
       const prevDoc = view.state.doc
@@ -424,7 +515,7 @@ export function createEditor(opts) {
       view.updateState(next)
       if (tr.docChanged) {
         editVersion++
-        if (!sourceMode) modelDirty = true
+        sourceSynced = false
         opts.onEdit?.()
         if (!dirty) {
           dirty = true
@@ -434,12 +525,12 @@ export function createEditor(opts) {
         opts.onDocChange && opts.onDocChange(next.doc, prevDoc)
       }
       // 光标换块也要上报：mac「段落」菜单的勾跟着选区走（去抖与签名比对在 main.js）
-      if (tr.selectionSet || tr.docChanged) opts.onSelectionChange && opts.onSelectionChange(next)
+      if (tr.selectionSet || tr.docChanged || tr.storedMarksSet) opts.onSelectionChange && opts.onSelectionChange(next)
     },
   })
 
   // [[链接]] hover 悬浮预览（仅存在 vault 时才有意义，卡片自己判取 ctx）
-  attachWikiHover(view.dom, () => opts.getVault())
+  const wikiHover = attachWikiHover(view.dom, () => opts.getVault())
 
   // 表格单元格右键：增删行列 / 对齐 / 切换表头 / 删表（复用 .cv-menu 样式）
   attachTableContextMenu(view)
@@ -449,9 +540,38 @@ export function createEditor(opts) {
   // 目录块标题文案随语言走（切语言后新开编辑器 / 重渲时取新词）
   setTocTitle(t('feature.tocTitle'))
 
+  function readingTop(pane) {
+    let edge = pane.getBoundingClientRect().top
+    for (const tool of pane.querySelectorAll(':scope > .nl-pane-strip, :scope > .nl-fmt-bar, .nl-find-bar.show')) {
+      if (tool.offsetHeight) edge = Math.max(edge, tool.getBoundingClientRect().bottom)
+    }
+    return edge
+  }
+  function revealHeading() {
+    const pane = editorPane()
+    if (!pane?.clientHeight) return
+    const el = caretElementOf(view, view.state.selection.from)?.closest('h1,h2,h3,h4,h5,h6')
+    if (!el) return
+    // PM only scrolls the caret. Leave the complete heading and the start
+    // of the section visible below the pane's sticky controls.
+    const bounds = pane.getBoundingClientRect()
+    const edge = readingTop(pane)
+    const r = el.getBoundingClientRect()
+    if (r.top < edge || r.bottom > bounds.bottom - 64) pane.scrollTop += r.top - edge - 12
+  }
+
   // 跳转到文档内某 pos：大纲与 #锚点 链接共用。目标被折在某节里时先展开，否则跳过去看不见。
   // 虚拟模式下 pos 是 master 坐标：目标已在窗内先按窗口坐标展开折叠，再由内核移窗落选区。
-  function jumpToPos(pos) {
+  function jumpToPos(pos, focus = !opts.readNavigation?.()) {
+    if (sourceMode && opts.sourceMeta) {
+      if (!sourceNavigation || !src) return
+      src.setSelection(pos)
+      if (focus) src.focus()
+      return
+    }
+    // Touches on outline and chapter links are reading actions. Position
+    // the model selection without summoning the keyboard over the section.
+    if (!focus && view.hasFocus()) view.dom.blur()
     if (virtual) {
       const wp = virtual.masterToWinPos(pos)
       if (wp != null) {
@@ -459,10 +579,11 @@ export function createEditor(opts) {
         if (open) view.dispatch(open)
       }
       virtual.jumpToPos(pos)
-      view.focus()
+      if (focus) view.focus()
       // scrollIntoView 量坐标，无布局环境（jsdom）会炸——防御性跳过，真浏览器不受影响
       try {
         view.dispatch(view.state.tr.scrollIntoView())
+        revealHeading()
       } catch (_) {
         /* no layout */
       }
@@ -479,7 +600,21 @@ export function createEditor(opts) {
     }
     if (!sel) return
     view.dispatch(view.state.tr.setSelection(sel).scrollIntoView())
-    view.focus()
+    if (focus) view.focus()
+    revealHeading()
+  }
+
+  function jumpToAnchor(raw) {
+    if (!raw || (sourceMode && !opts.sourceMeta)) return false
+    let name = raw
+    try { name = decodeURIComponent(raw) } catch { /* A literal percent in a title is valid. */ }
+    // All offsets passed to jumpToPos refer to the complete document, even
+    // when a large note currently displays only a few paragraphs.
+    const map = sourceMode ? sourceInfo().anchors : buildAnchorMap(virtual?.doc || view.state.doc)
+    const pos = map.get(name) ?? map.get(anchorSlug(name))
+    if (pos == null) return false
+    jumpToPos(pos)
+    return true
   }
 
   // 点击 [[链接]]：拦截跳转（链接节点 contenteditable=false）
@@ -515,9 +650,7 @@ export function createEditor(opts) {
       const href = a.getAttribute('href') || ''
       if (href.startsWith('#')) {
         e.preventDefault() // 阻止 webview 走原生锚点导航（会改 URL / 空白跳转）
-        const key = decodeURIComponent(href.slice(1))
-        const map = buildAnchorMap(view.state.doc)
-        if (map.has(key)) jumpToPos(map.get(key))
+        jumpToAnchor(href.slice(1))
         // 无匹配标题：仅拦下默认行为，不跳转（等同普通无效锚点）
       }
     }
@@ -561,13 +694,36 @@ export function createEditor(opts) {
     if (!files.length) return
     e.preventDefault()
     const pos = view.posAtCoords({ left: e.clientX, top: e.clientY })
-    insertImageFiles(view, pos ? pos.pos : view.state.selection.from, files, opts)
+    addImages(view, pos ? pos.pos : view.state.selection.from, files)
   })
 
   // —— 源码模式（CodeMirror 6，懒加载）与 WYSIWYG 的双向同步 ——
   // 虚拟模式序列化 master（唯一事实源；窗口 doc 只是切片，绝不能进序列化）
-  function serializedFull() {
-    return joinFrontmatter(fmRaw, serializeMarkdown(virtual ? virtual.doc : view.state.doc))
+  function serializedBody(doc = virtual ? virtual.doc : view.state.doc) {
+    let body = serializeMarkdown(doc)
+    if (opts.preserveParagraphSpaces && (rawSource?.includes(' \n') || rawSource?.endsWith(' '))) {
+      body = opts.preserveParagraphSpaces(splitFrontmatter(rawSource).body, body)
+    }
+    return body
+  }
+  // 仅在需要保存或切换模式时比较模型，键入过程中不遍历全文。
+  // 只编辑属性时沿用正文，反过来也保留原有的 YAML 结束围栏和排版。
+  function getSaveMarkdown() {
+    if (sourceMode && src) return src.getDoc()
+    return serializeForSave(virtual ? virtual.doc : view.state.doc)
+  }
+  function serializeForSave(doc) {
+    const modelDirty = !rawDoc || rawSource == null || !doc.eq(rawDoc)
+    const raw = splitFrontmatter(rawSource)
+    if (!modelDirty && raw.yaml === fmRaw) return rawSource
+    const body = resolveSourceText({
+      modelDirty, rawSource: raw.body, serialized: modelDirty ? serializedBody(doc) : null,
+    })
+    if (raw.yaml != null && raw.yaml === fmRaw) {
+      const prefix = rawSource.slice(0, rawSource.length - raw.body.length)
+      return prefix + (body && !prefix.endsWith('\n') ? '\n' : '') + body
+    }
+    return joinFrontmatter(fmRaw, body)
   }
   function currentThemeName() {
     return document.documentElement.getAttribute('data-theme') || 'light'
@@ -577,29 +733,64 @@ export function createEditor(opts) {
   function bodyOffset(text) {
     return text.length - splitFrontmatter(text).body.length
   }
-  async function ensureSrc() {
-    if (src) return src
+  async function createSrc() {
     const mod = await import('./source-editor.js')
-    src = await mod.createSourceEditor({ mountEl: opts.sourceMountEl, theme: currentThemeName(), onChange: onSourceChange })
+    if (view.isDestroyed) return null
+    const loaded = await mod.createSourceEditor({ mountEl: opts.sourceMountEl, theme: currentThemeName(), onChange: onSourceChange })
+    if (view.isDestroyed) {
+      loaded.destroy()
+      return null
+    }
+    src = loaded
     // 空态期间第一次进源码：CM 是此刻才建的，此前 setEditable(false) 碰不到它
     src.setEditable(wantsEditable)
     return src
   }
+  function ensureSrc() {
+    if (src) return src
+    return srcLoading ??= createSrc().finally(() => { srcLoading = null })
+  }
+  function beginTransition(current) {
+    const id = documentId, version = editVersion, turn = ++sourceTransition
+    return () => !view.isDestroyed && id === documentId && version === editVersion &&
+      turn === sourceTransition && (!current || current())
+  }
+  function sourceInfo() {
+    if (!sourceNavigation) {
+      try { sourceNavigation = opts.sourceMeta(src.getDoc()) }
+      catch { sourceNavigation = { outline: [], tags: [], anchors: new Map() } }
+    }
+    return sourceNavigation
+  }
+  function refreshSourceInfo() {
+    if (sourceMode && opts.sourceMeta) opts.onMetaChange?.(sourceInfo())
+  }
   function onSourceChange(text) {
+    sourceNavigation = null
     rawSource = text
+    rawDoc = null
+    sourceSynced = false
     editVersion++ // 源码里打字同样是内容改动，保存期间的新输入不能被旧保存清脏
-    modelDirty = false // 源码即最新全文，模型将据其重建
     opts.onEdit?.()
     if (!dirty) { dirty = true; opts.onDirty && opts.onDirty(true) }
+    opts.onSourceHistoryChange?.()
     if (srcChangeTimer) clearTimeout(srcChangeTimer)
-    srcChangeTimer = setTimeout(() => { opts.onSourceTextChange && opts.onSourceTextChange(text) }, 200)
+    srcChangeTimer = setTimeout(() => {
+      if (!sourceMode) return
+      refreshSourceInfo()
+      opts.onSourceTextChange?.(text)
+    }, 200)
   }
   // 当前所见即所得选区，以 DOM 选区为准。PM 的 state 选区靠 selectionchange 异步回同步，
   // 方向键之后立刻按 Ctrl+E 时可能还没跟上，用户看见的光标才是要映射的位置；
   // DOM 选区不在编辑器内（焦点在别处）时才回退 state。
   function currentSel() {
     const sel = window.getSelection()
-    if (sel && sel.rangeCount) {
+    // A chapter jump while reading does not focus the contenteditable.
+    // Its native range can still point to the old link or the first title.
+    // Ctrl+E can be the first keyboard event after a touch jump, so the
+    // current input device alone cannot tell us if that range is stale.
+    if (sel && sel.rangeCount && (view.hasFocus() || !opts.readNavigation)) {
       const r = sel.getRangeAt(0)
       if (view.dom.contains(r.startContainer) && view.dom.contains(r.endContainer)) {
         try {
@@ -621,6 +812,7 @@ export function createEditor(opts) {
       const doc = virtual ? virtual.doc : view.state.doc
       let sel = currentSel()
       if (virtual) {
+        if (view.state.selection instanceof AllSelection) return [bodyOffset(text), text.length]
         const r = virtual.masterWinRange()
         const mFrom = Math.min(Math.max(sel.from, 1), virtual.winState.doc.content.size - 1) + virtual.delta
         const mTo = Math.min(Math.max(sel.to, 1), virtual.winState.doc.content.size - 1) + virtual.delta
@@ -645,45 +837,107 @@ export function createEditor(opts) {
   // 两个编辑器共用的外层滚动容器是所在窗格 .nl-pane（分栏后每个窗格各滚各的）。
   // CM 和 PM 自己的 scrollIntoView 在这里都不可靠：CM 写的是 .cm-scroller
   // （本应用 overflow:visible，不滚），PM 要求 DOM 选区已经在编辑器内。
-  function sourcePane() {
-    return opts.sourceMountEl && opts.sourceMountEl.closest ? opts.sourceMountEl.closest('.nl-pane') : null
-  }
   function editorPane() {
     return opts.mountEl && opts.mountEl.closest ? opts.mountEl.closest('.nl-pane') : null
   }
-  // 把滚动容器滚到「el 可见」：上下各留 margin，已可见则不动（夹紧到合法滚动范围）
-  function scrollElementIntoPane(el, pane, margin = 48) {
-    if (!el || !pane) return
-    scrollRectIntoPane(el.getBoundingClientRect(), pane, margin)
+  // Keep one text offset per live tab, without retaining any editor state,
+  // document text or selection range. If the user scrolled away from the
+  // caret, use the first visible line instead of following the hidden caret.
+  function readingPosition() {
+    const pane = editorPane()
+    if (!pane?.clientHeight) return null
+    const top = readingTop(pane), bottom = pane.getBoundingClientRect().bottom
+    if (sourceMode) return { mode:'source', pos:src.readingOffset(top, bottom) }
+    let pos = view.state.selection.head
+    const r = view.coordsAtPos(pos)
+    if (r.top < top || r.bottom > bottom || r.bottom <= r.top) {
+      // The editor's horizontal padding can return a gap between blocks
+      // with no measurable caret. Sample inside the text column.
+      const rect = view.dom.getBoundingClientRect()
+      const at = view.posAtCoords({ left:(rect.left + rect.right) / 2, top:top + 16 })
+      if (!at) return null
+      const place = view.state.doc.resolve(at.pos)
+      const nearby = place.parent.inlineContent ? null : Selection.findFrom(place, 1, true) || Selection.findFrom(place, -1, true)
+      pos = nearby?.head ?? at.pos
+    }
+    return { mode:virtual ? 'virtual' : 'rich', pos:virtual ? virtual.winToMasterPos(pos) : pos }
   }
-  function scrollRectIntoPane(r, pane, margin = 48) {
-    if (!r || (!r.height && !r.width)) return // 隐藏 / 未布局
+  function restoreReading(position) {
+    const pane = editorPane()
+    if (!pane) return
+    if (opts.watchReading) {
+      readingWatcher ??= opts.watchReading(pane, () => {
+        if (!wantsEditable || view.isDestroyed) return null
+        if (sourceMode) {
+          if (!opts.sourceMountEl?.offsetWidth || src.isComposing()) return null
+          return documentId + ':source:' + editVersion + ':' + src.getSelection().from
+        }
+        if (virtual || !view.dom.clientWidth || view.composing) return null
+        return documentId + ':rich:' + editVersion + ':' + view.state.selection.head
+      }, readingPosition, mark => {
+        if (mark.mode === 'source') src.revealPosition(mark.pos)
+        else revealRichCaret(mark.pos)
+      })
+      readingWatcher.reset()
+    }
+    pane.scrollTop = 0
+    if (!Number.isInteger(position?.pos) || position.pos < 0) return
+    const { mode, pos } = position
+    if (sourceMode) {
+      if (mode === 'source') src.setSelection(pos)
+      return
+    }
+    if (virtual) {
+      if (mode !== 'virtual' || pos > virtual.doc.content.size) return
+      virtual.jumpToPos(pos)
+    } else {
+      if (mode !== 'rich' || pos > view.state.doc.content.size) return
+      const at = view.state.doc.resolve(pos)
+      const sel = Selection.findFrom(at, 1, true) || Selection.findFrom(at, -1, true)
+      if (!sel) return
+      view.dispatch(view.state.tr.setSelection(sel))
+    }
+    revealRichCaret()
+    revealHeading()
+  }
+  // After restoring a long tab, the line-number column can gain several
+  // digits in the next frame. On a phone even one extra wrap per paragraph
+  // can move the requested chapter thousands of lines off screen. Anchor
+  // the visible caret (or the passage being read) across that width change.
+  // Virtual windows have their own block-based resize handling.
+  function preserveGutterPosition() {
+    const pane = editorPane()
+    if (sourceMode || virtual || !pane?.scrollTop || view.composing) return
+    const pos = readingPosition()?.pos
+    if (pos == null) return
+    const before = view.coordsAtPos(pos).top
+    return () => {
+      const delta = view.coordsAtPos(pos).top - before
+      if (delta) pane.scrollTop += delta
+    }
+  }
+  function revealRichCaret(pos = view.state.selection.head) {
+    const pane = editorPane()
+    if (!pane?.clientHeight) return
+    // coordsAtPos 返回的是边界，不带 DOMRect 的 width 和 height。
+    let r
+    try { r = view.coordsAtPos(pos) }
+    catch { r = caretElementOf(view, pos)?.getBoundingClientRect() }
+    if (!r || r.bottom <= r.top) return
     const pr = pane.getBoundingClientRect()
+    const start = readingTop(pane)
+    const margin = Math.max(0, Math.min(64, (pr.bottom - start) / 4))
     let top = pane.scrollTop
-    if (r.top < pr.top + margin) top -= pr.top + margin - r.top
+    if (r.top < start + margin) top -= start + margin - r.top
     else if (r.bottom > pr.bottom - margin) top += r.bottom - (pr.bottom - margin)
     const max = Math.max(0, pane.scrollHeight - pane.clientHeight)
     pane.scrollTop = Math.max(0, Math.min(top, max))
   }
-  // 按 host 容器内当前 DOM 选区（= 光标）的位置滚 pane：CM 的光标行要等一帧才渲染出来，
-  // 拿到元素后直接量它
-  function scrollDomSelectionIntoPane(host, pane, margin = 48) {
-    if (!host || !pane) return
-    const sel = window.getSelection()
-    if (!sel || !sel.rangeCount) return
-    const r = sel.getRangeAt(0)
-    if (!host.contains(r.startContainer)) return
-    const el = r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer
-    scrollElementIntoPane(el, pane, margin)
-  }
-  function nextFrame() {
-    return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-  }
-  // PM 光标所在 DOM 元素（docView.domAtPos 拿到的可能是文本节点，取它的父元素才有盒子）
+  // EditorView.domAtPos 返回节点与偏移量。文本节点需取父元素才能测量。
   function caretElementOf(v, pos) {
     let node = null
     try {
-      node = v.docView && v.docView.domAtPos ? v.docView.domAtPos(pos) : null
+      node = v.domAtPos(pos).node
     } catch (_) {
       return null
     }
@@ -691,76 +945,96 @@ export function createEditor(opts) {
     if (node.nodeType === 3) node = node.parentNode
     return node && node.nodeType === 1 ? node : null
   }
-  async function enterSource() {
-    const text = resolveSourceText({ modelDirty, rawSource, serialized: serializedFull() })
-    rawSource = text
-    // 先隐藏整个编辑器容器、显示源码容器并（懒）建 CM —— 保证 CM 在可见且有尺寸的容器里测量
+  async function enterSource(current) {
+    if (sourceMode) return true
+    wikiHover.dismiss()
+    const valid = beginTransition(current)
+    // 加载完成前保持原编辑区可见。期间换篇、输入或切换窗格时放弃这次切换。
+    await ensureSrc()
+    if (!valid() || sourceMode) return sourceMode
+    const text = getSaveMarkdown()
+    const range = mapSelToSource(text)
     if (opts.mountEl) opts.mountEl.classList.add('hidden')
     if (opts.sourceMountEl) opts.sourceMountEl.classList.remove('hidden')
-    await ensureSrc()
-    src.setDoc(text)
+    if (!sourceSynced) src.setDoc(text)
+    sourceSynced = true
     sourceMode = true
+    sourceNavigation = null
+    refreshSourceInfo()
+    readingWatcher?.reset()
     // 光标对齐：把 WYSIWYG 当前选区换算成源码偏移带过去（原文字节 / 重新序列化都覆盖）
-    const range = mapSelToSource(text)
     if (range) src.setSelection(range[0], range[1])
     src.focus()
-    // CM 只渲染视口内的行，它自己的 scrollIntoView 也只作用于 .cm-scroller，而本应用的纵向
-    // 滚动在外层窗格 .nl-pane（.nl-source .cm-scroller{overflow:visible}），CM 滚不动。
-    // 等一帧，让 CM 在那一帧的 measure 里把光标所在行渲染出来，再按 DOM 选区把外层容器滚到
-    // 光标可见；不等的话切过去只看见文件头，光标在屏幕外。
-    if (range) {
-      await nextFrame()
-      scrollDomSelectionIntoPane(opts.sourceMountEl, sourcePane(), 48)
-    }
     opts.onFrontmatterChange && opts.onFrontmatterChange()
     return true
   }
-  async function exitSource() {
+  async function exitSource(current) {
     if (!sourceMode) return false
+    const valid = beginTransition(current)
     const text = src ? src.getDoc() : rawSource || ''
     const { yaml: fm, body } = splitFrontmatter(text)
-    fmRaw = fm
     // 大文档（虚拟模式或没有虚拟但解析通道可用）：回 WYSIWYG 走 Rust 后台解析重建
     // master，不在主线程 parseMarkdown 整篇——那正是当初超大文档退源码态的原因。
     // 没有解析通道（纯 web / Rust 不认的构造）时维持源码态不动。
     const large = virtual != null || body.length > 2 * 1024 * 1024
-    if (large && typeof opts.parseLargeMd === 'function') {
-      const res = await opts.parseLargeMd(body)
-      if (res && res.supported && res.doc) {
-        sourceMode = false
-        if (opts.sourceMountEl) opts.sourceMountEl.classList.add('hidden')
-        if (opts.mountEl) opts.mountEl.classList.remove('hidden')
-        enterVirtual(res.doc)
+    if (large && typeof opts.parseLargeMd === 'function' && !sourceSynced) {
+      let doc
+      try {
+        const res = await opts.parseLargeMd(body)
+        if (!valid() || !sourceMode) return sourceMode
+        if (res?.supported && res.doc) doc = Node.fromJSON(schema, res.doc)
+      } catch (error) {
+        if (!valid() || !sourceMode) return sourceMode
+        if (!opts.onLargeFallback) throw error
+        opts.onLargeFallback(true)
+        return true
+      }
+      if (doc) {
+        fmRaw = fm
+        enterVirtual(doc)
+        sourceSynced = true
         rawSource = text
-        modelDirty = false
         // 光标对齐：映射底座 master doc（srcToPm 出 master 坐标），跳转落窗口
         const sel = mapSelFromSource(text, virtual.doc, body)
         if (sel) virtual.jumpToPos(sel.from)
-        opts.onFrontmatterChange && opts.onFrontmatterChange()
         view.focus()
+        if (sel) revealRichCaret()
         return false
       }
+      opts.onLargeFallback?.(false)
       return true // 留在源码态（开关态由调用方按返回值同步）
     }
-    const doc = parseMarkdown(body)
+    const doc = sourceSynced ? (virtual ? virtual.doc : view.state.doc) : parseMarkdown(body)
     // 光标对齐：源码选区 → 新文档里的对应位置（退出后选区和滚动都落在原处）
     const sel = mapSelFromSource(text, doc, body)
-    view.updateState(EditorState.create({ schema, doc, plugins: view.state.plugins }))
-    rawSource = text
-    modelDirty = false
+    fmRaw = fm
+    if (!sourceSynced) {
+      view.updateState(EditorState.create({ schema, doc, plugins: virtual ? allPlugins : view.state.plugins }))
+      virtual = null
+      rawDoc = doc
+      rawSource = text
+    }
+    sourceSynced = true
     sourceMode = false
+    readingWatcher?.reset()
     if (opts.sourceMountEl) opts.sourceMountEl.classList.add('hidden')
     if (opts.mountEl) opts.mountEl.classList.remove('hidden')
-    emitMeta(view, opts)
+    emitMeta(view, opts, doc)
     opts.onFrontmatterChange && opts.onFrontmatterChange()
+    if (virtual) {
+      if (sel) virtual.jumpToPos(sel.from)
+      view.focus()
+      if (sel) revealRichCaret()
+      return false
+    }
     if (sel) {
       // 先 focus 再 setSelection + scrollIntoView：PM 的 scrollToSelection 要求 DOM 选区已经
       // 在编辑器内，此刻它还在 CodeMirror 里，顺序反了它直接返回、不滚动，表现是退回来光标
       // 位置对但视图停在文档开头。
       view.focus()
       view.dispatch(view.state.tr.setSelection(sel).scrollIntoView())
-      // 再按光标的 DOM 节点补一次滚动，防止 PM 内部那条路因为布局时序没滚成。
-      scrollElementIntoPane(caretElementOf(view, sel.head), editorPane(), 48)
+      // 按光标本身的矩形定位，避免长段落的下沿把光标挤出视口。
+      revealRichCaret()
     } else {
       view.focus()
     }
@@ -772,6 +1046,7 @@ export function createEditor(opts) {
    *  undo/redo 在 master 历史上，经 virtualApi 分流。装饰插件对窗口 doc 计算，
    *  即为「按窗口区间」的天然窗口化；全篇级功能读 master。 */
   function enterVirtual(masterDoc) {
+    detachVirtualScroll()
     // 行高取编辑器实际值（行号前缀估算用）；读不到用默认 24
     let lineHeight = 24
     try {
@@ -788,42 +1063,78 @@ export function createEditor(opts) {
         view.updateState(winState)
       },
     })
+    // 虚拟编辑器会将文档重建到包含 spacer 的 schema，比较时两端必须用同一个 schema。
+    rawDoc = virtual.doc
     fold.api.reset()
     sourceMode = false
     if (opts.sourceMountEl) opts.sourceMountEl.classList.add('hidden')
     if (opts.mountEl) opts.mountEl.classList.remove('hidden')
     view.updateState(virtual.winState)
+    stopVirtualScroll = watchVirtualPane(view, virtual)
     emitMeta(view, opts, virtual.doc)
     opts.onFrontmatterChange && opts.onFrontmatterChange()
   }
   function setSourceTheme(name) { if (src) src.setTheme(name) }
 
+  function loadSourceText(md) {
+    detachVirtualScroll()
+    clearTimeout(srcChangeTimer)
+    // 新篇直接在源码中打开时也要丢弃旧的虚拟窗口和隐藏的富文本历史。
+    view.updateState(EditorState.create({ schema, plugins: virtual ? allPlugins : view.state.plugins }))
+    virtual = null
+    fmRaw = splitFrontmatter(md).yaml
+    src.setDoc(md)
+    sourceMode = true
+    sourceNavigation = null
+    refreshSourceInfo()
+    dirty = false
+    opts.onDirty?.(false)
+    opts.onFrontmatterChange?.()
+    opts.onSourceTextChange?.(md)
+  }
+
   return {
     view,
-    setMarkdown(md) {
+    readingPosition,
+    restoreReading,
+    destroy() {
+      wikiHover.destroy()
+      readingWatcher?.destroy()
+      detachVirtualScroll()
+      clearTimeout(srcChangeTimer)
+      src?.destroy()
+      view.destroy()
+    },
+    setMarkdown(md, { restoreRich = false } = {}) {
+      wikiHover.dismiss()
+      detachVirtualScroll()
+      clearTimeout(srcChangeTimer)
+      documentId++
       fold.api.reset() // 换文档：旧的折叠位置与新文档无关，一律清空
       editVersion = 0
+      sourceSynced = false
       rawSource = md
-      modelDirty = false
-      if (sourceMode && src) {
+      rawDoc = null
+      if (sourceMode && src && !restoreRich) {
         // 源码态下打开/重载文件：原文直接进 CodeMirror，不重解析模型
-        fmRaw = splitFrontmatter(md).yaml
-        src.setDoc(md)
-        dirty = false
-        opts.onDirty && opts.onDirty(false)
-        opts.onFrontmatterChange && opts.onFrontmatterChange()
-        if (srcChangeTimer) clearTimeout(srcChangeTimer)
-        opts.onSourceTextChange && opts.onSourceTextChange(md)
+        loadSourceText(md)
         return
       }
       // 剥离开头 frontmatter，只把正文交给模型；原始 yaml 存于 fmRaw 供原样补回
       const { yaml: fm, body } = splitFrontmatter(md)
+      const doc = parseMarkdown(body)
+      if (sourceMode) {
+        sourceMode = false
+        opts.sourceMountEl?.classList.add('hidden')
+        opts.mountEl?.classList.remove('hidden')
+      }
       fmRaw = fm
       // 虚拟模式换普通文档：丢弃内核，回到完整插件（含 history）的常规 state
       view.updateState(
-        EditorState.create({ schema, doc: parseMarkdown(body), plugins: virtual ? allPlugins : view.state.plugins }),
+        EditorState.create({ schema, doc, plugins: virtual ? allPlugins : view.state.plugins }),
       )
       virtual = null
+      rawDoc = view.state.doc
       dirty = false
       opts.onDirty && opts.onDirty(false)
       emitMeta(view, opts)
@@ -833,42 +1144,47 @@ export function createEditor(opts) {
     // 超大 markdown（main.js 按体积阈值判定）走这条：PM 无虚拟化，10MB 整篇铺 DOM 会卡数分钟
     // 并触发装订线全文强制布局假死；CM 是虚拟化的，秒开。与 enterSource 的区别：enterSource 从
     // 当前 PM 模型序列化取文，本方法从原始 md 直取，适用于尚未建模型的初次装载。
-    async loadAsSource(md) {
+    async loadAsSource(md, current) {
+      wikiHover.dismiss()
+      const id = ++documentId
+      await ensureSrc()
+      if (view.isDestroyed || documentId !== id || (current && !current())) return false
       fold.api.reset()
       editVersion = 0
+      sourceSynced = false
 
       rawSource = md
-      modelDirty = false
-      fmRaw = splitFrontmatter(md).yaml
+      rawDoc = null
       if (opts.mountEl) opts.mountEl.classList.add('hidden')
       if (opts.sourceMountEl) opts.sourceMountEl.classList.remove('hidden')
-      const s = await ensureSrc()
-      s.setDoc(md)
-      sourceMode = true
-      dirty = false
-      opts.onDirty && opts.onDirty(false)
-      opts.onFrontmatterChange && opts.onFrontmatterChange()
-      if (srcChangeTimer) clearTimeout(srcChangeTimer)
-      opts.onSourceTextChange && opts.onSourceTextChange(md)
+      loadSourceText(md)
+      return true
     },
+    getSaveMarkdown,
+    serializeForSave,
     getMarkdown() {
       // 源码态返回 CodeMirror 全文（原文，不被重新序列化）；WYSIWYG 态序列化补回 frontmatter
-      return sourceMode && src ? src.getDoc() : serializedFull()
+      return sourceMode && src ? src.getDoc() : joinFrontmatter(fmRaw, serializedBody())
     },
     /** 虚拟模式入口（超大文档）：main.js 拿 Rust 解析产物后调它。
      *  rawText 用于回填 fmRaw 与 rawSource；docJson 是与 schema 对齐的 PM JSON。 */
     enterVirtualJson(docJson, rawText) {
+      wikiHover.dismiss()
+      documentId++
       editVersion = 0
+      sourceSynced = false
 
       fmRaw = rawText != null ? splitFrontmatter(rawText).yaml : null
       rawSource = rawText != null ? rawText : null
-      modelDirty = false
       enterVirtual(Node.fromJSON(schema, docJson))
       dirty = false
       opts.onDirty && opts.onDirty(false)
     },
     isVirtual() {
       return virtual != null
+    },
+    canReuseVirtual() {
+      return virtual != null && sourceSynced
     },
     /** 查找栏钩子（main.js 建 createFindBar 时传入；函数每次调用动态判模式）。
      *  三种口径，命中坐标系各不同：
@@ -883,8 +1199,8 @@ export function createEditor(opts) {
             getText: () => src.getDoc(),
             getSelectionText: () => src.getSelectionText(),
             setMarks: (matches, activeIndex) => src.setFindMarks(matches, activeIndex),
-            reveal: (from, to) => src.revealRange(from, to),
-            replace: (ranges, text) => src.replaceRanges(ranges, text),
+            reveal: (from, to, margin) => src.revealRange(from, to, margin),
+            replace: (ranges, text, allow) => src.replaceRanges(ranges, text, allow),
             collapse: () => src.collapseSelection(),
             focus: () => src.focus(),
           }
@@ -893,7 +1209,9 @@ export function createEditor(opts) {
               kind: 'virtual',
               getDoc: () => virtual.doc,
               toWin: (p) => virtual.masterToWinPos(p),
-              jumpTo: (p) => jumpToPos(p),
+              // The find bar owns focus and scrolls the hit itself. Focusing
+              // the editor now would replace the hit with the next keystroke.
+              jumpTo: (p) => virtual.jumpToPos(p),
               // 命中已在窗内但被折叠藏起来：按窗口坐标展开（折叠集合存 master 坐标，经 foldCoord 对账）
               unfoldAt: (p) => {
                 const open = unfoldCovering(view.state, p, foldCoord)
@@ -901,7 +1219,7 @@ export function createEditor(opts) {
               },
 
               getMasterState: () => virtual.masterState,
-              applyMasterTr: (tr) => virtual.applyMasterTr(tr),
+              applyMasterTr: (tr) => editVirtual(v => v.applyMasterTr(tr), tr.selectionSet),
             }
           : null
       }
@@ -922,18 +1240,13 @@ export function createEditor(opts) {
     },
     // 面板编辑后写回：raw=null 表示移除 frontmatter；置脏并触发自动保存与面板刷新
     setFrontmatter(raw) {
-      editVersion++ // 属性面板写回的 frontmatter 也是内容，旧保存快照不能覆盖它的脏标记
       if (sourceMode && src) {
-        const { body } = splitFrontmatter(src.getDoc())
-        src.setDoc(joinFrontmatter(raw, body)) // 程序化写入，不触发 onChange
-        rawSource = src.getDoc()
-        modelDirty = false
-        opts.onEdit?.()
-        dirty = true
-        opts.onDirty && opts.onDirty(true)
+        src.replaceRange(0, bodyOffset(src.getDoc()), joinFrontmatter(raw, ''), false)
         opts.onFrontmatterChange && opts.onFrontmatterChange()
         return
       }
+      editVersion++ // 属性面板写回的 frontmatter 也是内容，旧保存快照不能覆盖它的脏标记
+      sourceSynced = false
       fmRaw = raw == null ? null : String(raw)
       opts.onEdit?.()
       dirty = true
@@ -954,16 +1267,19 @@ export function createEditor(opts) {
     },
     // 重发一次大纲 / 标签元数据（分栏后焦点切回本窗格时，面板要从这个实例重新取数）
     refreshMeta() {
-      emitMeta(view, opts, virtual ? virtual.doc : undefined)
+      if (sourceMode && opts.sourceMeta) refreshSourceInfo()
+      else emitMeta(view, opts, virtual ? virtual.doc : undefined)
     },
     focus() {
-      view.focus()
+      if (sourceMode && src) src.focus()
+      else view.focus()
     },
     // 没有文档打开时由 main.js 的 showPaneEmpty 关掉编辑：ProseMirror 仍可聚焦输入，
     // 空态提示盖在正文上就成了「水印和文字重叠」，写进去的内容也无处保存。
     // 源码态的 CodeMirror 同一开关，退出源码 / 装载文档时再打开。
     setEditable(enabled) {
       wantsEditable = !!enabled
+      if (!wantsEditable) sourceTransition++
       view.setProps({ editable: () => wantsEditable })
       if (src) src.setEditable(wantsEditable)
     },
@@ -971,6 +1287,11 @@ export function createEditor(opts) {
     // 一次拿全：DOM 选区的 PM 区间不直接给工具栏，位置用视口矩形、现状用 marks 判定。
     // 选区不在编辑器内（焦点在侧栏 / 对话框）或已折叠 → null，工具栏据此隐藏。
     currentSelectionRect() {
+      // 剪切完成时浏览器可能仍短暂保留旧的 DOM 选区，以当前模型的空选区为准。
+      if (sourceMode || !wantsEditable || view.isDestroyed || view.state.selection.empty) return null
+      // Selecting an image atom creates a non-collapsed DOM range, but
+      // there is no text for the highlight or selection-writing tools.
+      if (view.state.selection.node?.type.name === 'image') return null
       const sel = window.getSelection()
       if (!sel || !sel.rangeCount) return null
       const r = sel.getRangeAt(0)
@@ -997,25 +1318,39 @@ export function createEditor(opts) {
     setKeymapOverrides(overrides) {
       const next = buildEditorKeymap(overrides, virtualApi)
       next.__nlKeymap = true
-      const cur = view.state.plugins
-      const idx = cur.findIndex((p) => p.__nlKeymap)
-      const list = cur.slice()
-      if (idx >= 0) list[idx] = next
-      else list.splice(list.length - 1, 0, next) // 兜底：插在 base 之前以保优先级
-      view.updateState(view.state.reconfigure({ plugins: list }))
+      const replace = list => {
+        const idx = list.findIndex(p => p.__nlKeymap)
+        if (idx >= 0) list[idx] = next
+        else list.splice(list.length - 1, 0, next)
+      }
+      replace(allPlugins)
+      replace(windowPlugins)
+      const list = view.state.plugins.slice()
+      replace(list)
+      const state = view.state.reconfigure({ plugins: list })
+      if (virtual) virtual.winState = state
+      view.updateState(state)
     },
     // 面板/设置页/原生菜单「主动执行」一条编辑命令：聚焦后对当前 state 求值 PM 命令
+    historyState() {
+      if (sourceMode && src) return src.historyState()
+      const state = virtual ? virtual.masterState : view.state
+      return { undo: undoDepth(state) > 0, redo: redoDepth(state) > 0 }
+    },
     runEditorCommand(id) {
       // 空态下编辑器不可编辑：菜单 / 命令面板仍能把命令派到这里，别让它们改动
       // 一篇根本不存在的文档（编辑器的 keydown 链在 editable=false 时已经不走）
       if (!view.editable) return false
       // 源码态下可见的是 CodeMirror：撤销/重做归它自己的历史，动 PM 等于改错对象
-      if (sourceMode && src && (id === 'editor.undo' || id === 'editor.redo')) {
-        return id === 'editor.undo' ? src.undo() : src.redo()
+      if (sourceMode && src) {
+        if (id === 'editor.undo') return src.undo()
+        if (id === 'editor.redo') return src.redo()
+        return false
       }
       // 虚拟模式：撤销/重做在 master 历史上
       if (virtual && (id === 'editor.undo' || id === 'editor.redo')) {
-        return id === 'editor.undo' ? virtual.undo() : virtual.redo()
+        view.focus()
+        return id === 'editor.undo' ? virtualApi.undo() : virtualApi.redo()
       }
       const fn = PM_COMMANDS[id]
       if (!fn) return false
@@ -1026,11 +1361,13 @@ export function createEditor(opts) {
     },
     // 插入图片（Ctrl+Shift+I）：隐藏 file input 选图，之后与拖拽 / 粘贴同一条落库路径
     pickAndInsertImages() {
+      if (addImages(view, view.state.selection.from, null)) return
       const input = document.createElement('input')
       input.type = 'file'
       input.accept = 'image/*'
       input.multiple = true
       input.style.display = 'none'
+      input.addEventListener('cancel', () => input.remove(), { once: true })
       input.addEventListener('change', () => {
         const files = Array.from(input.files || [])
         if (files.length) insertImageFiles(view, view.state.selection.from, files, opts)
@@ -1039,31 +1376,64 @@ export function createEditor(opts) {
       document.body.appendChild(input)
       input.click()
     },
-    // 粘贴为纯文本（Ctrl+Shift+P）：不带任何格式插入，换行转硬换行（保留视觉分行）
+    // A clipboard request can outlive a selection, a tab, or the entire pane.
+    // Capture coordinates in the visible editor and never delete a later range.
+    clipboardSelection() {
+      const id = documentId, version = editVersion
+      const source = sourceMode ? src : null
+      const doc = view.state.doc
+      const range = source ? source.getSelection() : view.state.selection
+      const { from, to } = range
+      const current = () => {
+        if (view.isDestroyed || !wantsEditable || documentId !== id || version !== editVersion ||
+            sourceMode !== !!source || doc !== view.state.doc) return false
+        if (!source) return range.eq(view.state.selection)
+        const now = source.getSelection()
+        return now.from === from && now.to === to
+      }
+      return {
+        current,
+        empty: source ? from === to : range.empty,
+        text: () => source ? source.getSelectionText() : clipboardText(copiedSlice(range.content()), '\n'),
+        remove() {
+          if ((source ? from === to : range.empty) || !current()) return
+          if (source) source.replaceRange(from, to, '')
+          else dispatchStandalone(view.state.tr.deleteSelection())
+        },
+      }
+    },
+    selectSource() { if (sourceMode && src) src.selectAll() },
+    // 粘贴为纯文本（Ctrl+Shift+V）：不带任何格式插入，换行转硬换行（保留视觉分行）
     insertPlainText(text) {
-      const t = String(text == null ? '' : text)
+      if (!wantsEditable) return
+      const t = String(text ?? '').replace(/\r\n?/g, '\n')
       if (!t) return
       if (sourceMode && src) {
         const { from, to } = src.getSelection()
-        const doc = src.getDoc()
-        src.setDoc(doc.slice(0, from) + t + doc.slice(to))
-        src.setSelection(from + t.length)
+        src.replaceRange(from, to, t)
         return
       }
       view.focus()
       const tr = view.state.tr
-      const sel = view.state.selection
-      if (!sel.empty) tr.delete(sel.from, sel.to)
+      // A code block accepts only text. A hard_break would split the block
+      // and move the remaining lines (including the suffix) outside it.
+      const { $from, $to } = tr.selection
+      if ($from.sameParent($to) && $from.parent.type.spec.code) {
+        dispatchStandalone(tr.insertText(t).scrollIntoView())
+        return
+      }
+      const currentSchema = view.state.schema
       const frag = []
       t.split('\n').forEach((line, i) => {
-        if (i > 0) frag.push(schema.nodes.hard_break.create())
-        if (line) frag.push(schema.text(line))
+        if (i > 0) frag.push(currentSchema.nodes.hard_break.create())
+        if (line) frag.push(currentSchema.text(line))
       })
       tr.replaceSelection(new Slice(Fragment.from(frag), 0, 0))
-      view.dispatch(tr.scrollIntoView())
+      dispatchStandalone(tr.scrollIntoView())
     },
     focusEditor() {
-      view.focus()
+      if (sourceMode && src) src.focus()
+      else view.focus()
     },
     // 写作统计：源码态按 CodeMirror 全文计数；WYSIWYG 取文档纯文本（块间用 \n 分隔）。
     // 虚拟模式取 master 纯文本（窗口 doc 只是切片，统计要全篇）。
@@ -1107,13 +1477,26 @@ export function createEditor(opts) {
     },
     enterSource,
     exitSource,
-    async toggleSource() { return sourceMode ? exitSource() : await enterSource() },
+    toggleSource(current) { return sourceMode ? exitSource(current) : enterSource(current) },
     setSourceTheme,
     // 专注 / 打字机模式开关（main.js 驱动并持久化）
     setFocusMode(on) { modes.api.setFocus(on) },
     setTypewriterMode(on) { modes.api.setTypewriter(on) },
     jumpToPos, // 大纲面板复用同一跳转（含折叠展开 + 落光标 + 滚动）
+    jumpToAnchor,
   }
+}
+
+// 剪贴板的纯文本格式也要带上内联节点的实际信息，尤其是剪切后唯一的副本。
+// 浏览器原有的 HTML 格式仍由 ProseMirror 提供。
+function clipboardText(slice, separator) {
+  return slice.content.textBetween(0, slice.content.size, separator, node => {
+    if (node.type.name === 'hard_break') return '\n'
+    if (node.type.name === 'nl_spacer') return ''
+    const schema = node.type.schema
+    const block = node.isInline ? schema.nodes.paragraph.create(null, node) : node
+    return serializeMarkdown(schema.topNodeType.create(null, block))
+  })
 }
 
 function isImage(file) {
@@ -1148,8 +1531,17 @@ function htmlBlockView(node, view, getPos, getVault) {
     const safe = sanitizeHtml(src)
     if (safe) {
       dom.classList.remove('nl-html-raw', 'nl-html-hidden')
-      dom.innerHTML = safe
-      hydrateBlockImages(dom, getVault, imgDataCache)
+      if (getVault()?.images) {
+        // A template is inert. Remove external src attributes before any
+        // element can issue a network request, including during preview.
+        const template = document.createElement('template')
+        template.innerHTML = safe
+        hydrateBlockImages(template.content, getVault, imgDataCache)
+        dom.replaceChildren(template.content)
+      } else {
+        dom.innerHTML = safe
+        hydrateBlockImages(dom, getVault, imgDataCache)
+      }
     } else if (!src.replace(/<!--[\s\S]*?-->/g, '').trim()) {
       // 纯注释块（README / 文章末尾的 <!-- links --> 之类）：Typora 不显示，这里也不占位
       dom.classList.remove('nl-html-raw')
@@ -1220,6 +1612,10 @@ function htmlBlockView(node, view, getPos, getVault) {
     enterEdit()
   })
   paint(node)
+  const ctx = getVault()
+  const stopRefresh = ctx?.images?.onRenew(ctx.vaultRoot, () => {
+    if (!editing && dom.isConnected) paint(cur)
+  })
   const imgWatcher = retryWhenVisible(dom, getVault, imgDataCache, hydrateBlockImages)
   return {
     dom,
@@ -1227,6 +1623,7 @@ function htmlBlockView(node, view, getPos, getVault) {
     stopEvent: () => true,
     ignoreMutation: () => true,
     destroy() {
+      stopRefresh?.()
       imgWatcher.disconnect()
     },
     update(n) {
@@ -1277,6 +1674,10 @@ function makeImageNodeView(getVault) {
       view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...cur.attrs, width: w }))
     }
     apply(node)
+    const ctx = getVault()
+    const stopRefresh = ctx?.images?.onRenew(ctx.vaultRoot, () => {
+      if (img.isConnected) apply(last)
+    })
     // 冷启动读图落空（库还没就绪 / 读盘临时失败）时，滚进视口补一趟，不留永久空白
     const imgWatcher = retryWhenVisible(host, getVault, imgDataCache, () => apply(last))
     grip.addEventListener('pointerdown', (e) => {
@@ -1315,7 +1716,7 @@ function makeImageNodeView(getVault) {
       ignoreMutation: () => true,
       // 把手上的指针事件不交给编辑器：否则按下即选中图片并起文本拖拽
       stopEvent(e) {
-        return e.target === grip || grip.contains(e.target)
+        return e.target === grip || grip.contains(e.target) || !!img.__prompt?.contains(e.target)
       },
       update(next) {
         if (next.type.name !== 'image') return false
@@ -1323,6 +1724,7 @@ function makeImageNodeView(getVault) {
         return true
       },
       destroy() {
+        stopRefresh?.()
         imgWatcher.disconnect()
       },
       selectNode() {
@@ -1343,6 +1745,16 @@ function loadImgSrc(img, host, src, getVault) {
   const oldHint = host.querySelector('.nl-img-hint')
   if (oldHint) oldHint.remove()
   img.classList.remove('nl-img-missing')
+  const ctx = getVault()
+  if (ctx?.images && /^https?:/i.test(src)) {
+    img.__key = null
+    img.removeAttribute(PENDING_ATTR)
+    ctx.images.defer(img, src)
+    return
+  }
+  ctx?.images?.clear(img)
+  if (img.__rel !== src) img.removeAttribute('src')
+  img.__rel = src
 
   if (!src) {
     img.removeAttribute('src')
@@ -1354,20 +1766,22 @@ function loadImgSrc(img, host, src, getVault) {
   // 非本站 Referer 直接 403）；本地图走 data URI，无影响
   if (/^(https?:|data:|blob:)/i.test(src)) {
     img.__key = null
+    img.removeAttribute(PENDING_ATTR)
     img.referrerPolicy = 'no-referrer'
     img.src = src
     return
   }
-  const ctx = getVault()
   if (!ctx || !ctx.vaultRoot || !ctx.mdRel) {
     img.src = src // 未打开库：无从解析，原样交给浏览器
     img.__key = null
     img.setAttribute(PENDING_ATTR, src) // 库就绪后滚进视口要能补上
     return
   }
-  const key = ctx.vaultRoot + '|' + ctx.mdRel + '|' + src
+  const cache = ctx.images?.cache || imgDataCache
+  const key = ctx.images?.key(ctx, src) || ctx.vaultRoot + '|' + ctx.mdRel + '|' + src
+  if (ctx.images && img.__key !== key) img.removeAttribute('src')
   img.__key = key
-  const cached = imgDataCache.get(key)
+  const cached = cache.get(key)
   if (cached) {
     img.src = cached
     img.removeAttribute(PENDING_ATTR)
@@ -1375,7 +1789,7 @@ function loadImgSrc(img, host, src, getVault) {
   }
   readImageDataUri(ctx.vaultRoot, ctx.mdRel, src)
     .then((uri) => {
-      imgDataCache.set(key, uri)
+      cache.set(key, uri)
       if (img.__key === key) {
         img.src = uri
         img.removeAttribute(PENDING_ATTR)

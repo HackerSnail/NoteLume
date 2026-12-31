@@ -121,7 +121,7 @@ const separator = () => {
 }
 
 let lastBar = null
-function makeBar(spec = SPEC) {
+function makeBar(spec = SPEC, options = {}) {
   if (lastBar) lastBar.closeAll() // 上一支用例失败时不会走到 closeAll，监听会串到这一支来
   for (const stale of document.querySelectorAll('.nl-menu-pop')) stale.remove()
   document.body.innerHTML = '<header class="toolbar"><nav id="nl-menubar" class="nl-menubar"></nav></header>'
@@ -129,6 +129,7 @@ function makeBar(spec = SPEC) {
   const roles = []
   const disabledRoles = new Set()
   const bar = createMenuBar({
+    ...options,
     mount: document.getElementById('nl-menubar'),
     helpLabel: () => '帮助',
     buildSpec: () => spec,
@@ -265,6 +266,44 @@ await t('子菜单：悬停即在右侧出下一层，叶子把 id 原样交给 
   assert.strictEqual(rows(sub())[1].disabled, true, '子层里的置灰同样传递')
   rows(sub())[0].click()
   assert.deepStrictEqual(cmds, ['recent:0', 'app.export'])
+})
+
+await t('触屏：合成的鼠标事件不抢点按，窄屏一层一层返回，指针按到外部会收起', () => {
+  const { bar } = makeBar(SPEC, { touchAware: true, compact: () => true })
+  btn('文件').click()
+  const host = rowBy('导出▸')
+  host.dispatchEvent(Object.assign(new dom.window.Event('pointerenter'), { pointerType: 'touch' }))
+  host.dispatchEvent(new dom.window.Event('mouseenter'))
+  assert.equal(sub(), null)
+  host.click()
+  assert.ok(sub())
+  assert.equal(host.getAttribute('aria-expanded'), 'true')
+  sub().querySelector('.nl-menu-back').click()
+  assert.equal(host.getAttribute('aria-expanded'), 'false')
+  assert.equal(sub(), null)
+  rowBy('帮助▸').click()
+  rows(sub()).find(b => b.textContent.includes('语言')).click()
+  assert.equal(document.querySelectorAll('.nl-menu-sub').length, 2)
+  press('Escape')
+  assert.equal(document.querySelectorAll('.nl-menu-sub').length, 1)
+  document.body.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }))
+  assert.equal(root(), null)
+  assert.equal(sub(), null)
+  bar.closeAll()
+})
+
+await t('触控电脑：鼠标可悬停展开和切换一级分类，触控笔仍等候点击', () => {
+  const { bar } = makeBar(SPEC, { touchAware: true })
+  const enter = (el, type) => el.dispatchEvent(Object.assign(new dom.window.Event('pointerenter'), { pointerType: type }))
+  btn('文件').click()
+  enter(rowBy('导出▸'), 'pen')
+  assert.equal(sub(), null)
+  enter(rowBy('导出▸'), 'mouse')
+  assert.ok(sub())
+  enter(btn('编辑'), 'mouse')
+  assert.ok(root().textContent.includes('剪切'))
+  assert.equal(sub(), null)
+  bar.closeAll()
 })
 
 await t('同级只留一个子层：换父项时旧的收掉', () => {

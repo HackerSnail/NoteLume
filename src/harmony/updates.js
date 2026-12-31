@@ -4,6 +4,7 @@ import { t } from '../i18n.js'
 import { waitForDesktopWork } from '../tauri-bridge.js'
 import { native, system, explain } from './commands.js'
 import { message, confirm } from './dialog.js'
+import { msg } from './messages.js'
 
 let prepare, checking = false, reviewing = false
 export const setUpdateGuard = callback => { prepare = callback }
@@ -15,7 +16,7 @@ export async function checkForUpdates({ manual = false } = {}) {
   try {
     if (!native) throw 'unsupported'
     if (!await system('checkUpdate')) return await message(t('update.upToDate'))
-    if (!await confirm('发现新版本，是否打开应用市场更新？')) return
+    if (!await confirm(msg('store_update'))) return
     reviewing = true
     const check = await prepare?.()
     if (check === 'cancelled') return
@@ -31,7 +32,7 @@ export async function checkForUpdates({ manual = false } = {}) {
     await system('showUpdate')
   } catch (e) {
     blocker?.remove()
-    await message(e === 'unsupported' ? '当前设备没有应用市场更新服务，请通过原安装渠道获取新版本。'
+    await message(e === 'unsupported' ? msg('store_unavailable')
       : e === 'unsaved' ? t('update.unsaved') : explain(e))
   } finally {
     blocker?.remove()

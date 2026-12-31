@@ -17,6 +17,10 @@ const MAX_ZOOM = 16
 let overlay = null // 浮层根节点（懒建，常驻复用）
 let cur = null // 当前查看状态 { rel, vaultRoot, zoom, fitW, natW, natH }
 let seq = 0 // 竞态令牌：切图时丢弃过期的异步读图/测量回调
+let imageActions
+export function setImageActions(actions) {
+  imageActions = actions
+}
 
 function ensureOverlay() {
   if (overlay) return overlay
@@ -42,6 +46,18 @@ function ensureOverlay() {
   const stage = overlay.querySelector('.nl-imgv-stage')
   const img = overlay.querySelector('.nl-imgv-img')
 
+  if (imageActions) {
+    for (const [key, label] of [['save', 'ctx.imgSave'], ['copy', 'ctx.imgCopy']]) {
+      const action = document.createElement('button')
+      action.type = 'button'
+      action.className = 'nl-imgv-btn nl-imgv-action'
+      action.dataset.act = key
+      action.textContent = t(label)
+      action.disabled = true
+      bar.querySelector('.nl-imgv-spacer').before(action)
+    }
+  }
+
   bar.addEventListener('click', (e) => {
     const b = e.target.closest('[data-act]')
     if (!b || !cur) return
@@ -51,6 +67,7 @@ function ensureOverlay() {
     else if (act === 'out') setZoom(cur.zoom / 1.25)
     else if (act === 'reset') setZoom(1)
     else if (act === 'actual') zoomToActual()
+    else if (imageActions && (act === 'save' || act === 'copy')) imageActions(img, cur.source)[act]()
   })
 
   // 点空白（舞台本身，非图片）关闭
@@ -139,16 +156,18 @@ function setHint(text, icon) {
 }
 
 /** 铺好浮层、起一个竞态令牌；title 只作标题栏文字（库内路径或外链原样） */
-function begin(title) {
+function begin(title, source = title) {
   ensureOverlay()
   const my = ++seq
   const img = overlay.querySelector('.nl-imgv-img')
   const titleEl = overlay.querySelector('.nl-imgv-title')
   titleEl.textContent = title || ''
+  img.__view = my
   img.removeAttribute('src')
   img.style.width = ''
   img.style.height = ''
-  cur = { rel: title, zoom: 1, fitW: 0, natW: 0, natH: 0 }
+  cur = { rel: title, source, zoom: 1, fitW: 0, natW: 0, natH: 0 }
+  for (const b of overlay.querySelectorAll('.nl-imgv-action')) b.disabled = true
   overlay.classList.remove('hidden')
   setHint(t('common.loading'))
 
@@ -160,6 +179,9 @@ function begin(title) {
     computeFit()
     applySize()
     setHint('')
+    if (img.src.startsWith('data:image/')) {
+      for (const b of overlay.querySelectorAll('.nl-imgv-action')) b.disabled = false
+    }
   }
   img.onerror = () => {
     if (my !== seq) return
@@ -189,14 +211,19 @@ export function openImage(rel, ctx) {
 }
 
 /** 打开一张已经能直接加载的图（data: URI / 外链），不再回库读字节 */
-export function openImageSource(src, title) {
+export function openImageSource(src, title, source = src) {
   if (!src) return
-  begin(title).img.src = src
+  begin(title, source).img.src = src
 }
 
 /** 关闭查看器（若未打开则无操作） */
 export function closeImage() {
   seq++ // 让任何在途的异步回调作废
   cur = null
-  if (overlay) overlay.classList.add('hidden')
+  if (overlay) {
+    overlay.classList.add('hidden')
+    const img = overlay.querySelector('.nl-imgv-img')
+    img.__view = null
+    img.removeAttribute('src')
+  }
 }

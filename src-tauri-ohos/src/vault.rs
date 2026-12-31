@@ -12,14 +12,33 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+#[path = "clip_write.rs"]
+pub mod clip_write;
 #[path = "conditional.rs"]
 mod conditional;
 #[path = "drafts.rs"]
 mod drafts;
+#[path = "export.rs"]
+pub mod export;
 #[path = "files.rs"]
 mod files;
 #[path = "git.rs"]
 mod git;
+#[path = "images.rs"]
+pub mod images;
+#[cfg(any(target_env = "ohos", test))]
+pub use git::{
+    remote::{Credentials, Plan},
+    transport::{Exchange, Rpc},
+};
+#[path = "plugins.rs"]
+mod plugins;
+#[cfg(any(target_env = "ohos", test))]
+#[path = "qd_inputs.rs"]
+pub mod qd_inputs;
+#[cfg(any(target_env = "ohos", test))]
+#[path = "qd_packages.rs"]
+pub mod qd_packages;
 #[cfg(target_env = "ohos")]
 pub use conditional::Mode;
 pub use conditional::{NoteResult, NoteWrite};
@@ -58,6 +77,10 @@ fn check_name(name: &str) -> bool {
 
 fn is_markdown(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".md") || name.to_ascii_lowercase().ends_with(".markdown")
+}
+
+pub fn is_canvas_path(rel: &str) -> bool {
+    files::kind(rel) == Ok("canvas")
 }
 
 pub fn validate(rel: &str) -> Result<()> {
@@ -292,6 +315,13 @@ impl Vault {
 
     pub fn is_scratch(&self) -> bool {
         self.session.vault_id == "scratch"
+    }
+
+    pub fn check_reconnect(&self, uri: Option<&str>, name: Option<&str>) -> Result<()> {
+        if self.is_scratch() || Some(self.uri.as_str()) != uri || Some(self.name.as_str()) != name {
+            return Err("wrong_vault");
+        }
+        Ok(())
     }
 
     pub fn open(uri: String, name: String, path: &Path, generation: u64) -> Result<Self> {

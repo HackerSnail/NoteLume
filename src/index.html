@@ -143,9 +143,9 @@
             </div>
             <div class="search-box">
               <svg class="nl-ico"><use href="#i-search" /></svg>
-              <input id="search-input" class="search-input" type="search" data-i18n-placeholder="ui.searchPh" placeholder="标题 / 正文 / #标签" autocomplete="off" />
+              <input id="search-input" class="search-input" type="search" role="combobox" aria-autocomplete="list" aria-controls="search-results" aria-expanded="false" data-i18n-placeholder="ui.searchPh" placeholder="标题 / 正文 / #标签" autocomplete="off" />
             </div>
-            <div id="search-results" class="search-results"></div>
+            <div id="search-results" class="search-results" role="listbox"></div>
             <div id="filetree" class="filetree"></div>
             <nav id="outline" class="outline hidden"></nav>
           </section>

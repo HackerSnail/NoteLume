@@ -55,6 +55,7 @@ pub struct Evaluator {
     depth: usize,
     /// 文档所在目录（qd_eval 传入）：Data 模块文件类函数相对它解析；None = 无落盘文档，IO 函数诊断降级
     pub doc_dir: Option<std::path::PathBuf>,
+    pub source: Option<Box<dyn super::io::FileSource>>,
     /// 当前语言（doclang 设置；.localize 查表用它），默认 en
     pub locale: String,
     /// 本地化表：表名 → [(语言 tag, [(键, 值)])]。localization 模块注册，std 内置表启动即有
@@ -94,6 +95,7 @@ impl Evaluator {
             diagnostics: Vec::new(),
             depth: 0,
             doc_dir,
+            source: None,
             locale: "en".to_string(),
             loc_tables: HashMap::new(),
             bibs: Vec::new(),
@@ -794,6 +796,10 @@ pub fn eval_document_with(
     let mut ev = Evaluator::new(builtins, doc_dir);
     ev.libs_dir = libs_dir;
     ev.packages_dir = packages_dir;
+    eval_configured(blocks, ev)
+}
+
+pub fn eval_configured(blocks: &[Block], mut ev: Evaluator) -> (String, Vec<Diagnostic>) {
     super::localization::install_std(&mut ev);
     let mut out = ev.run_document(blocks);
     super::bibliography::resolve_citations(&mut ev, &mut out);

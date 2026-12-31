@@ -15,6 +15,16 @@ use tauri::Manager;
 #[derive(Default)]
 pub(crate) struct DraftLeases(Mutex<HashMap<String, (String, File)>>);
 
+fn validate_draft_path(rel: &str) -> Result<(), String> {
+    // Only the Harmony recovery UI can make exclusive copies of canvas drafts.
+    // Keep the shared Markdown storage and history validators unchanged.
+    #[cfg(target_env = "ohos")]
+    if crate::vault::is_canvas_path(rel) {
+        return Ok(());
+    }
+    validate_rel(rel)
+}
+
 // 操作随草稿一并替换，进程异常退出后可按目标摘要判断写入到了哪一步。
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +116,7 @@ impl DraftLeases {
     }
 
     fn write(&self, dir: &Path, owner: &str, mut draft: Draft) -> Result<i64, String> {
-        validate_rel(&draft.path)?;
+        validate_draft_path(&draft.path)?;
         if !Path::new(&draft.vault_root).is_absolute() {
             return Err(ui_msg!("badFilePath"));
         }
@@ -168,7 +178,7 @@ fn read_record(path: &Path, id: &str) -> Result<(Draft, String), String> {
     if draft.id != id || !Path::new(&draft.vault_root).is_absolute() {
         return Err(ui_msg!("badFilePath"));
     }
-    validate_rel(&draft.path)?;
+    validate_draft_path(&draft.path)?;
     Ok((draft, digest(&bytes)))
 }
 

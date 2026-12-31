@@ -36,6 +36,14 @@ export function createMenuBar(opts) {
   const openSubs = new Set() // 插入顺序即层级顺序，最后一个是最深层
 
   const groupLabel = (g) => (g.id === 'app' ? opts.helpLabel() : g.text)
+  // 触摸点按也会产生兼容鼠标事件。仅让真实鼠标悬停，触摸和笔交给 click，
+  // 否则同一次触摸会先展开子层，紧接着又把它收起。
+  function hover(el, phase, action) {
+    if (!opts.touchAware) return el.addEventListener('mouse' + phase, action)
+    el.addEventListener('pointer' + phase, event => {
+      if (event.pointerType === 'mouse' && !opts.compact?.()) action()
+    })
+  }
 
   function render() {
     mount.innerHTML = ''
@@ -60,17 +68,23 @@ export function createMenuBar(opts) {
         else open(b)
       })
       // 已展开时悬停即切换（原生菜单条行为）；收起状态下悬停不自动弹
-      b.addEventListener('mouseenter', () => { if (root && rootBtn !== b) open(b) })
+      hover(b, 'enter', () => { if (root && rootBtn !== b) open(b) })
       mount.appendChild(b)
     }
   }
 
   // 每次展开都重取 spec：勾选态、置灰、最近列表都是当下的
   function open(btn) {
-    const g = buildSpec().groups.find((x) => x.id === btn.dataset.group)
+    const groups = buildSpec().groups
+    const g = groups.find((x) => x.id === btn.dataset.group)
     closeAll()
     if (!g || !g.items.length) return
-    root = buildMenu(g.items)
+    const items = opts.compact?.() && g.id === 'file'
+      ? [...g.items, { type: 'sep' }, ...groups
+          .filter(group => group.id !== 'file' && group.items.length)
+          .map(group => ({ type: 'submenu', text: groupLabel(group), items: group.items }))]
+      : g.items
+    root = buildMenu(items)
     rootBtn = btn
     btn.setAttribute('aria-expanded', 'true')
     const r = btn.getBoundingClientRect()
@@ -89,12 +103,13 @@ export function createMenuBar(opts) {
     // 顶层出滚动条时子层是 body 级的固定元素，不跟着项走：一滚就收掉，避免悬在半空
     const onScroll = () => { closeAllSubs() }
     root.addEventListener('scroll', onScroll, true)
-    document.addEventListener('mousedown', onDocDown, true)
+    const down = opts.touchAware ? 'pointerdown' : 'mousedown'
+    document.addEventListener(down, onDocDown, true)
     document.addEventListener('keydown', onKey, true)
     window.addEventListener('wheel', onDismiss, true)
     window.addEventListener('resize', onDismiss)
     dismiss = [
-      () => document.removeEventListener('mousedown', onDocDown, true),
+      () => document.removeEventListener(down, onDocDown, true),
       () => document.removeEventListener('keydown', onKey, true),
       () => window.removeEventListener('wheel', onDismiss, true),
       () => window.removeEventListener('resize', onDismiss),
@@ -135,7 +150,10 @@ export function createMenuBar(opts) {
       e.preventDefault()
       e.stopPropagation()
       const sub = deepestSub()
-      if (sub) closeSub(sub)
+      if (sub) {
+        closeSub(sub)
+        sub.__nlHost?.focus({ preventScroll: true })
+      }
       else {
         const btn = rootBtn
         closeAll()
@@ -181,7 +199,7 @@ export function createMenuBar(opts) {
 
   // ← / → 在一级之间移动：菜单已展开时切到相邻分类并展开
   function stepTop(step, e) {
-    const btns = [...mount.querySelectorAll('.nl-menubar-item')]
+    const btns = [...mount.querySelectorAll('.nl-menubar-item')].filter(btn => !opts.compact?.() || btn.dataset.group === 'file')
     const i = btns.indexOf(rootBtn)
     if (i < 0 || !root) return
     e.preventDefault()
@@ -200,7 +218,13 @@ export function createMenuBar(opts) {
 
   function closeSub(sub) {
     openSubs.delete(sub)
-    if (sub.__nlHost) delete sub.__nlHost.__nlSubEl
+    for (const child of [...openSubs]) {
+      if (sub.contains(child.__nlHost)) closeSub(child)
+    }
+    if (sub.__nlHost) {
+      delete sub.__nlHost.__nlSubEl
+      sub.__nlHost.setAttribute('aria-expanded', 'false')
+    }
     if (sub.parentNode) sub.parentNode.removeChild(sub)
   }
 
@@ -221,7 +245,18 @@ export function createMenuBar(opts) {
     sub.classList.add('nl-menu-sub')
     sub.__nlHost = hostEl
     hostEl.__nlSubEl = sub
+    hostEl.setAttribute('aria-expanded', 'true')
     openSubs.add(sub)
+    if (opts.compact?.()) {
+      const back = row('‹  ' + hostEl.querySelector('.cv-menu-label').textContent, () => {
+        closeSub(sub)
+        hostEl.focus({ preventScroll: true })
+      })
+      back.classList.add('nl-menu-back')
+      sub.prepend(back)
+      place(sub, parseFloat(root.style.left), parseFloat(root.style.top))
+      return
+    }
     const hr = hostEl.getBoundingClientRect()
     document.body.appendChild(sub)
     let left = hr.right - 6
@@ -247,13 +282,16 @@ export function createMenuBar(opts) {
   }
 
   function appendInto(el, items) {
+    let pendingSeparator = false
     for (const it of items) {
+      if (it.type === 'role' && DROP_ROLES.has(it.role)) continue
       if (it.type === 'sep') {
-        el.appendChild(separator())
+        pendingSeparator = !!el.childElementCount
         continue
       }
+      if (pendingSeparator) el.appendChild(separator())
+      pendingSeparator = false
       if (it.type === 'role') {
-        if (DROP_ROLES.has(it.role)) continue
         const known = ROLE_COMMAND[it.role]
         const disabled = it.enabled === false || (roleHandler.enabled ? roleHandler.enabled(it.role) === false : false)
         el.appendChild(row(withKey(it.text, roleHandler.key(it.role)), () => {
@@ -270,8 +308,9 @@ export function createMenuBar(opts) {
         }, { arrow: true })
         host.__nlSubItems = it.items
         host.setAttribute('aria-haspopup', 'menu')
-        host.addEventListener('mouseenter', () => openSub(host, it.items))
-        host.addEventListener('mouseleave', () => {
+        host.setAttribute('aria-expanded', 'false')
+        hover(host, 'enter', () => openSub(host, it.items))
+        hover(host, 'leave', () => {
           setTimeout(() => {
             if (host.__nlSubEl && !host.__nlSubEl.contains(document.activeElement)) {
               const under = host.matches(':hover') || (host.__nlSubEl && host.__nlSubEl.matches(':hover'))

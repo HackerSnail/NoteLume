@@ -2207,6 +2207,7 @@ dependencies = [
  "chrono",
  "docx-rs",
  "git2",
+ "httparse",
  "napi-build-ohos",
  "napi-derive-ohos",
  "napi-ohos",
@@ -2219,6 +2220,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "url",
  "zip 2.6.1",
 ]
 

@@ -26,6 +26,7 @@ import { ollamaProbe, openUrl, aiModelsList } from './tauri-bridge.js'
  */
 export function createAiSettings(deps) {
   const { getAi, apply, flush, setStatus, ollamaPull, ollamaGuide, noteOllamaStatus } = deps
+  const platformAi = deps.platformAi
 
   let overlay = null
   let bodyEl = null
@@ -34,6 +35,7 @@ export function createAiSettings(deps) {
   let draft = null // 打开时拷一份；「保存」才 apply，关闭不提交
   let models = [] // 自动检测到的模型列表（aiModelsList / GET /models）
   let modelsLoading = false
+  let modelRequest = 0
   let modelsError = ''
   let modelRowEl = null // 模型行控制容器（下拉 / 手输 + 刷新钮）
   let modelInputEl = null // 模型名输入框：下拉选中后回填它
@@ -46,6 +48,7 @@ export function createAiSettings(deps) {
   let customMemory = null // 面板这一次会话里「自定义」那格的地址与模型名
   let ollamaWrapEl = null // 本机 Ollama 那一块的容器（探测与拉取进度都只重画这一块）
   let ollamaState = null // 最近一次 ollamaProbe 结果（{ state, models }）
+  let pullError = null // A later probe or provider change supersedes this attempt.
   let offPull = null // 拉取进度订阅的退订
   let egressListEl = null // 「数据流向」两行：只改文本，地址敲完不会重画整个面板
   let egressWhereEl = null
@@ -65,6 +68,7 @@ export function createAiSettings(deps) {
     const id = activePresetId(draft && draft.baseUrl)
     for (const [btnId, el] of presetBtnEls) el.classList.toggle('active', btnId === id)
   }
+  const localPreset = () => platformAi?.localModels && activePresetId(draft?.baseUrl) === 'ollama'
 
   /** 改地址时换到那一格的 Key；地址还没填合法就敲的 Key 归到新地址 */
   function syncKeyWithBaseUrl(nextUrl) {
@@ -134,7 +138,11 @@ export function createAiSettings(deps) {
 
   // —— 模型名：可手输，拉到 /models 时另起一行给一个候选下拉 ——
   async function loadModels() {
+    const request = ++modelRequest
     const url = (draft && draft.baseUrl || '').trim()
+    const requested = draft
+    const key = draft?.apiKey
+    const local = localPreset()
     if (!isHttpUrl(url)) {
       models = []
       modelsError = ''
@@ -144,20 +152,35 @@ export function createAiSettings(deps) {
     }
     modelsLoading = true
     modelsError = ''
+    if (local) pullError = null
     renderModelRow()
+    if (local) paintOllama()
     let list = []
+    let status = null
     try {
-      const r = await aiModelsList(url, draft.apiKey || '')
+      // Only the dedicated local preset can query the native Ollama API.
+      // No API key or provider endpoint accompanies the local request.
+      if (local) status = await ollamaProbe()
+      const r = local ? status.models : await aiModelsList(url, key || '')
       list = Array.isArray(r) ? r.map((x) => String(x || '').trim()).filter(Boolean) : []
       // 聚合服务的 /models 里混着向量与重排模型，按名称升序自动填第一个会填到它们身上；
       // 候选只留对话模型（全表都是非对话模型时保留原样，不给空候选）
       list = chatModelsOnly([...new Set(list)].sort((a, b) => a.localeCompare(b)))
     } catch (e) {
+      if (request !== modelRequest || requested !== draft || url !== draft.baseUrl.trim() || key !== draft.apiKey) return
       modelsError = (e && e.message) || String(e)
     }
+    if (request !== modelRequest || requested !== draft || url !== draft.baseUrl.trim() || key !== draft.apiKey) return
     modelsLoading = false
+    if (local) {
+      ollamaState = status
+      noteOllamaStatus?.(status || { state: 'stopped', models: [] })
+      const suggested = AI_PRESETS.find(p => p.id === 'ollama')?.model
+      if (list.length && draft.model === suggested && !list.includes(draft.model)) draft.model = list[0]
+      paintOllama()
+    }
     // 草稿里的模型不在列表（手动留的旧值 / 预设默认值）时也算一个候选，别从候选里消失
-    if (draft.model && !list.includes(draft.model)) list.unshift(draft.model)
+    if (!local && draft.model && !list.includes(draft.model)) list.unshift(draft.model)
     // 有列表而草稿为空：填第一个，省一次输入
     if (!draft.model && list.length) draft.model = list[0]
     models = list
@@ -210,7 +233,7 @@ export function createAiSettings(deps) {
     const hint = !modelsLoading && !modelsError && isNonChatModel(draft.model) ? t('ai.set.modelNonChat') : ''
     modelStatusEl.textContent = modelsLoading
       ? t('ai.set.modelsLoading')
-      : (modelsError ? t('ai.set.modelFail') : hint)
+      : (modelsError ? (platformAi ? modelsError : t('ai.set.modelFail')) : hint)
     modelStatusEl.classList.toggle('err', !modelsLoading && (!!modelsError || !!hint))
     modelStatusEl.classList.toggle('hidden', !modelStatusEl.textContent)
   }
@@ -247,6 +270,7 @@ export function createAiSettings(deps) {
     setIcon(btn, 'reload')
     btn.title = t('ai.set.modelRefresh')
     btn.setAttribute('aria-label', t('ai.set.modelRefresh'))
+    if (platformAi) btn.disabled = modelsLoading
     btn.addEventListener('click', () => loadModels())
     modelRowEl.appendChild(btn)
 
@@ -263,7 +287,9 @@ export function createAiSettings(deps) {
     if (!ollamaWrapEl) return
     ollamaWrapEl.innerHTML = ''
     const flow = ollamaFlowFor(ollamaState)
-    const cur = ollamaPull ? ollamaPull.current() : null
+    const task = ollamaPull?.current()
+    const cur = !platformAi || task?.state === 'pulling' ? task : pullError
+    if (platformAi && !localPreset() && cur?.state !== 'pulling') return
     const head = document.createElement('div')
     head.className = 'nl-ap-row'
     const label = document.createElement('span')
@@ -281,20 +307,44 @@ export function createAiSettings(deps) {
     }
     // 拉取中只给「取消」（同一个模型同时间只能拉一份，重复点没意义）
     if (cur && cur.state === 'pulling' && ollamaPull) add('common.cancel', () => ollamaPull.stop())
-    else if (flow.kind === 'pull' && ollamaPull) add('ollama.pullBtn', () => ollamaPull.start(flow.model))
+    else if (flow.kind === 'pull' && ollamaPull && !modelsLoading) add('ollama.pullBtn', async () => {
+      if (platformAi) {
+        const original = draft, previous = ollamaState
+        if (!await platformAi.confirmPull(flow.model) || original !== draft || !localPreset() ||
+            previous !== ollamaState || modelsLoading) return
+      }
+      await ollamaPull.start(flow.model)
+    })
+    else if (platformAi) {
+      if (!modelsLoading) add('ollama.retryBtn', loadModels)
+    }
     else if (flow.kind === 'install') add('ollama.installBtn', () => openUrl('https://ollama.com/download').catch(() => {}))
     else if (flow.kind === 'start') add('ollama.retryBtn', () => probeOllama())
     head.append(label, btns)
     ollamaWrapEl.appendChild(head)
     const line = document.createElement('div')
     line.className = 'nl-ap-hint'
-    line.textContent = ollamaStatusText(flow, cur)
+    line.textContent = platformAi && !cur && (modelsLoading || !ollamaState)
+      ? (modelsLoading ? t('ai.set.modelsLoading') : modelsError || platformAi.localHint()) : ollamaStatusText(flow, cur)
+    if (platformAi) {
+      ollamaWrapEl.className = 'oh-local-models'
+      line.setAttribute('role', 'status')
+    }
     ollamaWrapEl.appendChild(line)
+    if (platformAi && cur?.state === 'pulling') {
+      const progress = document.createElement('progress')
+      progress.max = 100
+      if (cur.pct) progress.value = cur.pct
+      progress.setAttribute('aria-label', t('ollama.pullBtn') + ' · ' + cur.model)
+      ollamaWrapEl.appendChild(progress)
+    }
   }
 
   function ollamaStatusText(flow, cur) {
     if (cur && cur.state === 'pulling') {
-      return t('ollama.pullProgress', { model: cur.model, status: cur.status || '', pct: cur.pct ? cur.pct + '%' : '' })
+      const status = cur.status?.trim() || ''
+      const pct = cur.pct ? (status ? ' ' : '') + cur.pct + '%' : ''
+      return t('ollama.pullProgress', { model: cur.model, status, pct })
     }
     if (cur && cur.state === 'done') return t('ollama.pullDone', { model: cur.model })
     if (cur && cur.state === 'error') {
@@ -334,6 +384,10 @@ export function createAiSettings(deps) {
 
 
   function render() {
+    modelRequest++
+    modelsLoading = false
+    models = []
+    modelsError = ''
     bodyEl.innerHTML = ''
     section('ai.set.section')
 
@@ -351,6 +405,7 @@ export function createAiSettings(deps) {
     presetBtnEls = []
 
     for (const p of AI_PRESETS) {
+      if (platformAi && p.id === 'ollama' && !platformAi.localModels) continue
       const b = document.createElement('button')
       b.type = 'button'
       b.className = 'nl-ks-btn'
@@ -358,7 +413,7 @@ export function createAiSettings(deps) {
       b.addEventListener('click', async () => {
         // 选 Ollama 预设且此前拒过引导：再走一遍四档引导（没装 / 没起 / 零模型各走各的），
         // 探测仍不可达就不把地址填进去——填了也是个连不上的配置
-        if (p.id === 'ollama' && localStorage.getItem('nl-ollama-skip') === '1') {
+        if (!platformAi && p.id === 'ollama' && localStorage.getItem('nl-ollama-skip') === '1') {
           localStorage.removeItem('nl-ollama-skip')
           let st = null
           try { st = await ollamaProbe() } catch { st = null }
@@ -406,14 +461,51 @@ export function createAiSettings(deps) {
     // 本机 Ollama 那一块：先按上一次探测结果画出来，再异步重探一次补上
     ollamaWrapEl = document.createElement('div')
     bodyEl.appendChild(ollamaWrapEl)
-    paintOllama()
-    probeOllama()
+    if (!platformAi) {
+      paintOllama()
+      probeOllama()
+    } else if (platformAi.localModels) {
+      ollamaState = null
+      pullError = null
+      paintOllama()
+    }
 
-    baseUrlInputEl = textRow('ai.set.baseUrl', draft.baseUrl, (v) => { syncKeyWithBaseUrl(v); syncPresetActive(); models = []; modelsError = ''; loadModels(); paintEgress() }, {
+    const refreshChoices = () => {
+      modelRequest++
+      models = []
+      modelsError = ''
+      modelsLoading = false
+      if (platformAi) {
+        renderModelRow()
+        if (platformAi.localModels) { ollamaState = null; pullError = null; paintOllama() }
+      } else loadModels()
+    }
+    baseUrlInputEl = textRow('ai.set.baseUrl', draft.baseUrl, (v) => {
+      syncKeyWithBaseUrl(v); syncPresetActive(); refreshChoices(); paintEgress()
+      platformAi?.controls(bodyEl, draft)
+    }, {
       placeholder: 'https://api.deepseek.com/v1',
     })
-    apiKeyInputEl = textRow('ai.set.apiKey', draft.apiKey, (v) => { setApiKey(v); models = []; modelsError = ''; loadModels() }, { password: true })
-    hint('ai.set.keyHint')
+    apiKeyInputEl = textRow('ai.set.apiKey', draft.apiKey, (v) => {
+      setApiKey(v)
+      refreshChoices()
+      platformAi?.controls(bodyEl, draft)
+    }, { password: true })
+    if (platformAi) {
+      const clear = document.createElement('button')
+      clear.type = 'button'
+      clear.className = 'nl-ks-btn oh-clear-key'
+      clear.textContent = platformAi.clearLabel()
+      clear.addEventListener('click', () => {
+        apiKeyInputEl.value = ''
+        setApiKey('')
+        refreshChoices()
+        platformAi.controls(bodyEl, draft)
+      })
+      apiKeyInputEl.parentElement.append(clear)
+      hint('ai.set.keyHint').textContent = platformAi.keyHint()
+      apiKeyInputEl.onfocus = () => { if (draft.apiKey.startsWith('nlkey:')) apiKeyInputEl.select() }
+    } else hint('ai.set.keyHint')
 
     // 模型名：输入框可直接敲，下面一行是候选下拉。外层 wrap 纵放：控制行 + 下拉行 + 状态行。
     const modelWrap = document.createElement('div')
@@ -429,8 +521,9 @@ export function createAiSettings(deps) {
     modelWrap.appendChild(modelStatusEl)
     bodyEl.appendChild(modelWrap)
     renderModelRow()
-    hint('ai.set.hint')
-    loadModels() // 打开时若已有合法地址，自动拉一次模型列表
+    if (platformAi) platformAi.controls(bodyEl, draft)
+    else hint('ai.set.hint')
+    if (!platformAi) loadModels() // 鸿蒙上仅在用户点刷新时请求模型列表
 
     // 上下文窗口（token）：圆环分母。留空 = 用保守参考值 32K；本地小窗口模型（Ollama 常见
     // 2048/4096）填上后，圆环会在超限前转热报警，不再谎报余量。
@@ -441,10 +534,12 @@ export function createAiSettings(deps) {
 
     // 语音识别模型：AI 面板麦克风按钮走服务商 ASR 时用的 model 参数（/audio/transcriptions）。
     // 留空 = 不走服务商，语音输入回落系统原生识别（Windows）；填了才需要服务商支持音频接口。
-    textRow('ai.set.asrModel', draft.asrModel, (v) => { draft.asrModel = v }, {
-      placeholder: 'FunAudioLLM/SenseVoiceSmall',
-    })
-    hint('ai.set.asrModelHint')
+    if (!platformAi) {
+      textRow('ai.set.asrModel', draft.asrModel, (v) => { draft.asrModel = v }, {
+        placeholder: 'FunAudioLLM/SenseVoiceSmall',
+      })
+      hint('ai.set.asrModelHint')
+    }
 
     // 工具调用能力档位：Agent 模式要不要给这个模型发 tools。自动档只在本机 Ollama 报出
     // capabilities 时才下结论，远程服务一律按现状发；猜错了用户能在这里强制改回来
@@ -466,6 +561,10 @@ export function createAiSettings(deps) {
     capSel.addEventListener('change', () => { draft.toolsCap = capSel.value })
     capRow.append(capLabel, capSel)
     bodyEl.appendChild(capRow)
+    if (platformAi) {
+      hint('ai.set.toolsCapHint').textContent = platformAi.toolsHint()
+      return
+    }
     hint('ai.set.toolsCapHint')
 
     // 数据流向：列全每次请求会带出去的内容，再按地址是不是回环给一句结论
@@ -531,8 +630,21 @@ export function createAiSettings(deps) {
       setStatus(msg)
       return
     }
-    apply(cfg)
-    if (flush && (await flush()) === false) {
+    if (platformAi) {
+      if (overlay.inert) return
+      overlay.inert = true
+      try {
+        draft = await platformAi.save(cfg, bodyEl, getAi(), apply)
+        apiKeyInputEl.value = draft.apiKey
+        modelsLoading = false
+        renderModelRow()
+        platformAi.controls(bodyEl, draft)
+      } catch (err) {
+        showStatus(err.message, true)
+        return
+      } finally { overlay.inert = false }
+    } else apply(cfg)
+    if (!platformAi && flush && (await flush()) === false) {
       showStatus(t('settings.writeFailed'), true)
       return
     }
@@ -542,6 +654,7 @@ export function createAiSettings(deps) {
 
   function onEsc(e) {
     if (e.key === 'Escape') {
+      if (platformAi && document.querySelector('dialog[open]')) return
       e.preventDefault()
       e.stopPropagation()
       close()
@@ -552,6 +665,7 @@ export function createAiSettings(deps) {
     if (!overlay) buildDom()
     if (overlay.parentNode) return
     draft = normalizeAiConfig(getAi())
+    showStatus('')
     customMemory = null // 每次打开都从设置重读，会话内的暂存不跨面板留
 
     document.body.appendChild(overlay)
@@ -560,12 +674,16 @@ export function createAiSettings(deps) {
       if (overlay.parentNode) render()
     })
     // 拉取进度：面板开着就重画那一块；拉完顺手重拉模型列表，新模型直接可选
-    if (ollamaPull && !offPull) {
+    if ((!platformAi || platformAi.localModels) && ollamaPull && !offPull) {
       offPull = ollamaPull.subscribe(() => {
-        paintOllama()
         const c = ollamaPull.current()
+        if (platformAi) pullError = c?.state === 'error' && localPreset() ? c : null
+        paintOllama()
         // 拉完重拉模型列表与新模型的能力表，Agent 门控下一轮就能认出它支持不支持 tools
-        if (c && c.state === 'done') { loadModels(); probeOllama() }
+        if (c && c.state === 'done') {
+          if (!platformAi) { loadModels(); probeOllama() }
+          else if (localPreset()) loadModels()
+        }
       })
     }
 
@@ -573,6 +691,8 @@ export function createAiSettings(deps) {
   }
 
   function close() {
+    if (platformAi && overlay?.inert) return
+    modelRequest++
     document.removeEventListener('keydown', onEsc, true)
     if (offLocale) {
       offLocale()
@@ -585,6 +705,10 @@ export function createAiSettings(deps) {
     }
 
     if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay)
+    if (platformAi) {
+      if (apiKeyInputEl) apiKeyInputEl.value = ''
+      draft = null
+    }
   }
 
   return { open, close }

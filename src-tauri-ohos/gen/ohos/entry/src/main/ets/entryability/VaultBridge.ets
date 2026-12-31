@@ -1,9 +1,15 @@
-import { common } from '@kit.AbilityKit'
+import { common, Want } from '@kit.AbilityKit'
 import { deviceInfo } from '@kit.BasicServicesKit'
 import { fileIo, fileShare, fileUri, picker } from '@kit.CoreFileKit'
 import * as native from 'libnotelume_ohos.so'
 import { DocumentBridge, DocumentOptions } from './DocumentBridge'
 import { storeUpdate } from './StoreUpdate'
+import { AiBridge, AiCommand } from './AiBridge'
+import { QdRegistry } from './QdRegistry'
+import { GitBridge, GitRequest } from './GitBridge'
+import { ImageBridge } from './ImageBridge'
+import { clipboardBridge, ClipboardOptions } from './ClipboardBridge'
+import { WindowBridge, WindowRequest } from './WindowBridge'
 
 interface Request {
   id: number
@@ -57,16 +63,44 @@ async function localDirectory(uri: string): Promise<Reply> {
 
 // Only the Rust plugin calls this object. The WebView receives an opaque vault ID.
 export class VaultBridge {
+  readonly windows: WindowBridge
+  private ai: AiBridge = new AiBridge()
+  private registry: QdRegistry = new QdRegistry()
+  private git: GitBridge = new GitBridge()
+  private images: ImageBridge = new ImageBridge()
   private closed: boolean = false
   private context: common.UIAbilityContext
   private documents: DocumentBridge
   constructor(context: common.UIAbilityContext) {
     this.context = context
+    this.windows = new WindowBridge(context)
     this.documents = new DocumentBridge(context)
   }
 
   close(): void {
     this.closed = true
+    this.windows.detach()
+    clipboardBridge.detach()
+    this.documents.close()
+    this.registry.cancel()
+    this.git.cancel()
+    this.images.cancel()
+    this.ai.stopAll()
+  }
+
+  enqueueDocument(want: Want): boolean {
+    if (this.closed) return false
+    if (want.action === 'ohos.want.action.sendData') return this.documents.enqueueShare(want)
+    return want.action === 'ohos.want.action.viewData' &&
+      !!want.uri && this.documents.enqueue(want.uri)
+  }
+
+  setBackground(background: boolean): void {
+    clipboardBridge.setBackground(background)
+    this.ai.setBackground(background)
+    this.registry.setBackground(background)
+    this.git.setBackground(background)
+    this.images.setBackground(background)
   }
 
   async dispatch(input: string): Promise<void> {
@@ -75,10 +109,37 @@ export class VaultBridge {
     let result: Reply = { status: 'unsupported' }
     try {
       if (request.plugin === 'vault') {
-        if (request.command === 'checkUpdate' || request.command === 'showUpdate') {
+        if (request.command === 'window') {
+          const reply = await this.windows.run(JSON.parse(request.payload) as WindowRequest)
+          result = { status: reply.status, value: reply.value }
+        } else if (request.command === 'copyText' || request.command === 'requestPaste') {
+          const reply = await clipboardBridge.run(request.command, JSON.parse(request.payload) as ClipboardOptions)
+          result = { status: reply.status, value: reply.value }
+        } else if (request.command === 'qdFetch') {
+          const input = JSON.parse(request.payload) as DocumentOptions
+          const reply = await this.registry.fetch(input.url || '')
+          result = { status: reply.status, value: reply.value }
+        } else if (request.command === 'imageFetch' || request.command === 'imageCopy') {
+          const data = JSON.parse(request.payload) as DocumentOptions
+          const reply = request.command === 'imageFetch' ?
+            await this.images.fetch(data.url || '') : await this.images.copy(data.data || '')
+          result = { status: reply.status, value: reply.value }
+        } else if (request.command.startsWith('git')) {
+          const reply = await this.git.run(request.command, JSON.parse(request.payload) as GitRequest)
+          result = { status: reply.status, value: reply.value }
+        } else if (request.command.startsWith('ai')) {
+          if (request.command === 'aiStopAll') {
+            this.registry.cancel()
+            this.git.cancel()
+            this.images.cancel()
+          }
+          const reply = await this.ai.run(request.command, JSON.parse(request.payload) as AiCommand)
+          result = { status: reply.status, value: reply.value }
+        } else if (request.command === 'checkUpdate' || request.command === 'showUpdate') {
           const update = await storeUpdate(this.context, request.command)
           result = { status: update.status, value: update.value }
-        } else if (['url', 'save', 'export', 'pickNote', 'pickDocx'].includes(request.command)) {
+        } else if (['url', 'save', 'export', 'saveImage', 'saveBundle', 'savePdf', 'pickNote', 'pickNearby',
+          'pickDocx', 'pickSkill', 'pickShot', 'pickImages', 'takeDocument'].includes(request.command)) {
           const doc = await this.documents.run(request.command, JSON.parse(request.payload) as DocumentOptions)
           result = { status: doc.status, value: doc.value }
         } else {

@@ -9,6 +9,7 @@ export function promptDialog({
   placeholder = '',
   confirmLabel = t('common.confirm'),
   cancelLabel = t('common.cancel'),
+  dismissOn = [],
 } = {}) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div')
@@ -42,10 +43,12 @@ export function promptDialog({
     document.body.appendChild(overlay)
 
     let done = false
+    const dismiss = () => close(null)
     const close = (val) => {
       if (done) return
       done = true
       document.removeEventListener('keydown', onKey, true)
+      for (const event of dismissOn) window.removeEventListener(event, dismiss)
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay)
       resolve(val)
     }
@@ -59,6 +62,7 @@ export function promptDialog({
       close(v)
     }
     function onKey(e) {
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Enter') {
         e.preventDefault()
         submit()
@@ -74,8 +78,10 @@ export function promptDialog({
       if (e.target === overlay) close(null)
     })
     document.addEventListener('keydown', onKey, true)
+    for (const event of dismissOn) window.addEventListener(event, dismiss)
 
     setTimeout(() => {
+      if (done) return
       input.focus()
       // 重命名时预选文件名主干、保留扩展名（点前不选）
       const dot = defaultValue.lastIndexOf('.')

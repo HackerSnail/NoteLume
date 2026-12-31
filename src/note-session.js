@@ -52,10 +52,17 @@ export function createNoteSession({
 
   function capture() {
     const version = editor.getVersion()
+    // Markdown 编辑器已保留末行，包括在源码里删掉换行后切回所见即所得的情况。
+    // 其他编辑器沿用原来的编码规则。未编辑的快照不做任何格式转换。
+    let content = savedText
+    if (version !== savedVersion) {
+      content = editor.getSaveMarkdown
+        ? encodeNote(editor.getSaveMarkdown(), note.format, true)
+        : encodeNote(editor.getMarkdown(), note.format, editor.isSourceMode?.())
+    }
     return {
       note, root: note.root, rel: note.rel, version,
-      content: version === savedVersion ? savedText
-        : encodeNote(editor.getMarkdown(), note.format, editor.isSourceMode?.()),
+      content,
     }
   }
 

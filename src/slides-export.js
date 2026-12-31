@@ -102,13 +102,13 @@ function slidesCss() {
 }
 
 // 单篇 md → <section> 串（正文渲染 + notes 摘取，单篇与整库两条产物共用）
-function renderDocSections(md) {
+function renderDocSections(md, context) {
   const { title, slides } = splitSlides(md)
   const sections = slides.map(s => {
     const notes = s.notes
-      ? `<aside class="notes">${renderSite(s.notes, {})}</aside>`
+      ? `<aside class="notes">${renderSite(s.notes, context)}</aside>`
       : ''
-    return `<section>${renderSite(s.body, {})}${notes}</section>`
+    return `<section>${renderSite(s.body, context)}${notes}</section>`
   }).join('\n')
   return { title, sections }
 }
@@ -149,7 +149,7 @@ ${initScript}
  *  title 回退顺序：入参 → md 首个 H1 → 'Slides'。
  */
 export function buildSlidesHtml(md, opts = {}) {
-  const { title: autoTitle, sections } = renderDocSections(md)
+  const { title: autoTitle, sections } = renderDocSections(md, opts.context)
   const title = opts.title || autoTitle || 'Slides'
   return slidesShell(title, sections, opts)
 }
@@ -165,7 +165,7 @@ export function buildSlidesHtml(md, opts = {}) {
 export function buildVaultSlidesHtml(docs, opts = {}) {
   const chapters = []
   for (const d of docs) {
-    const { sections } = renderDocSections(d.md || '')
+    const { sections } = renderDocSections(d.md || '', d.context)
     if (sections.trim() === '') continue
     chapters.push(`<section>\n${sections}\n</section>`)
   }

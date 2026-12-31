@@ -149,6 +149,7 @@ export function buildMacMenuSpec(ctx = {}) {
       'app.appearance',
       'app.clipSettings',
       'app.qdToggleEval',
+      'app.qdVaultFiles',
       'app.qdInstallPackage',
       submenu('language', t('menu.language'), 'languages'),
       'sep',
@@ -165,6 +166,7 @@ export function buildMacMenuSpec(ctx = {}) {
     group('file', t('menu.group.file'), [
       'app.newFile',
       'app.newCanvas',
+      'app.clipNew',
       'app.openFile',
       'app.openFolder',
       submenu('recent', t('menu.recentMac'), 'recents', ['app.clearRecents']),

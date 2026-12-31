@@ -4,6 +4,8 @@ target/
 dist/
 gen/schemas/
 gen/kaihong/
+gen/kaihong-preview/
+gen/ci/
 # DevEco writes per-user signing paths and passwords here. Created from tools/ on setup.
 gen/ohos/build-profile.json5
 gen/ohos/assets/

@@ -12,6 +12,11 @@
 import { setIcon } from './icons.js'
 import { t } from './i18n.js'
 
+const HISTORY = [
+  { cmd: 'editor.undo', icon: 'undo', history: 'undo' },
+  { cmd: 'editor.redo', icon: 'redo', history: 'redo' },
+]
+
 const ITEMS = [
   { cmd: 'editor.bold', mark: 'strong', glyph: 'B', cls: 'nl-fmt-glyph-b' },
   { cmd: 'editor.italic', mark: 'em', glyph: 'I', cls: 'nl-fmt-glyph-i' },
@@ -28,18 +33,20 @@ const ITEMS = [
  * @param {(cmd:string) => void} deps.runCommand 执行一条编辑器命令
  * @param {() => void} deps.pickImages 插入图片
  * @param {(id:string) => string|null} [deps.bindingFor] 命令当前键位串（进标题提示）
- * @returns {{el:HTMLElement, sync:(active:Set<string>, visible:boolean) => void}}
+ * @param {boolean} [deps.touchHistory] 窄窗口额外显示撤销 / 重做
+ * @returns {{el:HTMLElement, sync:(active:Set<string>, visible:boolean, state?:object) => void}}
  */
-export function createFormatBar({ paneEl, runCommand, pickImages, bindingFor }) {
+export function createFormatBar({ paneEl, runCommand, pickImages, bindingFor, touchHistory = false }) {
   const bar = document.createElement('div')
   bar.className = 'nl-fmt-bar hidden'
-  const btns = ITEMS.map((item) => {
+  const btns = (touchHistory ? [...HISTORY, ...ITEMS] : ITEMS).map((item) => {
     const b = document.createElement('button')
     b.type = 'button'
     b.className = 'nl-fmt-btn' + (item.cls ? ' ' + item.cls : '')
     if (item.glyph) b.textContent = item.glyph
     else setIcon(b, item.icon)
     b.dataset.mark = item.mark || ''
+    if (item.history) b.dataset.history = item.history
     b.addEventListener('mousedown', (e) => e.preventDefault())
     b.addEventListener('click', () => {
       if (item.cmd) runCommand(item.cmd)
@@ -54,14 +61,23 @@ export function createFormatBar({ paneEl, runCommand, pickImages, bindingFor }) 
   paneEl.insertBefore(bar, strip ? strip.nextSibling : paneEl.firstChild)
   return {
     el: bar,
-    sync(active, visible) {
+    sync(active, visible, { source = false, history } = {}) {
       bar.classList.toggle('hidden', !visible)
       if (!visible) return
+      bar.classList.toggle('nl-fmt-source', source)
       for (const { item, el } of btns) {
-        el.classList.toggle('active', !!item.mark && active.has(item.mark))
+        if (item.history) el.disabled = !history?.[item.history]
+        if (item.mark) {
+          const pressed = active.has(item.mark)
+          el.classList.toggle('active', pressed)
+          el.setAttribute('aria-pressed', String(pressed))
+          el.disabled = source
+        }
         const key = item.titleKey || 'cmd.' + item.cmd
         const bind = bindingFor && bindingFor(item.bindId || item.cmd)
-        el.title = bind ? `${t(key)} (${bind})` : t(key)
+        const label = t(key)
+        el.setAttribute('aria-label', label)
+        el.title = bind ? `${label} (${bind})` : label
       }
     },
   }

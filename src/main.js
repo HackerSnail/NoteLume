@@ -2,7 +2,7 @@
 // P1 追加：Rust 索引触发与轮询、双向链接面板、全局搜索、悬浮预览（在 editor-view 里挂）、
 // 自动保存 + 库内备份、HTML 导出、打印。
 import { selectAllStaged } from './select-all.js'
-import { platform } from './platform.js'
+import { platform, writeClipboardText } from './platform.js'
 import { normalizeAiMath } from './ai-markdown.js'
 import { createEditor, editorCommandDefs } from './editor-view.js'
 import { createFindBar } from './find-in-doc.js'
@@ -76,6 +76,7 @@ import {
 import { exportSite, resolveImageRel, collectImages, injectToc } from './site-export.js'
 import { exportPlainMd } from './plain-export.js'
 import { QD_SNIPPETS, insertSnippet, setQdNotice } from './qd/snippets.js'
+import { refreshQdCache } from './qd/editor.js'
 import { anchorSlug } from './heading-anchor.js'
 import { getFeatures, setFeature, normalizeFeatures } from './feature-flags.js'
 import { buildSlidesHtml, buildVaultSlidesHtml } from './slides-export.js'
@@ -116,7 +117,7 @@ import { withSaveLock } from './save-guard.js'
 import { reviewWorkspace } from './update-review.js'
 import { createNoteSession, noteText } from './note-session.js'
 import { reviewAndSave } from './note-workflow.js'
-import { copyName, recoverNotes, saveNoteCopy, splitAbs } from './note-dialogs.js'
+import { copyName, recoverNotes, reviewNote, saveNoteCopy, splitAbs } from './note-dialogs.js'
 import './note-dialogs.css'
 import { canEditPane, isReadOnlyTarget } from './edit-state.js'
 import { splitSourceTab } from './split-source.js'
@@ -124,11 +125,12 @@ import { splitSourceTab } from './split-source.js'
 import { detectIsMac, eventToBinding, resolveBinding, effectiveBindings, defaultKeyFor, formatBinding, toAccelerator } from './keymap.js'
 import { buildMacMenuSpec } from './app-menu.js'
 import { createMenuBar } from './menu-bar.js'
-import { createCanvasView } from './canvas-view.js'
+import { blankCanvas, createCanvasView } from './canvas-view.js'
 import { openImage } from './img-viewer.js'
+import { imageFileName } from './image-source.js'
 import { builtinVars, applyTemplate } from './template.js'
 import {
-  toggleDailyCapture, configureDailyCapture, closeDailyCapture, flushDailyCapture, hasUnsavedDailyCapture,
+  toggleDailyCapture, configureDailyCapture, closeDailyCapture, flushDailyCapture, hasUnsavedDailyCapture, setDailyLocationProvider,
 } from './daily-capture.js'
 import { openAboutDialog } from './about-dialog.js'
 import { checkForUpdates, setUpdateGuard, isPreparingUpdate } from './update-manager.js'
@@ -150,7 +152,7 @@ import { createOllamaPull } from './ollama-pull.js'
 import { createAiSettings } from './ai-settings.js'
 import { createAiPanel } from './ai-panel.js'
 import { normalizeReadPath, truncateToolResult, canRevert, revertRange } from './ai-agent.js'
-import { openAiInline } from './ai-inline.js'
+import { closeAiInline, openAiInline } from './ai-inline.js'
 import { mdParser, serializeMarkdown } from './editor-schema.js'
 
 import { TextSelection } from 'prosemirror-state'
@@ -337,6 +339,31 @@ const panes = {
   canvasPane: null, // 画布挂载点所在的窗格（canvas-mount 单实例，分栏禁用画布）
 }
 
+// The editor and scroller are shared within a pane, the reading position
+// belongs to an individual tab. Closing a tab drops its in-memory bookmark.
+const tabPositions = new WeakMap()
+function compactWorkspace() {
+  return !!platform && document.documentElement.dataset.formFactor === 'phone'
+}
+function readingNavigation() {
+  return platform?.drawers?.reading() ?? compactWorkspace()
+}
+function rememberTab(paneId, inst, prev) {
+  if (!prev.note || prev.dirty) return
+  const tab = panes.strips.get(paneId)?.tabs.list().find(t => t.root === prev.vaultRoot && t.rel === prev.rel)
+  if (!tab) return
+  try {
+    const { rootId, revision } = prev.note
+    tabPositions.set(tab, { rootId, revision, position: inst.readingPosition() })
+  } catch { tabPositions.delete(tab) }
+}
+function tabReading(paneId, doc, snapshot) {
+  const tab = panes.strips.get(paneId)?.tabs.active()
+  if (!tab || tab.root !== doc.root || tab.rel !== doc.rel) return null
+  const saved = tabPositions.get(tab)
+  return saved && saved.rootId === snapshot.rootId && saved.revision === snapshot.revision ? saved.position : null
+}
+
 /** 焦点窗格的标签控制器（旧全局 tabs 变量的归宿：所有「当前标签列表」语义都指它）。
  *  返回的是 tabs.js 的控制器，不是 pane-strip 的条子对象——条子级操作（setMulti）
  *  走 panes.strips 自己拿。 */
@@ -358,7 +385,8 @@ let recoveryCount = 0, recoveryOpen = false, recoveryScan = 0
 function problemPane() {
   for (const id of new Set([panes.focused, ...panes.editors.keys()])) {
     const c = panes.ctx.get(id)
-    if (c?.note?.issue || c?.note?.draftError) return id
+    const draft = c?.note || c?.canvasDraft
+    if (draft?.issue || draft?.draftError) return id
   }
   return null
 }
@@ -367,12 +395,20 @@ function syncNoteNotice() {
   const btn = els.noteWarning
   if (!btn) return
   const c = panes.ctx.get(problemPane())
-  const note = c?.note
+  const note = c?.note || c?.canvasDraft
   btn.hidden = !note && !recoveryCount
   btn.toggleAttribute('data-alert', !!note)
-  btn.textContent = note
+  const label = note
     ? t(note.draftError ? 'note.draftWarning' : note.issue === 'conflict' ? 'note.conflictShort' : 'note.paused')
     : t('note.recoverCount', { n: recoveryCount })
+  if (platform) {
+    setIcon(btn, note ? 'warning' : 'clock')
+    const detail = document.createElement('span')
+    detail.textContent = label
+    btn.append(detail)
+    btn.setAttribute('aria-label', label)
+    btn.dataset.count = recoveryCount > 9 ? '9+' : String(recoveryCount)
+  } else btn.textContent = label
   btn.title = note
     ? c.rel + ' · ' + (note.draftError ? errText(note.draftError) : t('note.' + note.issue))
     : t('cmd.app.recoverNotes')
@@ -392,7 +428,7 @@ async function refreshRecoveries() {
 async function openNoteRecovery() {
   if (recoveryOpen) return
   recoveryOpen = true
-  try { await recoverNotes() }
+  try { await recoverNotes(platform?.canvas) }
   finally { recoveryOpen = false; void refreshRecoveries() }
 }
 
@@ -402,16 +438,20 @@ function setupNoteRecovery() {
     if (!id) return openNoteRecovery()
     if (panes.focused !== id) await focusPaneUi(id)
     const ctx = panes.ctx.get(id)
-    if (ctx?.note?.draftError && !ctx.note.issue) {
-      if (ctx.dirty && !(await ctx.note.flush())) {
-        await messageDialog(t('note.draftFailure', { err: errText(ctx.note.draftError) }))
+    const draft = ctx?.note || ctx?.canvasDraft
+    if (draft?.draftError && !draft.issue) {
+      if ((ctx.dirty || ctx.canvasDraft) && !(await draft.flush())) {
+        await messageDialog(t('note.draftFailure', { err: errText(draft.draftError) }))
       } else if (!ctx.dirty) await openNoteRecovery()
       return
     }
-    if (ctx?.note?.issue) await savePane(id, true)
+    if (draft?.issue) await savePane(id, true)
   })
   const flush = () => {
-    for (const id of dirtyPaneIds()) void panes.ctx.get(id)?.note?.flush()
+    for (const id of dirtyPaneIds()) {
+      const ctx = panes.ctx.get(id)
+      void (ctx?.note || ctx?.canvasDraft)?.flush()
+    }
   }
   window.addEventListener('blur', flush)
   window.addEventListener('focus', () => {
@@ -433,6 +473,27 @@ function bindNote(paneId, snapshot) {
   })
   ctx.lastSaveError = ''
   lastRunAt.delete('app.save')
+  syncNoteNotice()
+}
+
+// Canvas JSON uses the same local, leased recovery records as notes. Disk writes
+// still go through the canvas-specific version check, never the Markdown writer.
+function bindCanvasDraft(ctx) {
+  if (!platform?.canvas) return
+  ctx.canvasDraft = createNoteSession({
+    root: ctx.vaultRoot, rel: ctx.rel, snapshot: platform.canvas.snapshot(ctx.rel),
+    editor: { getVersion: canvasView.getVersion, getMarkdown: canvasView.serialize },
+    isCurrent: draft => panes.ctx.get(panes.canvasPane) === ctx && ctx.canvasDraft === draft &&
+      ctx.rel === draft.rel && ctx.vaultRoot === draft.root && canvasView.currentRel() === draft.rel,
+    onState: syncNoteNotice,
+  })
+}
+
+function finishCanvasDraft(ctx) {
+  const draft = ctx.canvasDraft
+  if (!draft) return
+  draft.retarget(ctx.vaultRoot, ctx.rel, platform.canvas.snapshot(ctx.rel), canvasView.getVersion())
+  void draft.finish()
   syncNoteNotice()
 }
 
@@ -521,7 +582,7 @@ async function askSavePanes(ids) {
       await savePane(id, false)
       const ctx = panes.ctx.get(id)
       // 关窗、切标签是前台操作，冲突时给出比较机会，不重复自动尝试写回。
-      if (ctx?.dirty && !ctx.removedFromVault && ['conflict', 'mixed', 'uncertain'].includes(ctx.note?.issue)) {
+      if (ctx?.dirty && !ctx.removedFromVault && ['conflict', 'mixed', 'uncertain'].includes((ctx.note || ctx.canvasDraft)?.issue)) {
         if (!(await savePane(id, true))) return false
       }
     }
@@ -545,7 +606,8 @@ async function askSavePanes(ids) {
     return true
   }
   const names = dirty.map((id) => baseName(paneCtx(id).rel))
-  const singleMessage = isCanvasPath(paneCtx(dirty[0]).rel) ? 'dlg.unsavedCanvas' : 'dlg.unsavedMsg'
+  const first = paneCtx(dirty[0])
+  const singleMessage = isCanvasPath(first.rel) && !first.canvasDraft ? 'dlg.unsavedCanvas' : 'dlg.unsavedMsg'
   const choice = await confirm3Dialog({
     title: t('dlg.unsavedTitle'),
     message:
@@ -561,7 +623,7 @@ async function askSavePanes(ids) {
     for (const id of dirty) await savePane(id, true)
     return !dirty.some((id) => paneCtx(id).dirty) // 保存失败（仍脏）则不继续，避免丢改动
   }
-  // 普通笔记先保留历史或本机草稿。画布没有这两种恢复途径，需在确认时说明。
+  // 普通笔记先保留历史或本机草稿，鸿蒙画布保留本机草稿。
   for (const id of dirty) if (!(await abandonDraft(id))) return false
   return !dirty.some((id) => panes.ctx.get(id)?.dirty)
 }
@@ -570,6 +632,14 @@ async function askSavePanes(ids) {
 async function abandonDraft(paneId, localOnly = false) {
   const ctx = paneCtx(paneId)
   if (!ctx.note || isCanvasPath(ctx.rel)) {
+    if (ctx.canvasDraft) {
+      const version = canvasView.getVersion()
+      if (!(await ctx.canvasDraft.flush()) && !(await confirmDialog(t('note.loseDraft', { name: ctx.rel })))) return false
+      if (canvasView.getVersion() !== version || !ctx.canvasDraft?.current()) return false
+      await ctx.canvasDraft.finish(true)
+      void refreshRecoveries()
+      if (canvasView.getVersion() !== version || !ctx.canvasDraft?.current()) return false
+    }
     markPaneDirty(paneId, false)
     return true
   }
@@ -609,6 +679,7 @@ function stuckSaveDialog(ids) {
 // 离开当前文档（切换 / 打开别处 / 新建）前处理未保存改动。
 // 返回 true = 可继续离开，false = 取消（留在当前文档不切换）
 async function ensureSavedBeforeLeave() {
+  canvasView?.commitEdit()
   return askSavePanes(null)
 }
 
@@ -617,6 +688,7 @@ async function ensureSavedBeforeLeave() {
 // 本窗格不脏时直接放行——传空数组给 askSavePanes 会被当成「问所有脏窗格」，
 // 第三个窗格的保存弹窗会拦住一个不相干的打开动作。
 async function ensurePaneSaved(paneId) {
+  if (paneId === panes.canvasPane) canvasView?.commitEdit()
   if (!dirtyPaneIds().includes(paneId)) return true
   return askSavePanes([paneId])
 }
@@ -707,6 +779,7 @@ function setSidebar(hidden) {
   syncSideCorner()
 }
 function toggleSidebar() {
+  if (platform?.drawers?.toggle('files')) return
   const hidden = localStorage.getItem('nl-sidebar') !== 'hidden'
   setSidebar(hidden)
   setStatus(hidden ? t('status.colHidden', { label: t('col.sidebar') }) : t('status.colShown', { label: t('col.sidebar') }))
@@ -819,6 +892,7 @@ function setInspector(hidden) {
   syncInspector()
 }
 function toggleInspector() {
+  if (platform?.drawers?.toggle('inspector')) return
   const hidden = !inspectorHidden()
   setInspector(hidden)
   setStatus(hidden ? t('status.colHidden', { label: t('col.inspector') }) : t('status.colShown', { label: t('col.inspector') }))
@@ -938,10 +1012,14 @@ function syncOutlineTab() {
 let outlineItems = []
 let outlineCollapsed = new Set()
 let outlineFoldDoc
+let stopOutlineWindow
 function renderOutline() {
   if (outlineRail) outlineRail.sync() // 侧栏大纲与正文侧边悬浮条同源，一次刷新两处
   const ol = els.outline
   if (!ol) return
+  stopOutlineWindow?.()
+  stopOutlineWindow = null
+  const keepTop = outlineFoldDoc === state.currentFile ? ol.scrollTop : 0
   const rows = analyzeOutline(outlineItems)
   if (outlineFoldDoc !== state.currentFile) {
     outlineFoldDoc = state.currentFile
@@ -965,8 +1043,8 @@ function renderOutline() {
     syncOutlineTab()
     return
   }
-  outlineItems.forEach((item, i) => {
-    if (hidden.has(i)) return
+  const makeRow = i => {
+    const item = outlineItems[i]
     const row = document.createElement('div')
     row.className = 'outline-row level-' + rows[i].level
     if (rows[i].hasKids) {
@@ -975,6 +1053,7 @@ function renderOutline() {
       caret.type = 'button'
       caret.className = 'outline-caret' + (folded ? ' folded' : '')
       caret.title = folded ? t('common.expand') : t('common.collapse')
+      caret.setAttribute('aria-expanded', String(!folded))
       setIcon(caret, 'chevron-down', '')
       caret.addEventListener('click', (e) => {
         e.preventDefault()
@@ -995,11 +1074,24 @@ function renderOutline() {
     a.href = '#'
     a.addEventListener('click', (e) => {
       e.preventDefault()
-      editor.jumpToPos(item.pos)
+      if (platform) {
+        if (state.mode !== 'md' || !state.currentFile || paneCtx(panes.focused).loading) return
+        // A pending search resize or the next Find action must not take us
+        // back to the old match after explicitly choosing a chapter.
+        findBar?.close(false)
+      }
+      if (item.sourceAnchor) editor.jumpToAnchor(item.sourceAnchor)
+      else editor.jumpToPos(item.pos)
     })
     row.appendChild(a)
-    ol.appendChild(row)
-  })
+    return row
+  }
+  if (platform?.mountOutlineWindow && outlineItems.length - hidden.size > 160) {
+    stopOutlineWindow = platform.mountOutlineWindow(ol, outlineItems.length, hidden, makeRow, keepTop)
+  } else {
+    for (let i = 0; i < outlineItems.length; i++) if (!hidden.has(i)) ol.appendChild(makeRow(i))
+    if (platform) ol.scrollTop = keepTop
+  }
   syncOutlineTab(outlineItems.length > 0)
 }
 
@@ -1095,15 +1187,20 @@ function virtualEnabled() {
 // 把 md 装进某窗格编辑器：普通文档走所见即所得；超大文档默认源码模式，
 // 虚拟开关开启时先试 Rust 后台解析 + 窗口化 WYSIWYG，不支持再退源码模式。
 // focused 窗格额外同步源码按钮高亮、格式工具条，并提示当前形态。
-async function loadMarkdownIntoEditor(inst, md, focused) {
-  if (md.length > LARGE_MD_LIMIT) {
-    if (virtualEnabled() && window.__TAURI_INTERNALS__) {
+async function loadMarkdownIntoEditor(inst, md, valid, reading) {
+  // A mode the user chose belongs to this open tab and disk version.
+  // Never reuse a large-file confirmation for a different file or revision.
+  const mode = platform ? reading?.mode : null
+  const large = md.length > LARGE_MD_LIMIT
+  if (large || mode === 'source') {
+    if (large && (mode ? mode === 'virtual' : virtualEnabled()) && window.__TAURI_INTERNALS__) {
       try {
-        const { yaml: fm, body } = splitFrontmatter(md)
+        const { body } = splitFrontmatter(md)
         const res = await mdToPmJson(body)
+        if (!valid()) return
         if (res && res.supported && res.doc) {
           inst.enterVirtualJson(res.doc, md)
-          if (focused) {
+          if (inst === editor) {
             if (els.btnSource) els.btnSource.classList.remove('active')
 
             syncFmtBars()
@@ -1115,37 +1212,47 @@ async function loadMarkdownIntoEditor(inst, md, focused) {
         /* 解析通道异常：落源码模式 */
       }
     }
-    await inst.loadAsSource(md)
-    if (focused) {
+    if (!valid() || !await inst.loadAsSource(md, valid)) return
+    if (inst === editor) {
       if (els.btnSource) els.btnSource.classList.add('active')
 
       syncFmtBars()
-      setStatus(t('status.largeSource'))
+      if (large) setStatus(t('status.largeSource'))
     }
   } else {
-    inst.setMarkdown(md)
+    inst.setMarkdown(md, { restoreRich: mode === 'rich' })
+    if (inst === editor) els.btnSource?.classList.toggle('active', inst.isSourceMode())
   }
 }
 
 async function toggleSourceMode() {
-  if (!editor) return
+  if (!editor || (platform && !state.currentFile)) return
   if (state.mode !== 'md') {
     setStatus(t('status.sourceOnlyMd'))
     return
   }
-  // 从源码态切回所见即所得：超大文档在虚拟开关关闭时会重建 PM 模型 + 铺大 DOM，先二次确认。
-  // 虚拟模式（含开关开启后的重建路径）回的是窗口化视图，秒回，不弹确认。
+  const inst = editor, pane = panes.focused, ctx = panes.ctx.get(pane)
+  if (!ctx || ctx.loading) return
+  const note = ctx.note, version = inst.getVersion()
+  const current = () => inst === editor && pane === panes.focused && panes.ctx.get(pane) === ctx &&
+    ctx.note === note && !ctx.loading && state.mode === 'md'
+  // 鸿蒙只在已有窗口化模型仍与源码一致时跳过确认。修改源码后需要重新解析。
   if (
-    editor.isSourceMode() &&
+    inst.isSourceMode() &&
+    !(platform && inst.canReuseVirtual()) &&
     !virtualEnabled() &&
-    (editor.getMarkdown() || '').length > LARGE_MD_LIMIT
+    inst.getMarkdown().length > LARGE_MD_LIMIT
   ) {
-    const ok = await confirmDialog(t('msg.largeToWysiwyg'), t('msg.largeToWysiwygTitle'))
-    if (!ok) return
+    const ok = await confirmDialog(platform?.largeNotePrompt() ?? t('msg.largeToWysiwyg'), t('msg.largeToWysiwygTitle'))
+    if (!ok || !current() || inst.getVersion() !== version || !inst.isSourceMode()) return
   }
-  const on = await editor.toggleSource()
+  panes.findBars.get(pane)?.close(false)
+  const on = await inst.toggleSource(current)
+  if (!current() || inst.isSourceMode() !== on) return
+  if (on) hlBar?.hide()
   if (els.btnSource) els.btnSource.classList.toggle('active', on)
 
+  syncDocumentTools()
   syncFmtBars()
   if (outlineRail) outlineRail.sync() // 源码模式收起悬浮条，切回来再出现
   setStatus(on ? t('status.sourceOn') : t('status.sourceOff'))
@@ -1308,9 +1415,21 @@ function aiInsertAfter(inst, at, md) {
   insertAiMarkdown(inst, md, { caret: at })
 }
 
+// A canvas shares a pane with an inactive Markdown editor. Never let a
+// selection, model tool, or late reply use that previous document.
+function currentMarkdown() {
+  if (state.mode !== 'md' || !state.currentFile || !editor || panes.ctx.get(panes.focused)?.loading) return null
+  return editor
+}
+function aiWriteTarget() {
+  const inst = currentMarkdown()
+  return inst?.view && !inst.isSourceMode() && canEditPane(state.currentFile, inst.view.editable) ? inst.view : null
+}
+
 /** 侧栏 AI 面板的文档上下文：md 模式下取当前文档正文（截断到上限），canvas / 未打开文档不带 */
 function aiDocContext() {
-  if (!editor || state.mode !== 'md' || !state.currentFile) return ''
+  if (platform && !platform.ai.allows('doc')) return ''
+  if (!currentMarkdown()) return ''
   return buildDocContext(stripMarkdownExtension(baseName(state.currentFile)), editor.getText())
 }
 
@@ -1318,6 +1437,9 @@ function aiDocContext() {
 // 结果一律回 JSON 字符串（role:'tool' 的 content 按协议必须是字符串）；失败抛错，
 // 由循环统一转成 {"error":…} 回给模型。这里不做确认机制——v1 工具全只读。
 async function agentExecTool(name, argsJson) {
+  if (platform && !platform.ai.allows(name === 'read_current_doc' ? 'doc' : 'vault')) {
+    return JSON.stringify({ error: 'context disabled' })
+  }
   let args = {}
   try { args = JSON.parse(String(argsJson || '{}')) } catch { args = {} }
   const vault = state.vaultRoot
@@ -1348,7 +1470,7 @@ async function agentExecTool(name, argsJson) {
       return JSON.stringify({ total, truncated: total > 500, notes: list.slice(0, 500) })
     }
     case 'read_current_doc': {
-      const md = editor && editor.getText ? editor.getText() : ''
+      const md = currentMarkdown()?.getText() || ''
       return JSON.stringify({ content: truncateToolResult(String(md || ''), 20000) })
     }
     case 'query_tag': {
@@ -1365,6 +1487,7 @@ async function agentExecTool(name, argsJson) {
 /** AI 全库检索：问题分词后逐词查知识库索引（title 命中优先，去重合并每篇取片段）。
  *  没有知识库（单文件模式 / 草稿）回 ''——AI 只带当前文档上下文，即「只搜本文件」。 */
 async function aiVaultContext(question) {
+  if (platform && !platform.ai.allows('vault')) return ''
   if (!state.vaultRoot || state.singleFile) return ''
   const terms = aiQueryTerms(question)
   if (!terms.length) return ''
@@ -1389,7 +1512,7 @@ async function aiVaultContext(question) {
 /** 当前焦点编辑器实例的非空选区文本 + 锚点矩形（浮层定位用）；无选区返回 null */
 function aiSelection(inst) {
   const target = inst || editor
-  if (!target || !target.view) return null
+  if (!target?.view || aiWriteTarget() !== target.view) return null
   const { state: st } = target.view
   const { from, to, empty } = st.selection
   if (empty) return null
@@ -1400,7 +1523,7 @@ function aiSelection(inst) {
     const c = target.view.coordsAtPos(to)
     rect = { x: c.left, y: c.top, bottom: c.bottom }
   } catch { rect = null }
-  return { text, rect, from, to, inst: target }
+  return { text, rect, from, to, inst: target, doc: st.doc }
 }
 
 // —— 本机 Ollama：首启引导与模型拉取 ——
@@ -1484,19 +1607,27 @@ function openSelectionAiInline(taskId, customPrompt, inst) {
   }
   const msgs = buildTaskMessages(taskId, sel.text, customPrompt)
   if (!msgs) return
+  const apply = change => {
+    if (aiWriteTarget() !== sel.inst.view || sel.inst.view.state.doc !== sel.doc) {
+      setStatus(t('note.editChanged'))
+      return
+    }
+    change()
+  }
   openAiInline({
     title: t('ai.task.' + taskId),
     anchorRect: sel.rect,
     getConfig: currentAi,
     messages: msgs,
     setStatus,
-    onReplace: (md) => aiReplaceSelection(sel.inst, sel.from, sel.to, md),
-    onInsert: (md) => aiInsertAfter(sel.inst, sel.to, md),
+    onReplace: (md) => apply(() => aiReplaceSelection(sel.inst, sel.from, sel.to, md)),
+    onInsert: (md) => apply(() => aiInsertAfter(sel.inst, sel.to, md)),
   })
 }
 
 /** AI 对话面板开合（右栏独立区块，与检查器互不影响）：收起→展开；展开→收起 */
 function toggleAiPanel() {
+  if (platform?.drawers?.toggle('ai')) return
   const hidden = !aiPanelHidden()
   setAiPanel(hidden)
   if (!hidden && aiPanel) aiPanel.focus()
@@ -1513,26 +1644,55 @@ function applyAppearanceChange(next) {
   setStatus(t('ap.saved'))
 }
 
+// Only the original Picker folder can resume a revoked workspace in place.
+// Preserve open editors and their conditional save baselines throughout.
+async function refreshGrantedVault(root) {
+  aiPanel?.resetScope()
+  const check = platform.captureAccess()
+  const tree = await scanVault(root)
+  check()
+  renderTree(tree)
+  startIndexPolling()
+  await startVaultWatcher(root)
+  await inspectOpenNotes(root, true)
+  check()
+  gitPanel?.refresh()
+  pluginManager?.reload()
+  refreshLinkPanels()
+  snapshotPanel?.refresh()
+  void refreshRecoveries()
+}
+
+async function reconnectVault() {
+  if (!platform?.accessLost()) return
+  canvasView.cancelDrag()
+  canvasView.commitEdit()
+  const root = await platform.selectVault(platform.accessLost, true)
+  if (root && root === state.vaultRoot) await refreshGrantedVault(root)
+}
+
 // —— 打开文件夹作为知识库 ——
 async function openFolder() {
   try {
     if (platform && !(await closeDailyCapture())) return
     // 换库 = 离开当前文档：未保存改动先按切换文档的老规矩问（保存 / 不保存 / 取消）
     if (!(await ensureSavedBeforeLeave())) return
+    if (platform) {
+      closeAiInline()
+      aiPanel?.stop()
+    }
     const root = platform ? await platform.selectVault(() => dirtyPaneIds().length === 0) : await pickFolder()
     if (!root) return
     if (!leaveCurrentVault(root)) {
-      if (platform) {
-        renderTree(await scanVault(root))
-        startIndexPolling()
-        await startVaultWatcher(root)
-        await inspectOpenNotes(root, true)
-      }
+      if (platform) await refreshGrantedVault(root)
       // 挑的就是当前库：什么都不动（也顺带保护已打开的标签页不被清掉）
       setStatus(t('status.inVault', { root }))
       return
     }
     setVaultRoot(root)
+    // Restoring chat reads the active vault immediately. Its identity must
+    // match the new Picker grant before the archive request is sent.
+    if (platform) aiPanel?.resetScope()
     state.vaultFromFolder = true
     if (platform) persistWorkspace()
     state.tempImportRoot = '' // 正式库接管，不再属于临时导入回显位
@@ -1556,24 +1716,71 @@ async function openFolder() {
 }
 
 // —— 触发后台重建，前端 500ms 轮询 status.ready，就绪后刷新当前文档的双链面板 ——
-function startIndexPolling() {
+let indexPoll = 0, indexFailure = ''
+function clearIndexViews() {
   state.indexReady = false
-  rebuildIndex(state.vaultRoot).catch((e) => console.warn(t('msg.rebuildIndexFailed'), e))
+  state.tagNames = []
+  indexFailure = ''
+  document.getElementById('oh-index-problem')?.remove()
+  resetVaultResults()
+  refreshGlobalTags()
+  refreshLinkPanels()
+}
+
+function showIndexFailure() {
+  indexFailure = t('msg.indexUpdateFailed')
+  setStatus(indexFailure)
+  resetVaultResults()
+  refreshGlobalTags()
+  refreshLinkPanels()
+  // The button is a sibling of the listbox. Only real hits may be
+  // navigated with the search field's arrow keys or Enter.
+  const notice = document.createElement('div')
+  notice.id = 'oh-index-problem'
+  notice.setAttribute('role', 'status')
+  notice.textContent = indexFailure
+  const retry = document.createElement('button')
+  retry.type = 'button'
+  retry.textContent = platform.retryIndexLabel()
+  retry.onclick = () => {
+    if (notice.isConnected && !platform.accessLost()) startIndexPolling()
+  }
+  notice.append(retry)
+  els.searchResults.after(notice)
+}
+function startIndexPolling() {
+  const poll = ++indexPoll
+  const root = state.vaultRoot
+  const current = () => poll === indexPoll && root === state.vaultRoot && !platform?.accessLost()
+  if (platform) {
+    clearIndexViews()
+    if (els.searchInput.value.trim()) runSearch(els.searchInput.value)
+  } else state.indexReady = false
+  rebuildIndex(root).catch((e) => console.warn(t('msg.rebuildIndexFailed'), e))
   const started = Date.now()
   const tick = async () => {
+    if (!current()) return
     try {
       const st = await getIndexStatus()
-      if (st.ready && normVaultPath(st.vaultRoot) === normVaultPath(state.vaultRoot)) {
+      if (!current()) return
+      if (platform && st.failed && st.vaultRoot === root) {
+        showIndexFailure()
+        return
+      }
+      if (st.ready && normVaultPath(st.vaultRoot) === normVaultPath(root)) {
         state.indexReady = true
         setStatus(t('status.indexReady', { n: st.docs }))
         refreshLinkPanels()
         refreshGlobalTags()
+        if (els.searchInput.value.trim()) runSearch(els.searchInput.value)
         return
       }
     } catch (_) {
       /* ignore transient */
     }
+    if (!current()) return
     if (Date.now() - started < 60_000) setTimeout(tick, 500)
+    else if (platform) showIndexFailure()
     else setStatus(t('status.indexTimeout'))
   }
   setTimeout(tick, 400)
@@ -1587,6 +1794,7 @@ async function openSingleFile() {
     if (!abs) return
     if (platform) {
       renderTree(await scanVault(state.vaultRoot))
+      if (isCanvasPath(abs) && panes.focused !== panes.canvasPane) await focusPaneUi(panes.canvasPane)
       await openFile(abs)
       startIndexPolling()
       return
@@ -1805,9 +2013,13 @@ function renderTree(nodes) {
   state.docNames = collectDocNames(nodes)
   const ul = document.createElement('ul')
   ul.className = 'tree-root'
-  nodes.forEach((n) => ul.appendChild(renderNode(n)))
-  els.tree.innerHTML = ''
-  els.tree.appendChild(ul)
+  state.tree.forEach((n) => ul.appendChild(renderNode(n)))
+  if (platform) {
+    platform.treeView.replace(els.tree, ul, state.vaultRoot)
+    highlightActiveFile()
+  } else {
+    els.tree.replaceChildren(ul)
+  }
   bindTreeBgMenu()
   bindTreeDnd()
 }
@@ -2032,6 +2244,7 @@ async function importWordViaDialog() {
 async function importWordFlow(sources, destDir = '', target = {}) {
   const intoVault = target.intoVault !== false
   const vaultRoot = intoVault ? state.vaultRoot : ''
+  const checkAccess = platform?.captureAccess()
   if (intoVault && !vaultRoot) {
     setStatus(t('status.needVaultFolder'))
     return
@@ -2042,8 +2255,14 @@ async function importWordFlow(sources, destDir = '', target = {}) {
   // 故 key 带上 vaultRoot，每个库各一份（新库首次导入 = 空索引 → 图片正常复制到文档旁）。
   const indexKey = `${IMG_INDEX_KEY}:${vaultRoot}`
   const io = {
-    preview: (args) => docxPreview(args),
+    preview: async (args) => {
+      checkAccess?.()
+      const result = await docxPreview(args)
+      checkAccess?.()
+      return result
+    },
     commit: async (args) => {
+      checkAccess?.()
       if (intoVault) return docxCommit(args)
       // 独立保存：写进一次性 temp 目录；不传/不回共享索引，每篇自包含（图片必落盘、引用必对）
       if (!tempRoot) tempRoot = await ensureTempImportDir()
@@ -2052,14 +2271,25 @@ async function importWordFlow(sources, destDir = '', target = {}) {
     },
     loadIndex: intoVault
       ? () => {
-          try { return JSON.parse(localStorage.getItem(indexKey) || '{}') } catch { return {} }
+          try {
+            const saved = JSON.parse(localStorage.getItem(indexKey) || '{}')
+            if (!platform) return saved
+            const present = new Set(collectImages(state.tree || []).images)
+            return Object.fromEntries(Object.entries(saved).filter(([, rel]) => present.has(rel)))
+          } catch { return {} }
         }
       : async () => ({}),
-    saveIndex: intoVault ? (i) => localStorage.setItem(indexKey, JSON.stringify(i)) : async () => {},
+    saveIndex: intoVault ? (i) => {
+      checkAccess?.()
+      localStorage.setItem(indexKey, JSON.stringify(i))
+    } : async () => {},
     onCommitted: async (res) => {
       if (res && res.docRel) committedRels.push(res.docRel)
       if (intoVault) {
-        renderTree(await scanVault(state.vaultRoot))
+        checkAccess?.()
+        const tree = await scanVault(vaultRoot)
+        checkAccess?.()
+        renderTree(tree)
         startIndexPolling()
       }
     },
@@ -2078,6 +2308,7 @@ async function importWordFlow(sources, destDir = '', target = {}) {
       onProgress: setStatus,
       opts: { vaultRoot, destDir, withFrontmatter: true, maxImageBytes: DEFAULT_MAX_IMAGE_BYTES },
     })
+    checkAccess?.()
     const { committed, skipped, failed, total } = res.stats
     const tail = (skipped ? t('msg.tailSkipped', { n: skipped }) : '') + (failed ? t('msg.tailFailed', { n: failed }) : '')
     if (committedRels.length) {
@@ -2200,6 +2431,12 @@ function closeTreeMenu() {
 }
 function placeMenu(menu, clientX, clientY) {
   closeTreeMenu() // 单例：开新的先关旧的
+  const sheet = platform?.presentTouchMenu?.(menu, closeTreeMenu)
+  if (sheet) {
+    treeMenuEl = menu
+    treeMenuCleanup = sheet
+    return
+  }
   document.body.appendChild(menu)
   const mw = menu.offsetWidth
   const mh = menu.offsetHeight
@@ -2268,19 +2505,22 @@ function showTreeMenu(clientX, clientY, node) {
   const menu = document.createElement('div')
   menu.className = 'cv-menu tree-menu'
   if (node.type === 'file') {
-    menu.appendChild(makeMenuItem(t('menu.open'), () => openFile(node.path)))
-    menu.appendChild(makeMenuItem(revealLabel(), () => revealVaultPath(node.path)))
+    menu.appendChild(makeMenuItem(t('menu.open'), () => {
+      platform?.drawers?.close()
+      openFile(node.path)
+    }))
+    if (!platform || platform.supports('app.revealFile')) menu.appendChild(makeMenuItem(revealLabel(), () => revealVaultPath(node.path)))
     menu.appendChild(makeMenuItem(t('menu.renameMove'), () => renameEntry(node.path, node.name, false)))
     menu.appendChild(menuSep())
-    menu.appendChild(makeMenuItem(t('menu.trash'), () => deleteVaultFile(node.path, node.name), true))
+    menu.appendChild(makeMenuItem(t('menu.trash'), () => deleteVaultFile(node.path, node.name, node), true))
   } else {
     menu.appendChild(makeMenuItem(t('menu.newFileEllipsis'), () => newFileIn(node.path)))
     menu.appendChild(makeMenuItem(t('menu.newFolderEllipsis'), () => newFolderIn(node.path)))
     menu.appendChild(menuSep())
     menu.appendChild(makeMenuItem(t('menu.renameMove'), () => renameEntry(node.path, node.name, true)))
-    menu.appendChild(makeMenuItem(revealLabel(), () => revealVaultPath(node.path)))
+    if (!platform || platform.supports('app.revealFile')) menu.appendChild(makeMenuItem(revealLabel(), () => revealVaultPath(node.path)))
     menu.appendChild(menuSep())
-    menu.appendChild(makeMenuItem(t('menu.trash'), () => deleteVaultFile(node.path, node.name), true))
+    menu.appendChild(makeMenuItem(t('menu.trash'), () => deleteVaultFile(node.path, node.name, node), true))
   }
   placeMenu(menu, clientX, clientY)
 }
@@ -2332,20 +2572,32 @@ function errText(e) {
 }
 
 async function newFileIn(dirRel) {
-  if (!state.vaultRoot) return
+  const root = state.vaultRoot
+  if (!root) return
+  const check = platform?.captureAccess()
   const name = await promptDialog({
+    dismissOn: platform?.grantEvents,
     title: dirRel ? t('dlg.newFileTitle', { dir: dirRel }) : t('dlg.newFileTitleRoot'),
     placeholder: t('dlg.newFilePh'),
   })
-  if (!name) return
+  if (!name || state.vaultRoot !== root) return
   let rel = joinRel(dirRel, name)
   if (!isMdDocName(rel)) rel += '.md'
   const seed = '# ' + stripMarkdownExtension(baseName(rel)) + '\n\n'
   try {
-    rel = await createMdFile(state.vaultRoot, rel, seed)
-    renderTree(await scanVault(state.vaultRoot))
+    check?.()
+    rel = await createMdFile(root, rel, seed)
+    if (state.vaultRoot !== root) return
+    check?.()
+    platform?.drawers?.close()
+    const tree = await scanVault(root)
+    if (state.vaultRoot !== root) return
+    check?.()
+    renderTree(tree)
     try { await updateIndexDoc(rel, seed) } catch (_) {}
-    await openFile(rel)
+    if (state.vaultRoot !== root) return
+    check?.()
+    await openFile(rel, false, { edit: true })
     setStatus(t('msg.newFileOk', { rel }))
   } catch (e) {
     await messageDialog(t('msg.newFileFailed', { err: errText(e) }))
@@ -2550,6 +2802,7 @@ function openMoreMenu(anchorEl) {
   addMenuCmd(menu, 'app.newCanvas', 'board')
   addMenuCmd(menu, 'app.clipSettings', 'clipboard')
   addMenuCmd(menu, 'app.qdToggleEval', 'terminal')
+  if (platform) addMenuCmd(menu, 'app.qdVaultFiles', 'folder')
   addMenuCmd(menu, 'app.qdInstallPackage', 'plus')
   // Git：与 mac 顶级 Git 组同一组命令
   menu.appendChild(makeMenuItem(t('menu.group.git'), () => openCmdSubmenu(anchorEl, t('menu.group.git'), 'branch', [
@@ -2612,53 +2865,64 @@ function openParagraphMenu(anchorEl) {
 // 那儿且已 preventDefault，这里见 defaultPrevented 就让路。标签条 / 查找栏 / 源码模式 /
 // 输入框不在这接：它们由 installGlobalContextMenu 的 document capture 兜底接管
 // （输入框出编辑菜单、标签条出标签菜单），不会再冒 WebView2 原生菜单。
-// 剪贴板四动作在所见即所得窗格上的实现。右键菜单与 Windows / Linux 菜单条共用这一份：
-// 读写纯文本（markdown 编辑器要的就是纯文本）；剪切 = 复制成功后按 PM 事务删选区，
-// 不依赖 execCommand('cut') 的 DOM 副作用。
-function pmClipboardOps(inst) {
+// A menu command may need a separate system gesture to access the pasteboard.
+// Discard a late response after changing editor, vault, or selection.
+function clipboardGuard() {
+  const check = platform?.captureAccess()
+  return () => {
+    try { check?.() } catch { return false }
+    return !document.hidden
+  }
+}
+
+async function writeClip(text) {
+  if (!text) return false
+  try {
+    await writeClipboardText(text)
+    return true
+  } catch (err) {
+    setStatus(t('status.clipFail', { err: errText(err) }))
+    return false
+  }
+}
+async function readClip() {
+  try {
+    const text = await readClipboardText()
+    if (text === '') setStatus(t('status.clipEmpty'))
+    return text
+  } catch (err) {
+    setStatus(t('status.clipFail', { err: errText(err) }))
+    return null
+  }
+}
+
+// 编辑菜单与右键菜单都通过当前笔记的编辑器事务处理，包括源码模式。
+function editorClipboardOps(inst) {
   const view = inst.view
-  const hasSel = () => {
-    const s = view.state.selection
-    return !!(s && !s.empty)
-  }
-  const selText = () => view.state.doc.textBetween(view.state.selection.from, view.state.selection.to, '\n', '\n')
-  const writeClip = async (text) => {
-    try {
-      await navigator.clipboard.writeText(text)
-      return true
-    } catch (err) {
-      setStatus(t('status.clipFail', { err: errText(err) }))
-      return false
-    }
-  }
   return {
-    canCutCopy: hasSel,
+    canCutCopy: () => !inst.clipboardSelection().empty,
     cut: async () => {
-      if (!hasSel()) return
-      if (await writeClip(selText())) {
-        const { from, to } = view.state.selection
-        view.dispatch(view.state.tr.delete(from, to))
+      const selection = inst.clipboardSelection()
+      const allowed = clipboardGuard()
+      if (!selection.empty && selection.current() && allowed() && await writeClip(selection.text())) {
+        if (allowed() && inst === currentMarkdown()) selection.remove()
       }
     },
     copy: async () => {
-      if (hasSel()) await writeClip(selText())
+      const selection = inst.clipboardSelection()
+      if (!selection.empty) await writeClip(selection.text())
     },
     paste: async () => {
-      let text = null
-      try {
-        text = await readClipboardText()
-      } catch (err) {
-        setStatus(t('status.clipFail', { err: errText(err) }))
-        return
-      }
-      if (!text) {
-        setStatus(t('status.clipEmpty'))
-        return
-      }
+      const selection = inst.clipboardSelection()
+      const allowed = clipboardGuard()
+      if (!allowed() || !selection.current()) return
+      const text = await readClip()
+      if (!text || !allowed() || inst !== currentMarkdown() || !selection.current()) return
       inst.focusEditor()
       inst.insertPlainText(text)
     },
     selectAll: () => {
+      if (inst.isSourceMode()) return inst.selectSource()
       inst.focusEditor()
       selectAllStaged(view.state, view.dispatch, view)
       view.focus()
@@ -2670,6 +2934,7 @@ function pmClipboardOps(inst) {
 function attachEditorContextMenu(paneId, inst) {
   const pane = inst.view.dom.closest('.nl-pane')
   if (!pane) return
+  platform?.images.bind(pane)
   const SKIP = '.nl-pane-strip, .nl-find-bar, .nl-source, #canvas-mount, input, textarea, select'
   const modKey = (k) => (IS_MAC ? '⌘' + k : 'Ctrl+' + k)
   const withKey = (label, key) => (key ? label + '  ' + key : label)
@@ -2677,9 +2942,8 @@ function attachEditorContextMenu(paneId, inst) {
     if (e.defaultPrevented) return
     const hit = e.target
     // 图片命中（节点视图的 .nl-img-host 或裸 img）走自绘图片菜单，不进文本菜单也不放行原生
-    const imgEl = (hit && hit.closest && hit.closest('.nl-img-host'))
-      ? hit.closest('.nl-img-host').querySelector('img')
-      : (hit && hit.tagName === 'IMG' ? hit : null)
+    const imgEl = hit.closest?.('.oh-image-load')?.__image || hit.closest?.('.nl-img-host')?.querySelector('img')
+      || (hit.tagName === 'IMG' ? hit : null)
     if (imgEl) {
       e.preventDefault()
       openImageContextMenu(e, paneId, imgEl, inst)
@@ -2693,7 +2957,7 @@ function attachEditorContextMenu(paneId, inst) {
     // 尤其「粘贴」此前无条件高亮，点下去什么也粘不进，却给人的错觉是能粘贴。
     const canEdit = canEditPane(paneCtx(paneId).rel, inst.view.editable)
     if (canEdit) inst.focusEditor()
-    const clip = pmClipboardOps(inst)
+    const clip = editorClipboardOps(inst)
     const hasSel = clip.canCutCopy()
     const menu = document.createElement('div')
     menu.className = 'cv-menu tree-menu'
@@ -2766,6 +3030,9 @@ function installGlobalContextMenu() {
 // 授权条；纯 web 预览才落回 navigator.clipboard）；写回对 CM 用 insertText（CM6 经 beforeinput
 // 接住），对输入框用 setRangeText 并补发 input 事件。选区每次调用现读，不缓存在菜单上。
 function boxClipboardOps(editable) {
+  const pane = editable.closest('.nl-source')?.closest('.nl-pane')
+  const inst = pane && panes.editors.get(pane.dataset.paneId)
+  if (inst?.isSourceMode()) return editorClipboardOps(inst)
   const isBox = editable instanceof HTMLInputElement || editable instanceof HTMLTextAreaElement
   const boxSel = () => {
     if (!isBox) return null
@@ -2773,6 +3040,7 @@ function boxClipboardOps(editable) {
   }
   const hasSel = () => {
     if (isBox) {
+      if (editable.type === 'password') return false
       const s = boxSel()
       return !!(s && s[0] != null && s[0] !== s[1])
     }
@@ -2787,8 +3055,20 @@ function boxClipboardOps(editable) {
     return String(window.getSelection() || '')
   }
 
-  const writeClip = async (text) => {
-    try { await navigator.clipboard.writeText(text); return true } catch (_) { return false }
+  const capture = () => {
+    const allowed = clipboardGuard()
+    const s = boxSel()
+    const before = isBox ? editable.value : editable.textContent
+    const sel = window.getSelection()
+    const range = !isBox && sel?.rangeCount ? sel.getRangeAt(0).cloneRange() : null
+    return () => {
+      if (!allowed() || !editable.isConnected || isReadOnlyTarget(editable)) return false
+      if (isBox) return s && editable.value === before && s[0] === editable.selectionStart && s[1] === editable.selectionEnd
+      if (!range || !sel?.rangeCount || !editable.contains(range.commonAncestorContainer) || before !== editable.textContent) return false
+      const after = sel.getRangeAt(0)
+      return range.startContainer === after.startContainer && range.startOffset === after.startOffset &&
+        range.endContainer === after.endContainer && range.endOffset === after.endOffset
+    }
   }
   const insertText = (text) => {
     if (isBox) {
@@ -2805,7 +3085,8 @@ function boxClipboardOps(editable) {
     cut: async () => {
       if (!hasSel()) return
       const s = boxSel()
-      if (await writeClip(selectedText())) {
+      const current = capture()
+      if (await writeClip(selectedText()) && current()) {
         editable.focus()
         if (isBox) {
           editable.setRangeText('', s[0], s[1], 'start')
@@ -2819,9 +3100,10 @@ function boxClipboardOps(editable) {
       if (hasSel()) await writeClip(selectedText())
     },
     paste: async () => {
-      let text = null
-      try { text = await readClipboardText() } catch (_) {}
-      if (!text) return
+      if (isReadOnlyTarget(editable)) return
+      const current = capture()
+      const text = await readClip()
+      if (!text || !current()) return
       editable.focus()
       insertText(text)
     },
@@ -2891,9 +3173,9 @@ function openTabContextMenu(e, pane) {
   menu.appendChild(menuSep())
   menu.appendChild(makeMenuItem(t('menu.copyPath'), async () => {
     const sep = /[\\/]$/.test(tab.root) ? '' : '/'
-    const full = tab.root ? tab.root + sep + tab.rel : tab.rel
+    const full = !platform && tab.root ? tab.root + sep + tab.rel : tab.rel
     try {
-      await navigator.clipboard.writeText(full)
+      await writeClipboardText(full)
       setStatus(t('status.pathCopied', { path: full }))
     } catch (err) {
       setStatus(t('status.clipFail', { err: errText(err) }))
@@ -2912,7 +3194,7 @@ function openTabContextMenu(e, pane) {
 // 右键命中的 <img> 未必是 ProseMirror 的 image 节点（HTML 块里的图也算），整体对齐只给真节点。
 function resolveImageNodeHit(inst, e, imgEl) {
   const view = inst && inst.view
-  if (!view) return null
+  if (!view || !imgEl.closest('.nl-img-host')) return null
   const candidates = []
   const at = view.posAtCoords({ left: e.clientX, top: e.clientY })
   if (at) candidates.push(at.pos)
@@ -2923,7 +3205,7 @@ function resolveImageNodeHit(inst, e, imgEl) {
       if (pos < 0 || seen.has(pos)) continue
       seen.add(pos)
       const node = view.state.doc.nodeAt(pos)
-      if (node && node.type.name === 'image') return { pos, node }
+      if (node && node.type.name === 'image' && view.nodeDOM(pos)?.contains(imgEl)) return { pos, node }
     }
   }
   return null
@@ -2936,23 +3218,25 @@ function openImageContextMenu(e, paneId, imgEl, inst) {
   closeTreeMenu()
   const menu = document.createElement('div')
   menu.className = 'cv-menu tree-menu'
-  const src = imgEl.getAttribute('src') || ''
+  const rendered = imgEl.getAttribute('src') || ''
+  const src = imgEl.__rel || rendered
   const isRemote = /^https?:/i.test(src)
-  const name = decodeURIComponent((src.split('?')[0].split('#')[0].split('/').pop() || '').trim()) || 'image.png'
-  const dataUriFor = () => (isRemote
-    ? fetchRemoteImageDataUri(src)
-    : readImageDataUri(paneCtx(paneId).vaultRoot || '', paneCtx(paneId).rel || '', src))
-  menu.appendChild(makeMenuItem(t('ctx.imgSave'), async () => {
+  const { vaultRoot, rel } = paneCtx(paneId)
+  const dataUriFor = () => /^data:image\/[a-z0-9+.-]+;base64,/i.test(rendered) ? rendered
+    : isRemote ? fetchRemoteImageDataUri(src) : readImageDataUri(vaultRoot || '', rel || '', src)
+  const actions = platform?.images.actions(imgEl, src, dataUriFor)
+  menu.appendChild(makeMenuItem(t('ctx.imgSave'), actions?.save || (async () => {
     try {
-      const dest = await pickSaveAs(name)
+      const uri = await dataUriFor()
+      const dest = await pickSaveAs(imageFileName(src, uri))
       if (!dest) return
-      await saveImageDataUri(dest, await dataUriFor())
+      await saveImageDataUri(dest, uri)
       setStatus(t('status.imgSaved', { name: dest.split(/[\\/]/).pop() }))
     } catch (err) {
       setStatus(t('status.imgFail', { msg: errText(err) }))
     }
-  }))
-  menu.appendChild(makeMenuItem(t('ctx.imgCopy'), async () => {
+  })))
+  menu.appendChild(makeMenuItem(t('ctx.imgCopy'), actions?.copy || (async () => {
     try {
       const blob = await dataUriToPngBlob(await dataUriFor())
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
@@ -2960,16 +3244,16 @@ function openImageContextMenu(e, paneId, imgEl, inst) {
     } catch (err) {
       setStatus(t('status.imgFail', { msg: errText(err) }))
     }
-  }))
+  })))
   if (isRemote) {
-    menu.appendChild(makeMenuItem(t('ctx.imgCopyLink'), async () => {
+    menu.appendChild(makeMenuItem(t('ctx.imgCopyLink'), actions?.link || (async () => {
       try {
-        await navigator.clipboard.writeText(src)
+        await writeClipboardText(src)
         setStatus(t('status.imgLinkCopied'))
       } catch (err) {
         setStatus(t('status.imgFail', { msg: errText(err) }))
       }
-    }))
+    })))
   }
   const hit = resolveImageNodeHit(inst, e, imgEl)
   if (hit) {
@@ -3010,15 +3294,17 @@ const RECENT_KEY = 'nl-recent'
 const RECENT_MAX = 12
 function loadRecents() {
   try {
-    const a = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
-    return Array.isArray(a) ? a : []
+    const key = platform ? platform.recentsKey() : RECENT_KEY
+    const a = JSON.parse(localStorage.getItem(key) ?? localStorage.getItem(RECENT_KEY) ?? '[]')
+    if (!Array.isArray(a)) return []
+    return platform ? a.filter(e => e?.root === state.vaultRoot) : a
   } catch (_) {
     return []
   }
 }
 function saveRecents(list) {
   try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list))
+    localStorage.setItem(platform ? platform.recentsKey() : RECENT_KEY, JSON.stringify(list))
   } catch (_) {
     /* 配额满等忽略 */
   }
@@ -3032,6 +3318,7 @@ function recordRecent(root, rel) {
   syncTrayRecents()
 }
 async function reopenRecent(entry) {
+  if (platform && entry.root !== state.vaultRoot) return
   if (!(await ensureSavedBeforeLeave())) return
   try {
     // 跨库打开：清标签页 + 回无文档态（后者同时消掉 openFile「同一相对路径」早退——
@@ -3054,20 +3341,29 @@ async function reopenRecent(entry) {
 }
 
 async function newFolderIn(dirRel) {
-  if (!state.vaultRoot) return
+  const root = state.vaultRoot
+  if (!root) return
+  const check = platform?.captureAccess()
   const name = await promptDialog({
+    dismissOn: platform?.grantEvents,
     title: dirRel ? t('dlg.newFolderTitle', { dir: dirRel }) : t('dlg.newFolderTitleRoot'),
     placeholder: t('dlg.newFolderPh'),
   })
-  if (!name) return
+  if (!name || state.vaultRoot !== root) return
   if (name.includes('/') || name.includes('\\')) {
     await messageDialog(t('msg.folderSep'))
     return
   }
   const rel = joinRel(dirRel, name)
   try {
-    await createDir(state.vaultRoot, rel)
-    renderTree(await scanVault(state.vaultRoot))
+    check?.()
+    await createDir(root, rel)
+    if (state.vaultRoot !== root) return
+    check?.()
+    const tree = await scanVault(root)
+    if (state.vaultRoot !== root) return
+    check?.()
+    renderTree(tree)
     setStatus(t('msg.newFolderOk', { rel }))
   } catch (e) {
     await messageDialog(t('msg.newFolderFailed', { err: errText(e) }))
@@ -3077,10 +3373,18 @@ async function newFolderIn(dirRel) {
 async function renameEntry(rel, name, isFolder) {
   if (!state.vaultRoot) return
   const root = state.vaultRoot
-  const input = await promptDialog({
-    title: t(isFolder ? 'dlg.renameFolder' : 'dlg.renameFile'),
-    defaultValue: name,
-  })
+  const check = platform?.captureAccess()
+  const returnFocus = platform?.drawers?.holdTreeFocus()
+  let input
+  try {
+    input = await promptDialog({
+      dismissOn: platform?.grantEvents,
+      title: t(isFolder ? 'dlg.renameFolder' : 'dlg.renameFile'),
+      defaultValue: name,
+    })
+  } finally {
+    returnFocus?.()
+  }
   if (input === null) return
   const newName = input.trim()
   if (!newName || newName === name) return
@@ -3092,10 +3396,15 @@ async function renameEntry(rel, name, isFolder) {
   if (to === rel) return
   try {
     if (state.vaultRoot !== root) return
+    check?.()
     await renameItem(root, rel, to)
+    check?.()
     remapCurrentAfterRename(rel, to, isFolder, root)
     if (state.vaultRoot !== root) return
-    renderTree(await scanVault(state.vaultRoot))
+    const tree = await scanVault(root)
+    if (state.vaultRoot !== root) return
+    check?.()
+    renderTree(tree)
     startIndexPolling() // 索引重建，反映改名 / 移动后的新路径
     setStatus(t('status.renamed', { from: rel, to }))
   } catch (e) {
@@ -3106,6 +3415,26 @@ async function renameEntry(rel, name, isFolder) {
 function remapCurrentAfterRename(from, to, isFolder, root = state.vaultRoot) {
   const remap = (rel) => rel === from || (isFolder && rel?.startsWith(from + '/'))
     ? to + rel.slice(from.length) : null
+  if (platform && state.vaultRoot === root) {
+    platform.treeView.rename(root, from, to)
+    // Word's image reuse index must follow moves. Otherwise the next import
+    // recreates the old directory just to hold a duplicate attachment.
+    try {
+      const key = IMG_INDEX_KEY + ':' + root
+      const images = JSON.parse(localStorage.getItem(key) || '{}')
+      let changed = false
+      for (const [hash, path] of Object.entries(images)) {
+        const next = typeof path === 'string' && remap(path)
+        if (next) { images[hash] = next; changed = true }
+      }
+      if (changed) localStorage.setItem(key, JSON.stringify(images))
+    } catch { /* stale or missing entries are ignored at import */ }
+    saveRecents(loadRecents().map(e => {
+      const rel = remap(e.rel)
+      return rel ? { ...e, rel, name: baseName(rel) } : e
+    }))
+    gitPanel?.refresh()
+  }
   for (const [id, ctx] of panes.ctx) {
     // 后台标签也要跟随改名，避免重新激活时读旧路径。不同根即使同名也不能改。
     const tabs = panes.strips.get(id)?.tabs
@@ -3115,8 +3444,10 @@ function remapCurrentAfterRename(from, to, isFolder, root = state.vaultRoot) {
     }
     const rel = ctx.vaultRoot === root && remap(ctx.rel)
     if (!rel) continue
+    if (id === panes.canvasPane && isCanvasPath(ctx.rel)) canvasView?.retarget(ctx.rel, rel)
     ctx.rel = rel
     ctx.note?.retarget(root, rel)
+    ctx.canvasDraft?.retarget(root, rel)
     if (id === panes.focused) {
       state.currentFile = rel
       els.filename.textContent = rel
@@ -3179,16 +3510,25 @@ async function deleteAttachments(rels, root, stamps, isCurrent) {
   return failed
 }
 
-async function deleteVaultFile(rel, name) {
+async function deleteVaultFile(rel, name, node) {
   const root = state.vaultRoot
   if (!root) return
+  const check = platform?.captureAccess()
   const ok = await confirmDialog(t('msg.trashConfirm', { name }), t('msg.trashTitle'))
   if (!ok || state.vaultRoot !== root) return
   try {
-    await deleteFile(root, rel)
+    check?.()
+    if (platform) await platform.trash(root, rel, node)
+    else await deleteFile(root, rel)
     // 先按实际删除的根更新各窗格。其后即使重扫失败也不能解除删除保护。
     markRemovedFromVault(rel, root)
     if (state.vaultRoot !== root) return
+    check?.()
+    if (platform) {
+      saveRecents(loadRecents().filter(e => e.rel !== rel && !e.rel.startsWith(rel + '/')))
+      gitPanel?.refresh()
+      if (node?.type === 'folder') startIndexPolling()
+    }
     try { await removeIndexDoc(rel) } catch (_) {}
     const tree = await scanVault(root)
     if (state.vaultRoot !== root) return
@@ -3201,10 +3541,9 @@ async function deleteVaultFile(rel, name) {
 
 function highlightActiveFile() {
   els.tree.querySelectorAll('.tree-file.active').forEach((el) => el.classList.remove('active'))
-  if (state.currentFile) {
-    const el = els.tree.querySelector(`.tree-file[data-path="${cssEscape(state.currentFile)}"]`)
-    if (el) el.classList.add('active')
-  }
+  const active = state.currentFile && els.tree.querySelector('.tree-file[data-path="' + cssEscape(state.currentFile) + '"]')
+  if (active) active.classList.add('active')
+  platform?.treeView.highlight(els.tree, active)
 }
 
 // —— 标签页（文档 tabs）——
@@ -3258,7 +3597,19 @@ async function switchToTab(id) {
   const tab = tabs.get(id)
   if (!tab) return
   if (tabs.active() && tabs.active().id === id) return // 点的就是当前标签
-  try { await openDocInPane(panes.focused, tab, { preview: !!tab.preview }) }
+  const reading = readingNavigation()
+  try {
+    await openDocInPane(panes.focused, tab, { preview: !!tab.preview })
+    // Clicking a tab blurs the old editing surface. Rebind the native
+    // selection on keyboards, unless the user has already focused another
+    // control during the read. Touch navigation must not pop up the IME.
+    if (tabs === ftabs() && tabs.active() === tab && tab.rel === state.currentFile && state.mode === 'md' &&
+        !paneCtx(panes.focused).loading && document.activeElement === document.body &&
+        !reading && !readingNavigation() &&
+        !document.querySelector('dialog[open], [aria-modal="true"]:not([hidden]):not(.hidden), #app[inert]')) {
+      editor.focus()
+    }
+  }
   catch (e) { await messageDialog(t('status.openFailed', { msg: errText(e) })) }
 }
 
@@ -3350,6 +3701,10 @@ async function openPaneTab(paneId, strip, doc, preview) {
  * 高亮与面板，根变了才重扫树 / 重建索引 / 重载插件（预览浏览不能每次都重扫）。
  */
 async function loadDocIntoPane(paneId, doc, confirmed = null) {
+  if (isCanvasPath(doc.rel)) {
+    if (paneId !== panes.canvasPane) throw new Error(t('pn.canvasSplit'))
+    doc = { ...doc, canvas: true }
+  }
   const ctx = paneCtx(paneId)
   const inst = panes.editors.get(paneId)
   const epoch = ctx.navigationEpoch
@@ -3360,6 +3715,7 @@ async function loadDocIntoPane(paneId, doc, confirmed = null) {
   return withSaveLock('load\0' + paneId, async () => {
     if (!live()) return false
     ctx.loading = turn
+    if (paneId === panes.focused) syncDocumentTools()
     const prev = { vaultRoot: ctx.vaultRoot, rel: ctx.rel, scratch: ctx.scratch, note: ctx.note, dirty: ctx.dirty }
     const prevGlobal = { root: state.vaultRoot, file: state.currentFile, scratch: state.scratch, mode: state.mode }
     const rootChangedNow = rootChanged(ctx.vaultRoot, doc.root)
@@ -3367,6 +3723,7 @@ async function loadDocIntoPane(paneId, doc, confirmed = null) {
     try {
       if (ctx.dirty && !confirmed) throw new Error(t('note.editChanged'))
       if (confirmed && !confirmed.snap.note.current(confirmed.snap)) throw new Error(t('note.editChanged'))
+      panes.findBars.get(paneId)?.close(false)
       inst.setEditable(false)
       const snapshot = doc.canvas ? null : confirmed?.disk || await readNoteWithVersion(doc.root, doc.rel)
       const label = doc.scratch ? await joinPath(doc.root, doc.rel) : doc.rel
@@ -3375,6 +3732,8 @@ async function loadDocIntoPane(paneId, doc, confirmed = null) {
         throw new Error(t('note.editChanged'))
       }
       saveHint.hide()
+      panes.hlBars.get(paneId)?.hide()
+      rememberTab(paneId, inst, prev)
       Object.assign(ctx, { vaultRoot: doc.root, rel: doc.rel, scratch: !!doc.scratch, dirty: false, note: null })
       if (paneId === panes.focused) {
         if (!confirmed) state.tempImportRoot = ''
@@ -3383,18 +3742,25 @@ async function loadDocIntoPane(paneId, doc, confirmed = null) {
         setVaultRoot(doc.root)
       }
       if (doc.canvas) {
-        await openCanvas(doc.rel)
+        await openCanvas(doc.rel, valid)
       } else {
-        if (paneId === panes.focused) setMode('md')
-        await loadMarkdownIntoEditor(inst, noteText(snapshot.content), paneId === panes.focused)
+        if (paneId === panes.focused || paneId === panes.canvasPane) setMode('md', paneId)
+        const reading = tabReading(paneId, doc, snapshot)
+        await loadMarkdownIntoEditor(inst, noteText(snapshot.content), valid, reading)
         if (!valid()) return false
         bindNote(paneId, snapshot)
         showPaneEmpty(paneId, false)
+        // A missing layout coordinate must not undo a successful load.
+        try { inst.restoreReading(reading) } catch { /* no layout */ }
       }
       if (!valid()) return false
       installed = true
       void prev.note?.detach()
+      void ctx.canvasDraft?.detach()
+      ctx.canvasDraft = null
+      if (doc.canvas) bindCanvasDraft(ctx)
       ctx.loading = null
+      if (paneId === panes.focused) syncDocumentTools()
       clearRemovedFromVault(paneId)
       markPaneDirty(paneId, false)
       resetBackupTimer()
@@ -3404,7 +3770,11 @@ async function loadDocIntoPane(paneId, doc, confirmed = null) {
       }
       if (snapshot) pluginManager?.fireFileOpen(doc.rel, snapshot.content, doc.root)
       if (paneId === panes.focused) {
-        if (rootChangedNow) {
+        // The initial Harmony Picker grant already populated the tree and
+        // started batched indexing. Restoring a tab into an empty pane changes
+        // its local root only. Restarting would read the first batch twice.
+        const sameGrant = platform && prevGlobal.root === doc.root && state.vaultFromFolder
+        if (rootChangedNow && !sameGrant) {
           if (ctx.scratch || state.singleFile || !prevGlobal.root) {
             state.tree = []
             renderSingleFileTree(doc.rel)
@@ -3438,12 +3808,15 @@ async function loadDocIntoPane(paneId, doc, confirmed = null) {
           pluginManager?.reload()
         }
         if (state.mode !== prevGlobal.mode) setMode(prevGlobal.mode)
+      } else if (paneId === panes.canvasPane) {
+        setMode(isCanvasPath(prev.rel) ? 'canvas' : 'md', paneId)
       }
       throw e
     } finally {
       if (valid()) {
         ctx.loading = null
         inst.setEditable(!!ctx.rel)
+        if (paneId === panes.focused) syncDocumentTools()
       }
     }
   })
@@ -3531,6 +3904,8 @@ function clearPane(paneId) {
   ctx.loading = null
   void ctx.note?.detach()
   ctx.note = null
+  void ctx.canvasDraft?.detach()
+  ctx.canvasDraft = null
   ctx.removedFromVault = false
   syncNoteNotice()
   ctx.vaultRoot = null
@@ -3538,6 +3913,7 @@ function clearPane(paneId) {
   ctx.scratch = false
   ctx.dirty = false
   const inst = panes.editors.get(paneId)
+  panes.findBars.get(paneId)?.close(false)
   if (inst) inst.setMarkdown('')
   showPaneEmpty(paneId, true)
   if (paneId === panes.focused) {
@@ -3547,11 +3923,16 @@ function clearPane(paneId) {
     updateDocStats() // setMode 里的刷新发生在清空之前，这里补一次归零
     els.filename.textContent = t('ui.noDocOpen')
     els.filename.classList.remove('dirty')
+    if (platform) {
+      syncDocumentTools()
+      refreshLinkPanels()
+    }
   }
 }
 
 // 空态提示：窗格里没有文档时盖一句引导（分栏后新窗格 / 关掉文档的窗格会看到）
 function showPaneEmpty(paneId, on) {
+  if (on) panes.hlBars.get(paneId)?.hide()
   const body = panes.contents.get(paneId)
   if (!body) return
   // 空态把行号装订线一起藏掉：PM 的空段落仍会被行号插件算作第 1 行，
@@ -3562,7 +3943,8 @@ function showPaneEmpty(paneId, on) {
     if (!hint) {
       hint = document.createElement('div')
       hint.className = 'nl-pane-empty'
-      hint.textContent = t('pn.emptyHint')
+      if (platform?.populateEmpty) platform.populateEmpty(hint)
+      else hint.textContent = t('pn.emptyHint')
       body.appendChild(hint)
     }
   } else if (hint) {
@@ -3601,7 +3983,7 @@ function leaveCurrentVault(root) {
   resetToNoDoc()
   // 搜索结果还挂着旧库的命中：点进去会用新根打开一个同名（或不存在）的文件
   els.searchInput.value = ''
-  els.searchResults.innerHTML = ''
+  resetVaultResults()
   return true
 }
 
@@ -3686,7 +4068,7 @@ function remapScratchRename(from, to, root) {
 // 兼容入口：文件树 / wikilink / 搜索 / 命令面板 / 最近打开都经它落焦点窗格。
 // preview = true 是预览入口（拖入打开 / 单实例二次唤起），false 是固定入口（文件树 / 其余全部）。
 // 图片附件走独立查看器，不切换当前文档、不触发脏状态确认。
-async function openFile(rel, preview = false) {
+async function openFile(rel, preview = false, { edit = false } = {}) {
   if (!state.vaultRoot) return
   if (isImagePath(rel)) {
     openImage(rel, { vaultRoot: state.vaultRoot })
@@ -3695,6 +4077,14 @@ async function openFile(rel, preview = false) {
   const ctx = paneCtx(panes.focused)
   const emptyBody = panes.contents.get(panes.focused)
   const emptyShown = !!(emptyBody && emptyBody.querySelector('.nl-pane-empty'))
+  // Touch navigation should not raise the keyboard even on a wide screen.
+  // A new note still opens for editing. A late read must not steal focus
+  // from a different pane or a different note.
+  const reading = readingNavigation()
+  const focusForEditing = () => {
+    if (platform && (panes.ctx.get(panes.focused) !== ctx || ctx.rel !== rel || ctx.loading)) return
+    if (edit || (!reading && !readingNavigation())) editor.focus()
+  }
   if (ctx.rel === rel && !emptyShown) {
     // 点的就是当前文档：固定入口把预览标签转正；预览入口只把焦点给编辑器
     if (!preview) {
@@ -3702,7 +4092,7 @@ async function openFile(rel, preview = false) {
       const act = tabs && tabs.active()
       if (act && act.preview) tabs.pin(act.id)
     }
-    editor.focus()
+    focusForEditing()
     return
   }
   try {
@@ -3712,7 +4102,7 @@ async function openFile(rel, preview = false) {
       { preview },
     )
     setStatus(t('status.opened', { rel }))
-    editor.focus()
+    focusForEditing()
   } catch (e) {
     await messageDialog(t('status.openFailed', { msg: e }))
     // 打不开多半是这一条已被外部删走 / 移走：重扫一次，别让死行留在树上等人再点
@@ -3747,18 +4137,20 @@ function formatFileTime(ms) {
 }
 
 // —— 画布模式切换 / 打开 / 新建 ——
-function setMode(mode) {
-  state.mode = mode
+function setMode(mode, paneId = panes.focused) {
+  const mounts = panes.mounts.get(paneId)
+  const inst = panes.editors.get(paneId)
+  if (!mounts) return
+  if (paneId === panes.focused) state.mode = mode
   const canvasOn = mode === 'canvas'
-  // 切画布前先退出源码模式（同步回灌模型），避免源码容器盖住画布
-  if (canvasOn && editor && editor.isSourceMode()) {
-    editor.exitSource()
-  }
+  if (canvasOn) panes.findBars.get(paneId)?.close(false)
+  // 画布只隐藏两个编辑区。不要在后台解析已离开的源码，迟到的结果会盖住画布。
   // md 态下若仍在源码模式，保持主编辑器隐藏、源码容器可见（供 openFile 调 setMode('md') 时不破坏源码态）
-  const inSource = !canvasOn && !!editor && editor.isSourceMode()
-  els.editor.classList.toggle('hidden', canvasOn || inSource)
-  els.sourceMount && els.sourceMount.classList.toggle('hidden', !inSource)
-  els.canvasMount.classList.toggle('hidden', !canvasOn)
+  const inSource = !canvasOn && inst?.isSourceMode()
+  mounts.editorDiv.classList.toggle('hidden', canvasOn || inSource)
+  mounts.sourceDiv?.classList.toggle('hidden', !inSource)
+  mounts.canvasDiv.classList.toggle('hidden', !canvasOn)
+  if (paneId !== panes.focused) return
   if (frontmatterPanel) frontmatterPanel.refresh() // 画布态下属性面板转为占位
   updateDocStats()
   syncFmtBars()
@@ -3766,24 +4158,18 @@ function setMode(mode) {
 
 // 画布打开（内容装载；标签入列由 openDocInPane 负责）。
 // 画布视图单实例，只在画布窗格（canvasPane）里开。
-async function openCanvas(path) {
+async function openCanvas(path, valid) {
+  const id = panes.canvasPane
+  const mount = panes.mounts.get(id).canvasDiv
+  mount.inert = true
   try {
-    if (panes.focused !== panes.canvasPane) {
-      setStatus(t('pn.canvasSplit')) // 画布视图单实例，分栏下只能在画布窗格开
-      return
-    }
-    setMode('canvas') // 先显示容器，open 内的 fitView 才能拿到真实尺寸（否则 0×0 会把节点甩到左上角）
-    await canvasView.open(path)
-    const ctx = paneCtx(panes.canvasPane)
-    ctx.dirty = false
-    els.filename.textContent = path
-    showPaneEmpty(panes.canvasPane, false)
-    setStatus(t('status.canvasOpened', { path }))
-    resetBackupTimer()
-  } catch (e) {
-    // 不在这里弹窗：openDocInPane 会摘掉刚入列的标签，由最外层调用方统一报错
-    throw e
-  }
+    setMode('canvas', id)
+    await canvasView.open(path, valid)
+    if (!valid()) return
+    showPaneEmpty(id, false)
+    if (platform && panes.focused === id) onMetaChange({ outline: [], tags: [] })
+    if (panes.focused === id) setStatus(t('status.canvasOpened', { path }))
+  } finally { mount.inert = false }
 }
 
 async function newCanvas() {
@@ -3802,11 +4188,19 @@ async function newCanvas() {
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
   const name = t('doc.canvasName') + '-' + stamp + '.canvas'
   try {
-    setMode('canvas') // 先显示容器，newBlank 里 centerWorld 才能拿到真实尺寸
-    await canvasView.newBlank(name)
-    await canvasView.save() // 先落盘一个空画布，使其出现在文件树
-    renderTree(await scanVault(state.vaultRoot))
-    await openDocInPane(panes.canvasPane, { root: state.vaultRoot, rel: name, scratch: false, canvas: true })
+    const root = state.vaultRoot
+    if (platform) {
+      // Create exclusively before switching tabs. A denied write must leave the current document alone.
+      await platform.createCanvas(root, name, JSON.stringify(blankCanvas(), null, 2))
+    } else {
+      setMode('canvas')
+      await canvasView.newBlank(name)
+      await canvasView.save(root)
+    }
+    if (root !== state.vaultRoot) return
+    renderTree(await scanVault(root))
+    if (root !== state.vaultRoot) return
+    await openDocInPane(panes.canvasPane, { root, rel: name, scratch: false, canvas: true })
     setStatus(t('status.canvasCreated', { name }))
   } catch (e) {
     await messageDialog(t('msg.canvasCreateFailed', { err: (e && e.message) || e }))
@@ -3833,6 +4227,12 @@ async function savePane(paneId, manual = true) {
     if (manual && paneId === panes.focused) setStatus(t('status.nothingToSave'))
     return
   }
+  if (platform?.accessLost()) {
+    if (manual && paneId === panes.canvasPane) canvasView.commitEdit()
+    await (ctx.note || ctx.canvasDraft)?.flush()
+    if (manual) document.getElementById('oh-reconnect')?.focus()
+    return false
+  }
   // 自动保存永不重建已删文件。普通笔记按 Ctrl+S 时只在原位置仍空缺的情况下重建。
   if (!manual && ctx.removedFromVault) {
     ctx.lastSaveError = t('msg.diskRemovedNoSave')
@@ -3845,17 +4245,31 @@ async function savePane(paneId, manual = true) {
   if (manual && isFocus && !ctx.note?.issue && state.tempImportRoot && normVaultPath(ctx.vaultRoot) === normVaultPath(state.tempImportRoot)) {
     return saveTempAsFormal()
   }
-  const root = ctx.vaultRoot, rel = ctx.rel, note = ctx.note
+  const root = ctx.vaultRoot, rel = ctx.rel, note = ctx.note, board = ctx.canvasDraft
   const lockKey = root + '\0' + rel
   return withSaveLock(lockKey, async () => {
     // 要求装载会话也相同。关掉再打开同一条路径后，编辑版本号可能又从零开始。
-    if (panes.ctx.get(paneId) !== ctx || ctx.loading || ctx.note !== note ||
+    if (panes.ctx.get(paneId) !== ctx || ctx.loading || ctx.note !== note || ctx.canvasDraft !== board ||
         ctx.rel !== rel || ctx.vaultRoot !== root || panes.editors.get(paneId) !== inst) return false
     if (!manual && ctx.removedFromVault) return false
     try {
       if (isCanvasPath(rel) && paneId === panes.canvasPane) {
+        if (canvasView.currentRel() !== rel) return false
         if (manual) canvasView.commitEdit()
-        if (!(await canvasView.save())) return false
+        if (canvasView.busy()) return false
+        if (!ctx.dirty && !ctx.removedFromVault) return true
+        if (board) {
+          const version = canvasView.getVersion()
+          await board.flush()
+          if (!board.current() || canvasView.getVersion() !== version || ctx.rel !== rel || ctx.loading ||
+              ctx.vaultRoot !== root || (!manual && ctx.removedFromVault)) return false
+          if (!manual && board.issue) return false
+        }
+        if (!(await canvasView.save(root))) return false
+        finishCanvasDraft(ctx)
+        ctx.lastSaveError = ''
+        clearRemovedFromVault(paneId)
+        if (platform) gitPanel?.refresh()
         setStatus(manual
           ? t('status.saved', { name: rel, time: timeStr() })
           : t('status.autoSaved', { name: rel, time: timeStr() }))
@@ -3902,11 +4316,32 @@ async function savePane(paneId, manual = true) {
       if (manual && paneId === panes.focused) {
         snapshotPanel?.refresh()
         gitPanel?.refresh()
+      } else if (platform && state.vaultRoot === root) {
+        gitPanel?.refreshAfterSave(root)
       }
       return !ctx.dirty
     } catch (e) {
-      if (ctx.note !== note || ctx.rel !== rel || ctx.vaultRoot !== root) return false
+      if (ctx.note !== note || ctx.canvasDraft !== board || ctx.rel !== rel || ctx.vaultRoot !== root) return false
       ctx.lastSaveError = errText(e)
+      if (board && board.current() && !ctx.loading) {
+        board.issue = ['conflict', 'not_found', 'exists'].includes(e.code) ? 'conflict'
+          : e.code === 'uncertain' ? 'uncertain' : 'failed'
+        syncNoteNotice()
+        if (!manual || e.code === 'permission_lost') return false
+        const snap = board.capture()
+        let disk, error
+        try { disk = await platform.canvas.read(root, rel) }
+        catch (readError) { error = errText(readError) }
+        if (!board.current(snap) || ctx.loading) return false
+        // Comparing a board must never rebase the pending write onto somebody
+        // else's revision. The only write offered here creates a new file.
+        const choice = await reviewNote({
+          rel, mine: snap.content, disk, issue: board.issue, copyOnly: true,
+          error: board.issue === 'failed' ? ctx.lastSaveError : error,
+          draftError: board.draftError && errText(board.draftError), draftedAt: board.draftedAt,
+        })
+        return choice === 'copy' && board.current(snap) && !ctx.loading && savePaneAs(paneId)
+      }
       if (note && !note.issue) note.issue = 'failed'
       syncNoteNotice()
       if (manual) await messageDialog(t('msg.saveFailedDlg', { err: errText(e) }))
@@ -3925,6 +4360,40 @@ async function savePaneAs(paneId, suggested) {
   const ctx = paneCtx(paneId)
   const inst = panes.editors.get(paneId)
   const note = ctx.note
+  if (platform?.canvas && paneId === panes.canvasPane && isCanvasPath(ctx.rel)) {
+    canvasView.commitEdit()
+    if (canvasView.busy() || !ctx.canvasDraft?.current()) return false
+    const version = canvasView.getVersion(), original = ctx.rel, draft = ctx.canvasDraft
+    try {
+      const copy = await platform.canvas.saveCopy(copyName(original), canvasView.serialize())
+      if (!copy || !draft.current() || ctx.rel !== original || ctx.vaultRoot !== copy.root || ctx.loading) return false
+      canvasView.retarget(original, copy.rel, version)
+      ctx.rel = copy.rel
+      ctx.lastSaveError = ''
+      clearRemovedFromVault(paneId)
+      const tabs = panes.strips.get(paneId)?.tabs
+      const tab = tabs?.active()
+      if (tab) tabs.update(tab.id, { root: copy.root, rel: copy.rel, canvas: true })
+      draft.retarget(copy.root, copy.rel)
+      if (!ctx.dirty) finishCanvasDraft(ctx)
+      else draft.edited()
+      if (paneId === panes.focused) {
+        state.currentFile = copy.rel
+        els.filename.textContent = copy.rel
+        highlightActiveFile()
+      }
+      recordRecent(copy.root, copy.rel)
+      persistPanes()
+      persistWorkspace()
+      gitPanel?.refresh()
+      syncNoteNotice()
+      setStatus(t('status.savedTo', { abs: copy.label }))
+      return !ctx.dirty
+    } catch (error) {
+      await messageDialog(t('msg.saveFailedDlg', { err: errText(error) }))
+      return false
+    }
+  }
   if (!ctx.rel || !inst || !note?.current() || isCanvasPath(ctx.rel)) return false
   const snap = note.capture()
   try {
@@ -4105,32 +4574,42 @@ async function onOpenWiki(name, { newPane = false } = {}) {
     setStatus(t('status.needVaultFolder'))
     return
   }
+  const root = state.vaultRoot, from = state.currentFile, source = editor
+  const check = platform?.captureAccess()
+  const hash = platform ? name.indexOf('#') : -1
+  const section = hash < 0 ? '' : name.slice(hash + 1).trim()
+  if (hash >= 0) name = name.slice(0, hash).trim()
+  if (!name) { source?.jumpToAnchor(section); return }
+  const current = () => state.vaultRoot === root && state.currentFile === from && editor === source
   try {
-    const res = await resolveWikiLink(state.vaultRoot, state.currentFile || '', name)
+    const res = await resolveWikiLink(root, from || '', name)
+    // A delayed index must not navigate the user back from a new tab or
+    // offer "create" after a change of folder or authorization.
+    if (!current()) return
+    check?.()
     if (res.exists) {
       if (newPane) await openInSplitPane(res.path)
       else await openFile(res.path)
+      if (section && state.vaultRoot === root && state.currentFile === res.path) editor.jumpToAnchor(section)
       return
     }
+    if (!(await confirmDialog(t('dlg.wikiMissingDoc', { name }), t('dlg.wikiNewDocTitle')))) return
+    if (!current()) return
+    check?.()
+    const rel = await createMdFile(root, name, '# ' + name + '\n\n')
+    const tree = await scanVault(root)
+    check?.()
+    if (!current()) return
+    renderTree(tree)
     if (newPane) {
-      // 不存在的页面走「是否新建」确认框，新窗格模式下先不拆，避免取消后留一个空窗格
-      if (!(await confirmDialog(t('dlg.wikiMissingDoc', { name }), t('dlg.wikiNewDocTitle')))) return
-      const rel = await createMdFile(state.vaultRoot, name, `# ${name}\n\n`)
-      renderTree(await scanVault(state.vaultRoot))
       await openInSplitPane(rel)
-      try { await updateIndexDoc(rel, `# ${name}\n\n`) } catch (_) {}
-      return
-    }
-    const create = await confirmDialog(t('dlg.wikiMissingDoc', { name }), t('dlg.wikiNewDocTitle'))
-    if (!create) return
-    const rel = await createMdFile(state.vaultRoot, name, `# ${name}\n\n`)
-    renderTree(await scanVault(state.vaultRoot))
-    state.currentFile = null
-    state.dirty = false
-    await openFile(rel)
+    } else await openFile(rel)
     // 让索引立刻感知新文档
-    try { await updateIndexDoc(rel, `# ${name}\n\n`) } catch (_) {}
+    if (state.vaultRoot === root) {
+      try { await updateIndexDoc(rel, '# ' + name + '\n\n') } catch (_) {}
+    }
   } catch (e) {
+    if (!current() || platform?.accessLost()) return
     await messageDialog(t('msg.opFailed', { err: e }))
   }
 }
@@ -4180,6 +4659,9 @@ function renderOutlineToolbar(setMode) {
 }
 
 function onMetaChange({ outline, tags }) {
+  // The hidden Markdown editor can finish a pending source update after
+  // its pane has switched to a canvas. Never show that note's metadata.
+  if (platform && state.mode === 'canvas') { outline = []; tags = [] }
   outlineItems = Array.isArray(outline) ? outline : []
   renderOutline()
 
@@ -4191,6 +4673,7 @@ function onMetaChange({ outline, tags }) {
     chip.textContent = '#' + tag
     chip.title = t('tags.searchInVault')
     chip.addEventListener('click', () => {
+      if (platform && !platform.drawers?.search()) { setSidebar(false); setSideTab('files') }
       els.searchInput.value = '#' + tag
       runSearch('#' + tag)
     })
@@ -4203,22 +4686,25 @@ function onMetaChange({ outline, tags }) {
 
 // —— 全局标签视图：列出全库标签 + 计数；点标签展开含该标签的文档，点文档跳转 ——
 let activeGlobalTag = null
-async function refreshGlobalTags() {
+async function refreshGlobalTags(keepOpen = false) {
   const box = els.tagsGlobal
   const docBox = els.tagsGlobalDocs
   if (!box) return
+  const reopen = keepOpen ? activeGlobalTag : null
+  const root = state.vaultRoot
   activeGlobalTag = null
   if (docBox) {
     docBox.innerHTML = ''
     docBox.classList.remove('show')
   }
   if (!state.vaultRoot || !state.indexReady) {
-    box.innerHTML = '<div class="muted">' + (state.vaultRoot ? t('common.indexBuilding') : t('tags.vaultHint')) + '</div>'
+    box.innerHTML = '<div class="muted">' + (state.vaultRoot ? indexFailure || t('common.indexBuilding') : t('tags.vaultHint')) + '</div>'
     return
   }
   let tags = []
   try {
     tags = await listAllTags()
+    if (root !== state.vaultRoot || !state.indexReady) return
   } catch (_) {
     box.innerHTML = '<div class="muted">' + t('tags.loadFailed') + '</div>'
     return
@@ -4240,6 +4726,7 @@ async function refreshGlobalTags() {
     chip.title = t('tags.viewDocs', { tag })
     chip.addEventListener('click', () => toggleTagDocs(tag, chip))
     box.appendChild(chip)
+    if (tag === reopen) toggleTagDocs(tag, chip)
   })
 }
 
@@ -4262,6 +4749,7 @@ async function toggleTagDocs(tag, chip) {
   } catch (_) {
     docs = []
   }
+  if (activeGlobalTag !== tag || !chip?.isConnected) return
   docBox.innerHTML = ''
   const head = document.createElement('div')
   head.className = 'tag-docs-head'
@@ -4287,12 +4775,15 @@ async function toggleTagDocs(tag, chip) {
 // —— P1#1 双向链接面板 ——
 async function refreshLinkPanels() {
   if (!state.currentFile || !state.indexReady) {
-    els.backlinks.innerHTML = '<div class="link-empty">' + (state.indexReady ? t('links.empty') : t('common.indexBuilding')) + '</div>'
-    els.outgoing.innerHTML = '<div class="link-empty">' + (state.indexReady ? t('links.empty') : t('common.indexBuilding')) + '</div>'
+    const hint = state.indexReady ? t('links.empty') : indexFailure || t('common.indexBuilding')
+    els.backlinks.innerHTML = '<div class="link-empty">' + hint + '</div>'
+    els.outgoing.innerHTML = '<div class="link-empty">' + hint + '</div>'
     return
   }
   try {
-    const [bl, og] = await Promise.all([queryBacklinks(state.currentFile), queryOutgoing(state.currentFile)])
+    const root = state.vaultRoot, rel = state.currentFile
+    const [bl, og] = await Promise.all([queryBacklinks(rel), queryOutgoing(rel)])
+    if (rel !== state.currentFile || root !== state.vaultRoot || !state.indexReady) return
     renderLinkList(els.backlinks, bl, t('links.noBacklinks'))
     renderLinkList(els.outgoing, og, t('links.noOutgoing'))
   } catch (e) {
@@ -4318,26 +4809,69 @@ function renderLinkList(container, list, emptyText) {
 
 // —— P1#2 全局搜索 ——
 let searchDebounce = null
+function resetVaultResults(message = '') {
+  els.searchInput.removeAttribute('aria-activedescendant')
+  els.searchInput.setAttribute('aria-expanded', 'false')
+  els.searchResults.textContent = message
+}
+
+function navigateVaultResults(e) {
+  if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+  if (e.key === 'Escape') {
+    clearTimeout(searchDebounce)
+    els.searchInput.value = ''
+    resetVaultResults()
+    return
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) return
+  if (platform && e.key === 'ArrowDown' && !els.searchInput.value.trim() && platform.treeView.focus(els.tree)) {
+    e.preventDefault()
+    return
+  }
+  const hits = [...els.searchResults.querySelectorAll('.search-hit')]
+  if (!hits.length) return
+  e.preventDefault()
+  const active = hits.findIndex(el => el.getAttribute('aria-selected') === 'true')
+  if (e.key === 'Enter') {
+    hits[Math.max(0, active)].click()
+    return
+  }
+  const step = e.key === 'ArrowDown' ? 1 : -1
+  const next = active === -1 ? (step === 1 ? 0 : hits.length - 1) : (active + step + hits.length) % hits.length
+  if (active >= 0) hits[active].setAttribute('aria-selected', 'false')
+  hits[next].setAttribute('aria-selected', 'true')
+  els.searchInput.setAttribute('aria-activedescendant', hits[next].id)
+  hits[next].scrollIntoView({ block: 'nearest' })
+}
+
 function onSearchInput() {
   if (searchDebounce) clearTimeout(searchDebounce)
+  // Discard obsolete results before Enter can open a hit from the old term.
+  resetVaultResults()
   searchDebounce = setTimeout(() => runSearch(els.searchInput.value), 220)
 }
 async function runSearch(q) {
   const query = (q || '').trim()
-  if (!query || !state.indexReady) {
-    els.searchResults.innerHTML = ''
+  const poll = indexPoll, root = state.vaultRoot
+  if (!query || !state.indexReady || platform?.accessLost()) {
+    resetVaultResults(platform && root && query && !indexFailure && !platform.accessLost() ? t('common.indexBuilding') : '')
     return
   }
   try {
     const hits = await searchVault(query, 40)
-    els.searchResults.innerHTML = ''
+    if (poll !== indexPoll || root !== state.vaultRoot || query !== els.searchInput.value.trim() || platform?.accessLost()) return
+    resetVaultResults()
     if (!hits.length) {
       els.searchResults.innerHTML = '<div class="search-empty">' + t('search.noMatch') + '</div>'
       return
     }
-    hits.forEach((h) => {
+    els.searchInput.setAttribute('aria-expanded', 'true')
+    hits.forEach((h, i) => {
       const card = document.createElement('div')
       card.className = 'search-hit'
+      card.id = 'nl-search-result-' + i
+      card.setAttribute('role', 'option')
+      card.setAttribute('aria-selected', 'false')
       const badge =
         h.matchedBy === 'title' ? '<span class="search-hit-badge">' + t('search.badgeTitle') + '</span>'
         : h.matchedBy === 'tag' ? '<span class="search-hit-badge">' + t('search.badgeTag') + '</span>'
@@ -4358,6 +4892,24 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 }
 
+// 鸿蒙的单文件导出经系统选择器保存。整库用同一批已校验的文档，
+// 单篇则保留编辑器里尚未写盘的正文。
+function exportPortable(format) {
+  const features = getFeatures(settingsStore)
+  const root = state.vaultRoot
+  const all = format === 'vaultSlides'
+  return platform.exportPage(format, {
+    path: state.currentFile, text: all ? '' : editor.getMarkdown(),
+    vaultName: String(root || '').split(/[\\/]+/).filter(Boolean).at(-1) || 'NoteLume',
+    options: { headingNumbering: features.headingNumbering, listNumbering: features.listNumbering, assets: slidesAssets },
+    shell: buildExportHtml,
+    expand: features.quarkdown ? (body, rel) => {
+      const dir = qdDocDir(root, rel)
+      return evalQd(body, dir, qdLibsDir(root, dir))
+    } : null,
+  })
+}
+
 // —— P1#6 导出 HTML ——
 async function exportHTML() {
   if (!state.currentFile) {
@@ -4368,6 +4920,7 @@ async function exportHTML() {
     setStatus(t('status.canvasNoHtml'))
     return
   }
+  if (platform) return exportPortable('html')
   try {
     const full = editor.getMarkdown()
     // 导出不含 frontmatter：渲染与取标题都只看正文（frontmatter 非正文）
@@ -4404,6 +4957,31 @@ async function withPrintDocTitle(task) {
 }
 
 async function printViaDialog() {
+  if (platform) {
+    const pane = panes.focused, ctx = panes.ctx.get(pane)
+    const mode = state.mode, canvas = mode === 'canvas'
+    const instance = canvas ? canvasView : currentMarkdown()
+    const session = canvas ? ctx?.canvasDraft : ctx?.note
+    if (!state.currentFile || ctx?.loading || !instance || !session?.current()) return setStatus(t('status.openDocFirst'))
+    if (canvas) instance.commitEdit()
+    const version = instance.getVersion()
+    const source = !canvas && instance.isSourceMode()
+    const features = getFeatures(settingsStore)
+    const root = state.vaultRoot, path = state.currentFile
+    return platform.exportPdf({
+      path, canvas, features,
+      text: !canvas && (instance.isVirtual() || source) ? instance.getMarkdown() : null,
+      expand: features.quarkdown ? body => {
+        const dir = qdDocDir(root, path)
+        return evalQd(body, dir, qdLibsDir(root, dir))
+      } : null,
+      current: () => panes.focused === pane && panes.ctx.get(pane) === ctx && !ctx.loading &&
+        root === state.vaultRoot && path === state.currentFile && mode === state.mode &&
+        session.current() && instance.getVersion() === version &&
+        (canvas ? instance === canvasView && !instance.busy() :
+          instance === currentMarkdown() && source === instance.isSourceMode()),
+    })
+  }
   if (state.mode === 'canvas') {
     await withPrintDocTitle(() => { window.print() })
     return
@@ -4431,6 +5009,7 @@ async function exportSlides() {
     setStatus(t('status.canvasNoSlides'))
     return
   }
+  if (platform) return exportPortable('slides')
   try {
     const full = editor.getMarkdown()
     let md = splitFrontmatter(full).body
@@ -4518,6 +5097,10 @@ async function exportVaultSlides() {
     setStatus(t('status.siteNeedVault'))
     return
   }
+  if (platform) {
+    if (attachmentsHaveUnsavedChanges() && !await platform.confirmSavedExport()) return
+    return exportPortable('vaultSlides')
+  }
   const segs = String(state.vaultRoot).split(/[\\/]+/).filter(Boolean)
   const vaultName = segs[segs.length - 1] || 'Slides'
   const abs = await pickSaveAs(vaultName + '.slides.html')
@@ -4561,7 +5144,9 @@ async function qdInstallPackageDialog() {
   try {
     setStatus(t('status.qdPkgInstalling', { ref }))
     const installed = await qdPackageInstall(ref)
+    refreshQdPreviews()
     setStatus(t('status.qdPkgInstalled', { ref: installed }))
+    if (platform) await messageDialog(t('status.qdPkgInstalled', { ref: installed }))
   } catch (e) {
     await messageDialog(t('msg.qdPkgFailed', { err: (e && e.message) || e }))
   }
@@ -4572,6 +5157,15 @@ async function exportSiteFull() {
     setStatus(t('status.siteNeedVault'))
     return
   }
+  if (platform && attachmentsHaveUnsavedChanges() && !await platform.confirmSavedExport()) return
+  if (platform) return platform.exportBundle('site', options => exportSite({
+    ...options,
+    headingNumbering: getFeatures(settingsStore).headingNumbering,
+    listNumbering: getFeatures(settingsStore).listNumbering,
+    evalMd: getFeatures(settingsStore).quarkdown
+      ? (body, docDir) => evalQd(body, docDir, qdLibsDir(options.vaultRoot, docDir))
+      : null,
+  }))
   const outDir = await pickFolder()
   if (!outDir) return
   setStatus(t('status.siteExportStart'))
@@ -4612,6 +5206,8 @@ async function exportPlainMdFull() {
     setStatus(t('status.siteNeedVault'))
     return
   }
+  if (platform && attachmentsHaveUnsavedChanges() && !await platform.confirmSavedExport()) return
+  if (platform) return platform.exportBundle('markdown', exportPlainMd)
   const outDir = await pickFolder()
   if (!outDir) return
   setStatus(t('plain.building'))
@@ -4636,6 +5232,7 @@ function buildExportHtml(title, body, headingNumbering = false, listNumbering = 
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)}</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.18.11/dist/katex.min.css">
 <style>
@@ -4727,18 +5324,32 @@ function registerAppCommands() {
   // 源码模式同样可用：那边查的是 CodeMirror 的原文，高亮 / 定位 / 替换都走 CM
   // （原先这里带 !editor.isSourceMode()，源码态按 Ctrl+F 一点反应都没有）
   app('app.findInDoc', 'Mod-f', () => {
-    if (editor && state.mode === 'md') findBar && findBar.open()
+    if (editor && state.mode === 'md' && !panes.ctx.get(panes.focused)?.loading) {
+      hlBar?.hide()
+      findBar?.open()
+    }
   })
   // Ctrl+H：打开同一查找栏，但焦点落在替换框（替换行常显）
   // mac 上 ⌘H 是系统「隐藏」的角色键，原生菜单会静默丢掉这条快捷键，故 mac 绑 ⌥⌘F
   app('app.replace', 'Mod-h', () => {
-    if (editor && state.mode === 'md') findBar && findBar.open('replace')
+    if (editor && state.mode === 'md' && !panes.ctx.get(panes.focused)?.loading) {
+      hlBar?.hide()
+      findBar?.open('replace')
+    }
   }, 'Mod-Alt-f')
-  app('app.search', 'Mod-Shift-f', () => { setSidebar(false); els.searchInput.focus(); els.searchInput.select() })
+  app('app.search', 'Mod-Shift-f', () => {
+    if (!platform?.drawers?.search()) { setSidebar(false); setSideTab('files') }
+    els.searchInput.focus()
+    els.searchInput.select()
+  })
   // 新建文件（Ctrl+N）：建到系统临时目录，不要求先开知识库；Ctrl+S / 关闭时再选保存位置
   app('app.newFile', 'Mod-n', () => newScratchFile())
   // 重命名当前文件（F2）：复用文件树右键那条（promptDialog + renameItem + 索引重建）
   app('app.renameFile', 'F2', () => {
+    if (platform && els.tree.contains(document.activeElement) && document.activeElement.matches('[data-kind][data-path]')) {
+      const { path, kind } = document.activeElement.dataset
+      return renameEntry(path, baseName(path), kind === 'folder')
+    }
     if (!state.currentFile) {
       setStatus(t('status.noOpenFile'))
       return
@@ -4785,19 +5396,9 @@ function registerAppCommands() {
     // 焦点在输入框（查找栏 / 侧栏搜索 / 源码 CM）里时不抢，那边要的是带格式粘贴
     const el = document.activeElement
     if (el && el.closest && el.closest('input, textarea, .cm-content')) return
-    let text = null
-    try {
-      text = await readClipboardText()
-    } catch (e) {
-      setStatus(t('status.clipFail', { err: errText(e) }))
-      return
-    }
-    if (!text) {
-      setStatus(t('status.clipEmpty'))
-      return
-    }
-    if (editor && state.mode === 'md' && canEditPane(state.currentFile, editor.view.editable)) editor.insertPlainText(text)
-    else setStatus(t('status.noPasteDoc'))
+    const inst = currentMarkdown()
+    if (!inst || !canEditPane(state.currentFile, inst.view.editable)) return setStatus(t('status.noPasteDoc'))
+    await editorClipboardOps(inst).paste()
   })
   // 全选（Ctrl/Cmd+A）：Typora 式分段——光标在表格 / 代码块 / 引用这类容器里时先只选
   // 这一层，再按一次才整篇（机制见 select-all.js）。焦点在输入框或源码态时按原生口径
@@ -4835,6 +5436,7 @@ function registerAppCommands() {
   app('app.appearance', null, () => { if (apSettings) apSettings.open() })
   // 网页剪藏：本地 HTTP 服务（只绑 127.0.0.1，令牌闸门）的开关 / 端口 / 模板 / 自动关联
   app('app.clipSettings', null, () => { if (clipSettings) clipSettings.open() })
+  if (platform?.createClipSettings) app('app.clipNew', null, () => clipSettings?.compose())
   // 分栏（P5 §6.1）：在焦点窗格里横分 / 竖分。编辑区右上角也有同款按钮
   app('app.splitH', null, () => splitFocusedPane('horizontal'))
   app('app.splitV', null, () => splitFocusedPane('vertical'))
@@ -4842,6 +5444,7 @@ function registerAppCommands() {
   app('app.exportSlides', null, () => exportSlides())
   app('app.exportVaultSlides', null, () => exportVaultSlides())
   app('app.qdInstallPackage', null, () => qdInstallPackageDialog())
+  if (platform) app('app.qdVaultFiles', null, () => platform.toggleQdFiles())
   // Quarkdown 求值开关：与设置页「功能开关」同一 setFeature 通道，改完广播全部编辑器重扫装饰
   app('app.qdToggleEval', null, () => {
     const next = !getFeatures(settingsStore).quarkdown
@@ -4906,6 +5509,33 @@ function registerAppCommands() {
 async function inspectOpenNotes(root, reloadClean = false) {
   for (const [id, ctx] of panes.ctx) {
     const { note, rel, vaultRoot } = ctx
+    if (platform && reloadClean && ctx.canvasDraft && id === panes.canvasPane && root === vaultRoot) {
+      const board = ctx.canvasDraft
+      const current = () => board.current() && !ctx.loading && ctx.rel === rel && !canvasView.busy()
+      await withSaveLock(vaultRoot + '\0' + rel, async () => {
+        if (!current() || ctx.removedFromVault) return
+        try {
+          const disk = await platform.canvas.read(vaultRoot, rel)
+          if (!current()) return
+          if (disk.revision === board.revision) {
+            if (board.issue === 'failed') board.issue = null
+          } else if (ctx.dirty) {
+            board.issue = 'conflict'
+            await board.flush()
+          } else {
+            await loadDocIntoPane(id, { root: vaultRoot, rel, canvas: true, scratch: ctx.scratch })
+          }
+        } catch (error) {
+          if (current()) {
+            board.issue = 'failed'
+            ctx.lastSaveError = errText(error)
+            if (ctx.dirty) await board.flush()
+          }
+        }
+        syncNoteNotice()
+      })
+      continue
+    }
     if (!note || ctx.loading || ctx.removedFromVault || (root && root !== vaultRoot)) continue
     if (!reloadClean && (!ctx.dirty || note.issue)) continue
     await withSaveLock(vaultRoot + '\0' + rel, async () => {
@@ -4913,7 +5543,14 @@ async function inspectOpenNotes(root, reloadClean = false) {
       try {
         const disk = await readNoteWithVersion(vaultRoot, rel)
         if (!note.current() || note.rel !== rel || ctx.loading || ctx.removedFromVault) return
-        if (disk.rootId === note.rootId && disk.revision === note.revision) return
+        if (disk.rootId === note.rootId && disk.revision === note.revision) {
+          if (platform && reloadClean && note.issue === 'failed') {
+            note.issue = null
+            ctx.lastSaveError = ''
+            syncNoteNotice()
+          }
+          return
+        }
         if (ctx.dirty) {
           note.issue = 'conflict'
           await note.flush()
@@ -4995,8 +5632,8 @@ function commandCtx() {
     setStatus,
     registry: commandRegistry,
     // editor 命令经编辑器实例执行（面板/设置页「主动执行」用）
-    runEditorCommand: (id) => (editor ? editor.runEditorCommand(id) : false),
-    focusEditor: () => { if (editor) editor.focusEditor() },
+    runEditorCommand: (id) => currentMarkdown()?.runEditorCommand(id) ?? false,
+    focusEditor: () => currentMarkdown()?.focusEditor(),
   }
 }
 
@@ -5027,13 +5664,14 @@ const MENU_NEEDS_MD = new Set(['app.exportWord', 'app.insertImage'])
 const MENU_CHECKED = {
   'app.focusMode': () => localStorage.getItem('nl-focus') === '1',
   'app.typewriterMode': () => localStorage.getItem('nl-typewriter') === '1',
-  'app.toggleSidebar': () => localStorage.getItem('nl-sidebar') !== 'hidden',
+  'app.toggleSidebar': () => platform?.drawers?.visible('files') ?? (localStorage.getItem('nl-sidebar') !== 'hidden'),
   'app.toggleTabbar': () => !tabbarHidden(),
-  'app.toggleInspector': () => !inspectorHidden(),
-  'app.aiPanel': () => !aiPanelHidden(),
+  'app.toggleInspector': () => platform?.drawers?.visible('inspector') ?? !inspectorHidden(),
+  'app.aiPanel': () => platform?.drawers?.visible('ai') ?? !aiPanelHidden(),
   'app.autosave': () => state.autosave.enabled,
-  'app.sourceMode': () => !!(editor && editor.isSourceMode()),
+  'app.sourceMode': () => state.mode === 'md' && !!editor?.isSourceMode(),
   'app.qdToggleEval': () => getFeatures(settingsStore).quarkdown,
+  'app.qdVaultFiles': () => !!platform?.qdFilesEnabled(),
 }
 // 语言命令的勾：当前语言那一项打勾（注册表 title 按当前语言生成，勾用于菜单条与 mac 菜单）
 for (const l of LOCALES) {
@@ -5041,6 +5679,7 @@ for (const l of LOCALES) {
 }
 
 function menuEnabled(id) {
+  if (platform && id === 'app.sourceMode' && !(state.currentFile && state.mode === 'md')) return false
   if (MENU_NEEDS_DOC.has(id) && !state.currentFile) return false
   // PM 编辑命令只在所见即所得的文档上可用（画布 / 未打开文档时置灰）
   if ((id.startsWith('editor.') || MENU_NEEDS_MD.has(id)) && !(state.currentFile && state.mode === 'md')) return false
@@ -5111,11 +5750,18 @@ function onMenuSelect(id) {
 // macOS 通常由菜单吃掉按键，但装配结果不保证一致，故 200ms 内同一命令只执行一次。
 function runViaShortcut(id) {
   if (isPreparingUpdate() || document.querySelector('.nl-note-dialog[open]')) return
+  if (platform && document.querySelector('dialog[open],.nl-docx-overlay,.nl-prompt-overlay')) return
   // 系统预定义项（Cut/Copy/Quit…，id 形如 builtin:*）由原生侧自己处理，不进注册表
   if (!commandRegistry.get(id)) return
-  const now = Date.now()
-  if (now - (lastRunAt.get(id) || 0) < 200) return
-  lastRunAt.set(id, now)
+  // 输入框内的全选可以安全重复执行。快速改查找词时，上一次按键后已经有新文字。
+  // Harmony has no second menu accelerator. Two deliberate presses can
+  // toggle the editor twice faster than the desktop deduplication interval.
+  if (!(id === 'app.selectAll' && document.activeElement?.matches('input, textarea')) &&
+      !(platform && id === 'app.sourceMode')) {
+    const now = Date.now()
+    if (now - (lastRunAt.get(id) || 0) < 200) return
+    lastRunAt.set(id, now)
+  }
   try {
     commandRegistry.run(id, commandCtx())
   } catch (err) {
@@ -5151,13 +5797,13 @@ function menuEditOps() {
     const pm = a.closest('.ProseMirror')
     if (pm) {
       const inst = instOwning(pm)
-      if (inst) return pmClipboardOps(inst)
+      if (inst) return editorClipboardOps(inst)
     }
     const box = a.closest('input, textarea, [contenteditable="true"], .cm-content')
     if (box) return boxClipboardOps(box)
   }
   const inst = panes.editors.get(panes.focused)
-  return inst && state.currentFile && state.mode === 'md' ? pmClipboardOps(inst) : null
+  return inst && state.currentFile && state.mode === 'md' ? editorClipboardOps(inst) : null
 }
 
 async function runWindowRole(name) {
@@ -5178,7 +5824,7 @@ const menuBarRoleHandler = {
     if (ops && ops[role.toLowerCase()]) ops[role.toLowerCase()]()
   },
   enabled: (role) => {
-    if (WINDOW_ROLES.has(role)) return !platform && '__TAURI_INTERNALS__' in window
+    if (WINDOW_ROLES.has(role)) return '__TAURI_INTERNALS__' in window && (!platform || platform.supportsWindow(role))
     if (!EDIT_ROLES.has(role)) return true
     const ops = menuEditOps()
     if (!ops) return false
@@ -5255,6 +5901,8 @@ function initMenuBar() {
   if (corner && toolbar && winBtns) toolbar.insertBefore(corner, winBtns)
   createMenuBar({
     mount: els.menubar,
+    touchAware: !!platform,
+    compact: compactWorkspace,
     helpLabel: () => t('menu.group.help'),
     buildSpec: () => buildMacMenuSpec(menuSpecCtx()),
     row: menuBarRow,
@@ -5396,7 +6044,9 @@ function bindShortcuts() {
     if (inst) inst.setKeymapOverrides(loadKeymapOverrides()) // 编辑器层：应用持久化的重绑
   }
   document.addEventListener('keydown', (e) => {
+    if (platform && (e.isComposing || e.keyCode === 229)) return
     if (document.querySelector('.nl-note-dialog[open]')) return
+    if (platform && document.querySelector('dialog[open],.nl-docx-overlay,.nl-prompt-overlay')) return
     // F 键允许裸按（F2 重命名），其余仍要求至少一个修饰键
     if (!(e.ctrlKey || e.metaKey || e.altKey || /^F([1-9]|1[0-2])$/.test(e.key))) return
     const logical = eventToBinding(e, IS_MAC)
@@ -5404,6 +6054,7 @@ function bindShortcuts() {
     const id = effectiveKeymap.get(resolveBinding(logical, IS_MAC))
     if (!id) return
     e.preventDefault()
+    if (platform && id === 'app.sourceMode' && e.repeat) return
     runViaShortcut(id)
   })
 }
@@ -5436,6 +6087,11 @@ function refreshFeatureFlags() {
   }
 }
 
+function refreshQdPreviews() {
+  refreshQdCache()
+  refreshFeatureFlags()
+}
+
 // 模块级 editor / findBar / hlBar 始终指向焦点窗格的实例（切焦点时重绑），
 // 大量既有调用点因此不用改；els.editor / els.sourceMount / els.canvasMount 同理。
 
@@ -5445,11 +6101,15 @@ function refreshFeatureFlags() {
 function createPaneEditor(paneId, mountEl, sourceMountEl) {
   return createEditor({
     mountEl,
+    readNavigation: platform ? readingNavigation : undefined,
+    watchReading: platform?.watchReading,
+    sourceMeta: platform?.sourceMeta,
+    preserveParagraphSpaces: platform?.preserveParagraphSpaces,
     getVault: () => {
       const c = paneCtx(paneId)
       // attachDir：设置里指定的「附件存档目录」（空串 = 维持各文档同级 assets/ 的既有行为）。
       // 每次粘贴现读，设置改完立刻生效，不用重开文档。
-      return { vaultRoot: c.vaultRoot, mdRel: c.rel, attachDir: currentAttachments().folder }
+      return { vaultRoot: c.vaultRoot, mdRel: c.rel, attachDir: currentAttachments().folder, images: platform?.images }
     },
     onOpenWiki,
     onMetaChange: (meta) => {
@@ -5459,6 +6119,7 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
     },
     onDirty: (d) => markPaneDirty(paneId, d),
     onEdit: () => {
+      panes.findBars.get(paneId)?.refresh()
       const c = panes.ctx.get(paneId)
       if (!c?.note) return
       // 200ms 内又有真实输入时，下一次 Ctrl+S 对应新版本，不能当作菜单重复派发。
@@ -5478,6 +6139,10 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
     initialTypewriter: localStorage.getItem('nl-typewriter') === '1',
     getFeatures: () => getFeatures(settingsStore),
     // 快照求值带上该窗格文档的目录（Data 模块文件类函数相对它解析）与库目录（include 按名加载）
+    getQdScope: () => {
+      const c = paneCtx(paneId)
+      return [c.vaultRoot, c.rel]
+    },
     evalQd: (md) => {
       const c = paneCtx(paneId)
       const docDir = qdDocDir(c.vaultRoot, c.rel)
@@ -5487,6 +6152,8 @@ function createPaneEditor(paneId, mountEl, sourceMountEl) {
     // 超大文档从源码态回 WYSIWYG 的重建通道：Rust 后台解析（虚拟化 Phase 1/2）。
     // editor-view 的 exitSource 在大文档时调它；纯 web 环境没有 invoke，注入 null 即可。
     parseLargeMd: window.__TAURI_INTERNALS__ ? mdToPmJson : null,
+    onLargeFallback: platform?.onLargeFallback,
+    onSourceHistoryChange: platform ? syncFmtBars : null,
     onSourceTextChange: () => {
       if (paneId !== panes.focused) return
       updateDocStats()
@@ -5558,7 +6225,12 @@ function ensurePaneFindBar(paneId) {
   const inst = panes.editors.get(paneId)
   const leaf = paneLeaf(paneId)
   if (!inst || !leaf) return null
-  const bar = createFindBar({ view: inst.view, paneEl: leaf, hooks: inst.getFindHooks && inst.getFindHooks() })
+  const bar = createFindBar({
+    view: inst.view, paneEl: leaf, hooks: inst.getFindHooks?.(), getVersion: inst.getVersion,
+    touchInput: platform && (() => platform.drawers?.touchInput()),
+    serialize: inst.serializeForSave,
+    allowReplacement: platform && ((text, copies) => platform.allowReplacement(text, panes.ctx.get(paneId)?.note?.format, copies)),
+  })
   panes.findBars.set(paneId, bar)
   return bar
 }
@@ -5573,6 +6245,7 @@ function ensurePaneHlBar(paneId) {
   const bar = createHighlightToolbar({
     paneEl: leaf,
     readState: () => {
+      if (panes.findBars.get(paneId)?.isOpen()) return null
       const inst = panes.editors.get(paneId)
       return inst ? inst.currentSelectionRect() : null
     },
@@ -5618,6 +6291,7 @@ function ensurePaneFmtBar(paneId) {
   if (!leaf) return null
   const bar = createFormatBar({
     paneEl: leaf,
+    touchHistory: !!platform,
     runCommand: (cmd) => {
       const inst = panes.editors.get(paneId)
       if (inst) inst.runEditorCommand(cmd)
@@ -5632,15 +6306,28 @@ function ensurePaneFmtBar(paneId) {
   return bar
 }
 
-// 显隐：这一格有可编辑的 md 文档才出（空态 / 画布 / 源码态整条藏——按钮改的是 PM
-// 模型，源码态下动的是用户看不见的文档）；按下态跟选区里是否含该 mark 走。
+// The single phone toolbar follows the active pane, including a switch to
+// a different split without loading a new document in either editor.
+function syncDocumentTools() {
+  if (!platform?.drawers) return
+  const ctx = panes.ctx.get(panes.focused)
+  const opened = !!ctx?.rel
+  platform.drawers.syncDocument({
+    opened, markdown: opened && !isCanvasPath(ctx.rel),
+    source: !!editor?.isSourceMode(), loading: !!ctx?.loading,
+  })
+}
+
+// 仅编辑 Markdown 时显示。手机源码态保留撤销、重做、选图，隐藏富文本命令。
 function syncFmtBars() {
   fmtBinds = new Map()
   for (const [paneId, bar] of panes.fmtBars) {
     const inst = panes.editors.get(paneId)
     const ctx = paneCtx(paneId)
-    const visible = !!inst && !!ctx.rel && !isCanvasPath(ctx.rel) && !inst.isSourceMode()
-    bar.sync(visible ? new Set(inst.activeMarks()) : new Set(), visible)
+    const source = !!inst?.isSourceMode()
+    const visible = !!inst && !!ctx.rel && !isCanvasPath(ctx.rel) && (!source || !!platform)
+    const history = visible && platform ? inst.historyState() : null
+    bar.sync(visible ? new Set(inst.activeMarks()) : new Set(), visible, { source, history })
   }
 }
 
@@ -5648,12 +6335,14 @@ function syncFmtBars() {
 // 面板、查找栏、高亮工具栏全部换成新焦点窗格的
 async function focusPaneUi(paneId) {
   if (!panes.editors.has(paneId) || paneId === panes.focused) return
+  const reading = readingNavigation()
+  panes.hlBars.get(panes.focused)?.hide()
   panes.focused = paneId
   await syncFocusedEditor()
   updatePaneChrome() // 焦点环跟着焦点走：打印只打焦点窗格，环留在旧窗格会误导
   if (outlineRail) outlineRail.sync() // 悬浮条跟着焦点窗格挪位置、换文档
   const inst = panes.editors.get(paneId)
-  if (inst) inst.focus()
+  if (inst && paneId === panes.focused && !reading && !readingNavigation()) inst.focus()
 }
 
 async function syncFocusedEditor() {
@@ -5675,6 +6364,7 @@ async function syncFocusedEditor() {
   const rootChanged = !!ctx.vaultRoot && normVaultPath(ctx.vaultRoot) !== normVaultPath(state.vaultRoot)
   if (ctx.vaultRoot) setVaultRoot(ctx.vaultRoot)
   state.currentFile = ctx.rel
+  state.mode = isCanvasPath(ctx.rel) ? 'canvas' : 'md'
   state.scratch = ctx.scratch
   state.dirty = ctx.dirty
   els.filename.textContent = ctx.rel
@@ -5699,6 +6389,7 @@ async function syncFocusedEditor() {
   highlightActiveFile()
   updateDocStats()
   // 大纲 / 标签 / frontmatter 面板跟焦点窗格走：从新焦点窗格的编辑器重新取数
+  syncDocumentTools()
   if (inst && inst.refreshMeta) inst.refreshMeta()
   if (frontmatterPanel) frontmatterPanel.refresh()
   refreshLinkPanels()
@@ -5744,6 +6435,7 @@ async function splitFocusedPane(orientation) {
 
 /** 只问真脏的窗格；一个都不脏就直接放行（askSavePanes([]) 会被当成「问所有脏窗格」） */
 async function ensurePanesSaved(ids) {
+  if (ids.includes(panes.canvasPane)) canvasView?.commitEdit()
   const dirty = ids.filter((id) => paneCtx(id).dirty && paneCtx(id).rel)
   if (!dirty.length) return true
   return askSavePanes(dirty)
@@ -5842,7 +6534,7 @@ async function splitTabToPane(payload, dstPaneId, orientation, newFirst) {
 }
 
 async function dropTreeFile(dstPaneId, rel, zone) {
-  const doc = { root: state.vaultRoot, rel }
+  const doc = { root: state.vaultRoot, rel, canvas: isCanvasPath(rel) }
   if (isCanvasPath(rel)) {
     // 画布走既有打开链路（里面有画布的规则与提示），落边也不给拆
     await openDocInPane(dstPaneId, doc)
@@ -5909,6 +6601,7 @@ function bindPaneDragging() {
   })
   document.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || !panes.view || !paneDrag) return
+    if (platform && e.pointerType === 'touch') return
     const el = e.target && e.target.closest ? e.target : null
     if (!el) return
     const tabEl = el.closest('.tab')
@@ -5972,10 +6665,12 @@ async function closePaneUi(paneId) {
   }
   if (paneId === panes.canvasPane) rehomeCanvasMount(paneId)
   void panes.ctx.get(paneId)?.note?.detach()
+  void panes.ctx.get(paneId)?.canvasDraft?.detach()
+  panes.findBars.get(paneId)?.close(false)
   const inst = panes.editors.get(paneId)
   if (inst) {
     try {
-      inst.view.destroy() // PM 视图监听 / 观察器必须显式销毁，光摘 DOM 会漏
+      inst.destroy() // 销毁富文本和源码两个编辑器的监听、观察器和计时器
     } catch {
       /* 已销毁等情况忽略 */
     }
@@ -5983,6 +6678,7 @@ async function closePaneUi(paneId) {
   }
   // 查找栏 / 高亮工具栏 / 标签条的 DOM 都在被摘掉的叶子里，随垃圾回收；只清控制器引用
   panes.findBars.delete(paneId)
+  panes.hlBars.get(paneId)?.destroy()
   panes.hlBars.delete(paneId)
   panes.fmtBars.delete(paneId)
   panes.contents.delete(paneId)
@@ -6098,6 +6794,52 @@ async function handleDropTargets(targets, e) {
   return handleOpenTargets(files, { interactive: true, preview: true })
 }
 
+async function reviewDroppedDocuments(items, target, check) {
+  const dest = els.tree.contains(target) ? resolveDropTarget(target).destDir : ''
+  const pane = target.closest?.('.nl-pane')?.dataset.paneId
+  if (pane && pane !== panes.focused && panes.editors.has(pane)) await focusPaneUi(pane)
+  const words = items.filter(f => /\.docx$/i.test(f.name))
+  const notes = items.filter(f => isDroppableName(f.name))
+  const other = items.filter(f => !notes.includes(f) && !words.includes(f))
+  if (other.length) await messageDialog(t('msg.importTypeBad', { names: other.map(f => f.name).join(', ') }))
+  check()
+  if (words.length) {
+    const sources = []
+    for (const file of words) sources.push({ srcB64: await fileToBase64(file), displayName: file.name })
+    check()
+    await importWordFlow(sources, dest)
+  }
+  await reviewExternalNotes(notes, dest, check)
+}
+
+async function reviewExternalNotes(notes, dest, check) {
+  for (const file of notes) {
+    check()
+    const rel = await platform.reviewExternal(file, dest)
+    if (!rel) continue
+    check()
+    const tree = await scanVault(state.vaultRoot)
+    check()
+    renderTree(tree)
+    if (isCanvasPath(rel) && panes.focused !== panes.canvasPane) await focusPaneUi(panes.canvasPane)
+    check()
+    await openFile(rel)
+    check()
+    startIndexPolling()
+  }
+}
+
+async function reviewLaunchedDocument(item, check) {
+  check()
+  if (item?.sharedClip && clipSettings?.reviewShared) {
+    await clipSettings.reviewShared(item.sharedClip)
+  } else if (Array.isArray(item)) {
+    await importWordFlow(item, '')
+  } else {
+    await reviewExternalNotes([item], '', check)
+  }
+}
+
 async function boot() {
   // 界面语言：i18n.js 导入时已按「本地记忆 → 系统语言 → 简体中文」定好 locale；
   // 这里把 <html lang> 与静态文案对齐当前语言（默认词条也是中文，重复一遍无副作用）
@@ -6183,6 +6925,27 @@ async function boot() {
   panes.contents.set(firstPane, paneOneBody)
   panes.mounts.set(firstPane, { editorDiv: els.editor, sourceDiv: els.sourceMount, canvasDiv: els.canvasMount })
   panes.canvasPane = firstPane // #canvas-mount 在这个窗格里，画布只能在这里开
+  // Restore may immediately load a .canvas tab, even when a different pane has focus.
+  canvasView = createCanvasView({
+    mountEl: els.canvasMount,
+    touchAware: !!platform,
+    readForEdit: platform?.canvas?.readForEdit,
+    setStatus,
+    onDirty: d => {
+      const ctx = panes.ctx.get(panes.canvasPane)
+      if (!ctx || ctx.loading) return
+      markPaneDirty(panes.canvasPane, d)
+      if (d) ctx.canvasDraft?.edited()
+    },
+    onDraftInput: changed => {
+      const ctx = panes.ctx.get(panes.canvasPane)
+      if (!ctx?.canvasDraft) return
+      if (changed) ctx.canvasDraft.edited()
+      else finishCanvasDraft(ctx)
+    },
+    onOpenFile: file => openFile(file),
+    getVaultRoot: () => paneCtx(panes.canvasPane).vaultRoot || state.vaultRoot,
+  })
   panes.view = mountSplitTree({
     mountEl: els.editorPane,
     tree: panes.tree,
@@ -6307,6 +7070,8 @@ async function boot() {
   // 批次 E（L + R1）本地 + 远程 Git 面板：本地探测/status/log/diff/提交/初始化 + 远程同步区（fetch/快进 pull/远端增改）
   gitPanel = createGitPanel({
     rootEl: els.git,
+    remote: !platform || platform.supports('app.git.fetch'),
+    reviewSync: !!platform?.reviewGitSync,
     getVaultRoot: () => state.vaultRoot,
     escapeHtml,
     setStatus,
@@ -6319,19 +7084,19 @@ async function boot() {
   // 分栏后经 getView 现取焦点窗格的 view（P5 §6.1）
   pluginManager = createPluginManager({
     getView: () => (editor ? editor.view : null),
+    getDocument: () => {
+      const ctx = panes.ctx.get(panes.focused)
+      if (!ctx?.note || ctx.removedFromVault || ctx.vaultRoot !== state.vaultRoot ||
+          ctx.rel !== state.currentFile || !aiWriteTarget()) return null
+      return ctx.rel
+    },
+    onCommands: rebuildKeymap,
+    getOverrides: loadKeymapOverrides,
+    closePanel: () => platform?.drawers?.toggle('inspector'),
     panelEl: els.plugins,
     setStatus,
     getVaultRoot: () => state.vaultRoot,
     commandRegistry,
-  })
-
-  // P2 画布 / 白板：.canvas 文件的独立视图（文件读写在本模块内，复用通用文本命令）
-  canvasView = createCanvasView({
-    mountEl: els.canvasMount,
-    setStatus,
-    onDirty: markDirty,
-    onOpenFile: (file) => openFile(file),
-    getVaultRoot: () => state.vaultRoot,
   })
 
   els.chkAutosave.checked = state.autosave.enabled
@@ -6346,12 +7111,7 @@ async function boot() {
   els.docstats && els.docstats.addEventListener('click', setWordGoal)
   updateDocStats()
   els.searchInput.addEventListener('input', onSearchInput)
-  els.searchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      els.searchInput.value = ''
-      els.searchResults.innerHTML = ''
-    }
-  })
+  els.searchInput.addEventListener('keydown', navigateVaultResults)
   palette = createPalette({
     getCommands: () => commandRegistry.list(),
     getDocs: () => collectDocPaths(state.tree),
@@ -6390,7 +7150,7 @@ async function boot() {
   })
   // 「网页剪藏」：设置写 settings.json 的 clip 段，「保存」时经 clip_server_apply
   // 让 Rust 侧停旧起新本地 HTTP 服务；面板关着时服务照常运行
-  clipSettings = createClipSettings({
+  clipSettings = (platform?.createClipSettings ?? createClipSettings)({
     getClip: currentClip,
     apply: persistClip,
     flush: () => settingsStore.flush(),
@@ -6408,6 +7168,7 @@ async function boot() {
       readMd: (vr, rel) => readMdFile(vr, rel),
     },
     onDelete: deleteAttachments,
+    preview: platform ? (rel, vaultRoot) => openImage(rel, { vaultRoot }) : null,
     confirm: confirmDialog,
     setStatus,
     // 扫描前先刷盘（评审 2026-12-09 第 3 条）：readMd 读的是磁盘正文，而未保存的编辑只在
@@ -6422,6 +7183,7 @@ async function boot() {
   // 「AI」：设置写 settings.json 的 ai 段；侧栏 AI 面板针对当前文档问答，
   // 选区任务（右键 / 命令面板）的结果在浮层里流式预览后写回文档
   aiSettings = createAiSettings({
+    platformAi: platform?.ai,
     getAi: currentAi,
     // 存完立刻刷面板：改上下文窗口 / 模型后圆环与胶囊即时按新配置重算（面板此时已建）
     apply: (cfg) => { persistAi(cfg); if (aiPanel) aiPanel.refresh() },
@@ -6435,22 +7197,29 @@ async function boot() {
   })
   aiPanel = createAiPanel({
     root: els.aiPanel,
+    platformAi: platform?.ai,
+    voiceUiHidden: platform ? true : undefined,
     getConfig: currentAi,
     openSettings: () => aiSettings.open(),
     getDocContext: aiDocContext,
     getVaultContext: aiVaultContext,
     // 会话存档落点：有知识库存 <vault>/.notelume-ai/chats/，无库存系统 temp（Rust 兜底）
-    getVaultRootForChat: () => state.vaultRoot,
+    getVaultRootForChat: () => platform ? platform.ai.root() : state.vaultRoot,
+    getTargetDoc: platform ? () => aiWriteTarget()?.state.doc : undefined,
     // 回退记录持久化的文档身份：只在 md 模式给根 + 库内相对路径，决定「恢复撤销」入口显隐
     getRevertDoc: () => (state.mode === 'md' && state.vaultRoot && state.currentFile
       ? { root: state.vaultRoot, file: state.currentFile }
       : null),
     // Agent 工具循环：只读工具执行器 + 库就绪判定（决定工具集）+ 回退入口
     execTool: agentExecTool,
-    vaultReady: () => !!state.vaultRoot && !state.singleFile,
-    revertAgentEdit: (record) => (editor && editor.view ? revertRange(editor.view, record) : false),
-    canRevertAgentEdit: (record) => (editor && editor.view ? canRevert(editor.view.state.doc, record) : false),
-    insertToDoc: (text) => insertAiMarkdown(editor, text),
+    vaultReady: () => !!state.vaultRoot && !state.singleFile && (!platform || platform.ai.allows('vault')),
+    revertAgentEdit: (record) => (aiWriteTarget() ? revertRange(editor.view, record) : false),
+    canRevertAgentEdit: (record) => (aiWriteTarget() ? canRevert(editor.view.state.doc, record) : false),
+    insertToDoc: (text) => {
+      if (!aiWriteTarget()) return false
+      insertAiMarkdown(editor, text)
+      return true
+    },
     // 能力门控的数据源：本机 Ollama 的 /api/tags 结果（没探到就回 null，面板按现状发 tools）
     getOllamaStatus: () => ollamaStatusCache,
 
@@ -6458,7 +7227,7 @@ async function boot() {
     // 标题/段落能在文档里找到就直接插到那，找不到回退光标落点并标 missed；
     // 无锚点时按光标智能落位（写到哪补到哪），光标在标题/代码块里插到该块之后，没动过编辑器才落文末
     appendToDoc: (text, anchor) => {
-      if (!editor || !editor.view) return false
+      if (!aiWriteTarget()) return false
       const view = editor.view
       const missed = !!(anchor && anchor.target)
       let record = null
@@ -6492,13 +7261,15 @@ async function boot() {
   // 拖入打开：桌面版两端都走 Tauri 原生拖放事件（拖动落点 + 真实绝对路径），差别只在
   // 类型探针——mac 用 probe_external_drop，Windows / Linux 用 drop_path_is_dir；
   // 纯 web 构建没有事件通道，仍走 drop-open.js 的 HTML5 drop。三条都汇到 handleDropTargets。
-  bindDropOpen({
-    rootEl: document.querySelector('.body'),
-    onTargets: handleDropTargets,
-  })
-  if (IS_MAC) {
+  if (platform) {
+    platform.bindDocumentDrop(document.querySelector('.body'), reviewDroppedDocuments,
+      error => messageDialog(t('msg.openFileFailedDlg', { msg: errText(error) })), clearDropHl)
+  } else {
+    bindDropOpen({ rootEl: document.querySelector('.body'), onTargets: handleDropTargets })
+  }
+  if (!platform && IS_MAC) {
     bindNativeDrop()
-  } else if (window.__TAURI_INTERNALS__) {
+  } else if (!platform && window.__TAURI_INTERNALS__) {
     bindTauriDragOpen({
       rootEl: document.querySelector('.body'),
       onTargets: handleDropTargets,
@@ -6519,8 +7290,8 @@ async function boot() {
   // openAfterSave 开着才顺带打开新剪藏的那一篇
   listen('nl:clip-saved', (e) => {
     const p = (e && e.payload) || {}
-    if (!p.path) return
-    if (state.vaultRoot) {
+    if (!p.path || (p.vaultRoot && p.vaultRoot !== state.vaultRoot)) return
+    if (state.vaultRoot && !platform) {
       scanVault(state.vaultRoot)
         .then((tree) => renderTree(tree))
         .catch(() => {})
@@ -6535,9 +7306,18 @@ async function boot() {
     if (!p.vaultRoot) return
     // 只对当前打开的库响应；其它库的变动忽略
     if (state.vaultRoot && normVaultPath(p.vaultRoot) === normVaultPath(state.vaultRoot)) {
-      scanVault(state.vaultRoot)
-        .then((tree) => renderTree(tree))
+      const root = state.vaultRoot
+      scanVault(root)
+        .then((tree) => { if (state.vaultRoot === root) renderTree(tree) })
         .catch(() => {})
+      if (platform) {
+        gitPanel?.refresh()
+        if (p.kind === 'restore' && p.path) {
+          for (const [id, ctx] of panes.ctx) {
+            if (ctx.vaultRoot === root && ctx.rel && isUnderRemovedPath(ctx.rel, p.path)) clearRemovedFromVault(id)
+          }
+        }
+      }
       startIndexPolling()
       setStatus(t('status.vaultChanged', { kind: p.kind || '' }))
       void inspectOpenNotes(state.vaultRoot)
@@ -6545,18 +7325,51 @@ async function boot() {
   }).catch(() => {})
   await handleLaunchArgs()
   bindShortcuts()
+  if (platform && state.vaultRoot) void pluginManager.reload()
   installGlobalContextMenu()
   bindTreeBgMenu() // 开机即绑：一个文档都没开时右键树区也不漏原生菜单
   setupCloseGuard()
   setupNoteRecovery()
   setUpdateGuard(prepareForUpdate)
+  if (platform) setDailyLocationProvider(platform.daily)
+  if (platform) {
+    window.addEventListener('nl:index-updated', () => {
+      if (!state.indexReady || platform.accessLost()) return
+      refreshGlobalTags(true)
+      refreshLinkPanels()
+      if (els.searchInput.value.trim()) runSearch(els.searchInput.value)
+    })
+    for (const key of ['nl:grant-changed', 'nl:access-lost', 'nl:qd-access']) {
+      window.addEventListener(key, refreshQdPreviews)
+      if (key !== 'nl:qd-access') window.addEventListener(key, () => {
+        ++indexPoll
+        clearIndexViews()
+        attCleanup?.close()
+      })
+    }
+  }
   if (platform) platform.ready({
-    run: onMenuSelect, openFile, openFolder, focus: focusPaneUi, setSidebar, setSideTab, setInspector, setAiPanel,
+    stopAi: (reset) => {
+      closeAiInline()
+      if (reset) aiPanel?.resetScope(false)
+      else aiPanel?.stop()
+    },
+    run: onMenuSelect, openFile, openFolder, reconnect: reconnectVault, focus: focusPaneUi, setSidebar, setSideTab, setInspector, setAiPanel, resetVaultResults,
+    reviewNearby: (item, dest, check) => reviewExternalNotes([item], dest, check),
     flush: async () => {
-      const writes = dirtyPaneIds().map(id => panes.ctx.get(id)?.note?.flush())
-      await Promise.allSettled([...writes, settingsStore.flush()])
+      canvasView.cancelDrag()
+      canvasView.commitEdit()
+      const writes = dirtyPaneIds().map(id => {
+        const ctx = panes.ctx.get(id)
+        if (id === panes.canvasPane && isCanvasPath(ctx?.rel) && state.autosave.enabled) return savePane(id, false)
+        return (ctx?.note || ctx?.canvasDraft)?.flush()
+      })
+      await Promise.allSettled([...writes, flushDailyCapture(), settingsStore.flush()])
     },
   })
+  syncDocumentTools()
+  platform?.bindDocumentOpen(reviewLaunchedDocument,
+    error => messageDialog(t('msg.openFileFailedDlg', { msg: errText(error) })))
   if (IS_PRIMARY_WINDOW && window.__TAURI_INTERNALS__) checkForUpdates().catch(() => {})
 
   // 文件树右键菜单：点击菜单外任意处即关闭

@@ -462,7 +462,7 @@ pub fn builtins() -> HashMap<String, Builtin> {
     register(&mut m, "read", |ev, call| {
         // read {path} [lines:{2..4}]：读整个文件为文本；给了行区间按 1 起始闭区间切片（越界报错）
         let path = pos(call, 0)?.as_str().ok_or_else(|| ".read 路径必须是文本".to_string())?;
-        let io = QdIo::new(ev.doc_dir.clone());
+        let io = QdIo::new(ev);
         let text = io.read_text(&path)?;
         let lines = call
             .named
@@ -512,10 +512,10 @@ pub fn builtins() -> HashMap<String, Builtin> {
         if !matches!(order.as_str(), "ascending" | "descending") {
             return Err(".listfiles order 只认 ascending / descending".to_string());
         }
-        let io = QdIo::new(ev.doc_dir.clone());
+        let io = QdIo::new(ev);
         let mut paths = io.list(&path, recursive)?;
         if !directories {
-            paths.retain(|p| !p.is_dir());
+            paths.retain(|p| !io.is_dir(p));
         }
         if let Some(pat) = &pattern {
             let mut kept = Vec::new();
@@ -561,7 +561,7 @@ pub fn builtins() -> HashMap<String, Builtin> {
             .map(|(_, v)| v.as_bool().ok_or_else(|| ".filename 的 extension: 必须是 yes / no".to_string()))
             .transpose()?
             .unwrap_or_else(|| call.pos.get(1).and_then(|v| v.as_bool()).unwrap_or(true));
-        let io = QdIo::new(ev.doc_dir.clone());
+        let io = QdIo::new(ev);
         let p = io.resolve(&path)?;
         let name = if ext {
             p.file_name()
@@ -575,7 +575,7 @@ pub fn builtins() -> HashMap<String, Builtin> {
     register(&mut m, "json", |ev, call| {
         // json {path}：读 JSON 文件为字典（对象）；数组 → 列表；标量按类型
         let path = pos(call, 0)?.as_str().ok_or_else(|| ".json 路径必须是文本".to_string())?;
-        let io = QdIo::new(ev.doc_dir.clone());
+        let io = QdIo::new(ev);
         let text = io.read_text(&path)?;
         let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!(".json 解析失败: {}", e))?;
         Ok(json_to_value(&v))
@@ -591,7 +591,7 @@ pub fn builtins() -> HashMap<String, Builtin> {
             }
         }
         let caption = named_str(call, "caption")?;
-        let io = QdIo::new(ev.doc_dir.clone());
+        let io = QdIo::new(ev);
         let text = io.read_text(&path)?;
         let rows = parse_csv(&text);
         if rows.is_empty() {

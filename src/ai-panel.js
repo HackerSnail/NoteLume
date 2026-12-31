@@ -7,6 +7,7 @@
 // 开 table / strikethrough 与正文渲染观感一致。
 
 import { t, onLocaleChange, getLocale } from './i18n.js'
+import { writeClipboardText } from './platform.js'
 import { setIcon } from './icons.js'
 import MarkdownIt from 'markdown-it'
 import { aiChatStream, aiChatCancel, aiChatListen, aiSkillsScan, aiModelsList, aiChatSave, aiChatRead, aiRecStart, aiRecStop, aiRecCancel, aiAsrTranscribe, aiDictationStart, aiDictationStop, aiDictationProbe, aiDictationListen } from './tauri-bridge.js'
@@ -43,10 +44,14 @@ let mode = (() => {
  *   留这一格是给语音状态机的测试接缝——藏了入口也要能按桌面那条路（走 IPC）测下去
  */
 export function createAiPanel(deps) {
+  const platformAi = deps.platformAi
+  let scope = 0
   const { root, getConfig, openSettings, getDocContext, getVaultContext, getVaultRootForChat, insertToDoc, appendToDoc, persistModel, setStatus, execTool, vaultReady, revertAgentEdit, canRevertAgentEdit, streamRequest, getRevertDoc, getOllamaStatus, voiceUiHidden } = deps
 
   const md = MarkdownIt('commonmark', { html: false, linkify: true, breaks: true })
     .enable(['table', 'strikethrough'])
+  // Rendering a response or a restored chat must not contact an image host.
+  if (platformAi) md.disable('image')
 
   let msgsEl = null // 消息滚动区
   let inputEl = null
@@ -61,6 +66,7 @@ export function createAiPanel(deps) {
   let skillsLoaded = false
   // 选中的技能（多选）：nl-ai-skill 兼容旧单值字符串——数组存新档，字符串视为单元素
   let activeSkillPaths = (() => {
+    if (platformAi) return []
     try {
       const v = JSON.parse(localStorage.getItem('nl-ai-skill'))
       if (Array.isArray(v)) return v.filter((x) => typeof x === 'string')
@@ -75,6 +81,10 @@ export function createAiPanel(deps) {
   })()
 
   function saveActiveSkills() {
+    if (platformAi) {
+      skills = skills.filter(s => activeSkillPaths.includes(s.path))
+      return
+    }
     try { localStorage.setItem('nl-ai-skill', JSON.stringify(activeSkillPaths)) } catch { /* 存不上只留会话内 */ }
   }
 
@@ -360,6 +370,7 @@ export function createAiPanel(deps) {
 
   /** 模型选择菜单：首次点击拉 /models（按 baseUrl 缓存）；≤1 个模型不出菜单 */
   async function toggleModelsMenu() {
+    const generation = scope
     if (floatMenuOpenFor(modelPill)) {
       closeFloatMenu()
       return
@@ -373,10 +384,12 @@ export function createAiPanel(deps) {
     if (modelsCache.key !== cfg.baseUrl) {
       try {
         const r = await aiModelsList(cfg.baseUrl, cfg.apiKey)
+        if (generation !== scope) return
         // 与设置面板同一口径：/models 里的向量 / 重排 / 文生图模型不能对话，不混进切换菜单
         modelsCache = { key: cfg.baseUrl, items: chatModelsOnly(r) }
 
       } catch (e) {
+        if (generation !== scope) return
         setStatus(t('ai.modelsFail', { err: (e && e.message) || String(e) }))
         return
       }
@@ -398,6 +411,7 @@ export function createAiPanel(deps) {
       item.title = id
       item.addEventListener('click', (e) => {
         e.stopPropagation()
+        if (generation !== scope) return
         if (typeof persistModel === 'function') persistModel(id)
         closeFloatMenu()
         syncModelChip()
@@ -449,7 +463,8 @@ export function createAiPanel(deps) {
     bot.className = 'ai-msg ai-bot'
     bot.innerHTML = '<span class="ai-dots">' + t('ai.thinking') + '</span>'
     msgsEl.appendChild(bot)
-    streaming = { reqId: nextReqId(), el: bot, text: '', reasoning: '' }
+    streaming = { reqId: nextReqId(), el: bot, text: '', reasoning: '', target: deps.getTargetDoc?.() }
+    const started = streaming
     setStreamingUi(true)
     scrollEnd()
 
@@ -488,6 +503,7 @@ export function createAiPanel(deps) {
         if (vctx) messages.push({ role: 'system', content: vctx })
       } catch { /* 检索失败不阻断对话 */ }
     }
+    if (streaming !== started) return
     messages.push(...history.map(apiMsg))
 
     try {
@@ -499,7 +515,7 @@ export function createAiPanel(deps) {
         model: cfg.model,
       })
     } catch (e) {
-      finishError((e && e.message) || String(e))
+      if (streaming === started) finishError((e && e.message) || String(e))
     }
   }
 
@@ -556,13 +572,14 @@ export function createAiPanel(deps) {
   }
 
   async function runAgentFlow(userBubble, userMsg) {
+    const started = scope
     agentActive = true
     agentStopFlag = false
     // 能力门控：本机 Ollama 的 /api/tags 带 capabilities，明确不支持工具的模型不再发 tools，
     // 也不再自动写文档（降级成「只给建议」）；拿不到信号（远程服务、旧版 Ollama、模型不在列表）
     // 按现状走工具循环，不猜
     const cap = supportsToolCalling(getConfig(), typeof getOllamaStatus === 'function' ? getOllamaStatus() : null)
-    agentUsesTools = cap !== false
+    agentUsesTools = cap !== false && (!platformAi || platformAi.allows('doc'))
     const rows = []
     let currentRow = null
     const base = []
@@ -593,16 +610,21 @@ export function createAiPanel(deps) {
       const res = await runAgentLoop({
         messages: base,
         tools,
-        streamRequest: (messages) => agentStreamRequest(messages, tools),
+        streamRequest: (messages) => scope === started && !agentStopFlag
+          ? agentStreamRequest(messages, tools) : Promise.resolve({ text: '', cancelled: true }),
         execTool: async (name, args) => {
+          if (scope !== started || agentStopFlag || (deps.getTargetDoc && deps.getTargetDoc() !== streaming?.target)) {
+            return '{"error":"cancelled"}'
+          }
           const content = typeof execTool === 'function' ? await execTool(name, args) : '{"error":"tools unavailable"}'
           if (currentRow) currentRow._result = String(content)
           return content
         },
         onDelta: (chunk) => {
-          agentOnDelta(chunk)
+          if (scope === started) agentOnDelta(chunk)
         },
         onTool: (name, argsSummary, st) => {
+          if (scope !== started || agentStopFlag) return
           if (st === 'running') {
             currentRow = toolRowEl(name, argsSummary, 'running', '')
             rows.push(currentRow)
@@ -614,14 +636,16 @@ export function createAiPanel(deps) {
             currentRow.querySelector('.ai-tool-state').textContent = st === 'fail' ? t('ai.toolFail') : t('ai.toolDone')
           }
         },
-        shouldStop: () => agentStopFlag,
+        shouldStop: () => agentStopFlag || started !== scope,
       })
-      finishAgent(res, histEnd)
+      if (scope === started) finishAgent(res, histEnd)
     } catch (e) {
-      finishError((e && e.message) || String(e), t('ai.noToolsTip'))
+      if (scope === started) finishError((e && e.message) || String(e), t('ai.noToolsTip'))
     } finally {
-      agentActive = false
-      agentReq = null
+      if (scope === started) {
+        agentActive = false
+        agentReq = null
+      }
     }
   }
 
@@ -665,7 +689,8 @@ export function createAiPanel(deps) {
     if (acts) el.appendChild(acts)
     // Agent 模式：回答完整结束才自动应用（手动停止说明用户想留半截自己处理）；
     // 真写进去了就摘掉「插入到文档」，避免同一段内容被插第二次
-    if (agentUsesTools && !res.stopped && !res.maxed && body) {
+    const sameDocument = !deps.getTargetDoc || (streaming.target && deps.getTargetDoc() === streaming.target)
+    if (sameDocument && agentUsesTools && !res.stopped && !res.maxed && body) {
       if (autoApply(body, el, anchor) && acts) acts.hideInsert()
     }
     if (res.maxed) {
@@ -707,7 +732,7 @@ export function createAiPanel(deps) {
     if (acts) el.appendChild(acts)
     // Agent 模式：回答完整结束才自动应用（手动停止说明用户想留半截自己处理）；
     // 真写进去了就摘掉「插入到文档」，避免同一段内容被插第二次
-    if (mode === 'agent' && !stopped && body) {
+    if (mode === 'agent' && !platformAi && !stopped && body) {
       if (autoApply(body, el, anchor, anchorBroken) && acts) acts.hideInsert()
     }
 
@@ -781,8 +806,7 @@ export function createAiPanel(deps) {
 
     ins.textContent = t('ai.insertDoc')
     ins.addEventListener('click', () => {
-      insertToDoc(text)
-      setStatus(t('ai.inserted'))
+      setStatus(t(insertToDoc(text) === false ? 'note.editChanged' : 'ai.inserted'))
     })
     const copy = document.createElement('button')
     copy.type = 'button'
@@ -790,7 +814,7 @@ export function createAiPanel(deps) {
     copy.textContent = t('ai.copy')
     copy.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(text)
+        await writeClipboardText(text)
         setStatus(t('ai.copied'))
       } catch { setStatus(t('ai.copyFail')) }
     })
@@ -924,7 +948,8 @@ export function createAiPanel(deps) {
   function readFile(file) {
     if (!file || !/^image\//.test(file.type)) return
     const fr = new FileReader()
-    fr.onload = () => addAttachment(String(fr.result), file.name)
+    const generation = scope
+    fr.onload = () => { if (generation === scope) addAttachment(String(fr.result), file.name) }
     fr.readAsDataURL(file)
   }
 
@@ -984,7 +1009,7 @@ export function createAiPanel(deps) {
   const hideVoice = voiceUiHidden !== undefined ? !!voiceUiHidden : desktopApp
   // 「AI 优化输入」同一口径藏掉：这个钮是就地润色的唯一入口（`buildTaskMessages('polish')`
   // 全仓库只有这一处调用），所以藏掉就等于桌面版没有这条功能，不是挪到别处还能用。
-  const hideOptimize = desktopApp
+  const hideOptimize = desktopApp || !!platformAi
   let rec = null // Web Speech 的 SpeechRecognition 实例（浏览器版）
   let recTimer = null // 录音上限看门狗（120s 自动停并送识别）
   let committed = '' // 本次语音已定稿文本（interim 覆盖显示、final 逐段追加）
@@ -1295,6 +1320,28 @@ export function createAiPanel(deps) {
 
   // —— 技能菜单：自动探测本机其它 AI 软件安装的 skills（~/.claude/skills 等），按来源分组 ——
 
+  async function chooseSkill() {
+    const button = skillBtn, generation = scope
+    if (button.disabled) return
+    button.disabled = true
+    closeFloatMenu()
+    try {
+      const picked = await platformAi.pickSkill()
+      if (!picked || generation !== scope || button !== skillBtn || !button.isConnected || chatKey !== platformAi.chatKey()) return
+      const prior = skills.find(s => s.name === picked.name && s.content === picked.content)
+      if (!prior) {
+        skills.push(picked)
+        activeSkillPaths.push(picked.path)
+      }
+      skillsLoaded = true
+      syncSkillBtn()
+      renderSkillChips()
+      setStatus(t('ai.skillOn', { name: picked.name }))
+    } catch (err) {
+      if (generation === scope) showAttNote(errText(err))
+    } finally { button.disabled = false }
+  }
+
   async function renderSkills(container, force) {
     container.innerHTML = '<div class="ai-skill-empty">' + t('ai.skillsProbing') + '</div>'
     if (force || !skillsLoaded) {
@@ -1461,9 +1508,11 @@ export function createAiPanel(deps) {
   // —— 会话存档：有知识库存 <vault>/.notelume-ai/chats/<id>.json，无库存系统 temp；
   // 「开启新对话」归档当前会话再开新，回答结束自动保存，重开面板恢复最近会话 ——
 
-  let chatId = (() => {
-    try { return localStorage.getItem('nl-ai-chat-id') || '' } catch { return '' }
-  })()
+  let chatKey = platformAi?.chatKey() || 'nl-ai-chat-id'
+  function lastChat() {
+    try { return localStorage.getItem(chatKey) || '' } catch { return '' }
+  }
+  let chatId = lastChat()
 
   function genChatId() {
     return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
@@ -1473,7 +1522,7 @@ export function createAiPanel(deps) {
     if (!history.length) return
     if (!chatId) {
       chatId = genChatId()
-      try { localStorage.setItem('nl-ai-chat-id', chatId) } catch { /* 存不上只留会话内 */ }
+      try { localStorage.setItem(chatKey, chatId) } catch { /* 存不上只留会话内 */ }
     }
     const firstUser = history.find((m) => m.role === 'user')
     const title = (typeof firstUser?.content === 'string' ? firstUser.content : '') || t('ai.title')
@@ -1489,11 +1538,12 @@ export function createAiPanel(deps) {
   /** 恢复最近会话（nl-ai-chat-id 指向的存档；读不到/坏档就当新会话） */
   async function restoreChat() {
     if (!chatId) return
+    const initial = chatId, generation = scope
     let raw = null
     try {
       raw = await aiChatRead(getVaultRootForChat ? getVaultRootForChat() : null, chatId + '.json')
     } catch { raw = null }
-    if (!raw) return
+    if (!raw || chatId !== initial || generation !== scope || streaming || history.length) return
     try {
       const doc = JSON.parse(raw)
       if (doc && Array.isArray(doc.messages) && doc.messages.length) {
@@ -1506,16 +1556,44 @@ export function createAiPanel(deps) {
 
   /** 开启新对话：归档当前会话，然后清空重来 */
   async function newChat() {
+    const generation = scope
     await saveChat()
+    if (generation !== scope) return
+    if (platformAi) consumeSkills()
     history = []
     chatId = ''
-    try { localStorage.removeItem('nl-ai-chat-id') } catch { /* 无 localStorage 就只留会话内 */ }
+    try { localStorage.removeItem(chatKey) } catch { /* 无 localStorage 就只留会话内 */ }
     renderHistory()
     updateCtxRing()
     setStatus(t('ai.newChatStarted'))
   }
 
   // —— 静态骨架 ——
+
+  function resetScope(restore = true) {
+    if (!platformAi) return
+    scope++
+    if (agentReq) {
+      const request = agentReq
+      agentReq = null
+      request.resolve({ text: '', cancelled: true })
+    }
+    if (streaming?.reqId) aiChatCancel(streaming.reqId).catch(() => {})
+    if (optStreaming) aiChatCancel(optStreaming.reqId).catch(() => {})
+    agentStopFlag = true
+    agentActive = false
+    streaming = optStreaming = null
+    history = []
+    attachments = []
+    modelsCache = { key: '', items: [] }
+    activeSkillPaths = []
+    skills = []
+    skillsLoaded = false
+    chatKey = platformAi.chatKey()
+    chatId = restore ? lastChat() : ''
+    clearRestoredRevert()
+    buildDom()
+  }
 
   function buildDom() {
     closeFloatMenu() // 语言切换重建 DOM 时清掉可能挂着的浮层菜单
@@ -1556,7 +1634,7 @@ export function createAiPanel(deps) {
     msgsEl.className = 'ai-msgs'
     emptyHint = document.createElement('div')
     emptyHint.className = 'ai-empty'
-    emptyHint.textContent = t('ai.emptyHint')
+    emptyHint.textContent = platformAi?.emptyHint() || t('ai.emptyHint')
     msgsEl.appendChild(emptyHint)
 
     // 附件预览条：附图 chip / 面板内提示（模型不支持等），空时隐藏；只收粘贴上传
@@ -1571,7 +1649,7 @@ export function createAiPanel(deps) {
     inputEl = document.createElement('textarea')
     inputEl.className = 'ai-input'
     inputEl.rows = 1
-    inputEl.placeholder = t('ai.inputPh')
+    inputEl.placeholder = platformAi?.inputHint() || t('ai.inputPh')
     inputEl.addEventListener('input', () => {
       autosize()
       updateCtxRing()
@@ -1628,12 +1706,14 @@ export function createAiPanel(deps) {
     skillBtn = document.createElement('button')
     skillBtn.type = 'button'
     skillBtn.className = 'ai-icon-btn'
-    skillBtn.title = t('ai.skills')
-    skillBtn.setAttribute('aria-label', t('ai.skills'))
+    skillBtn.title = platformAi?.skillLabel?.() || t('ai.skills')
+    skillBtn.setAttribute('aria-label', skillBtn.title)
+    if (platformAi) skillBtn.classList.add('oh-pick-skill')
     setIcon(skillBtn, 'box')
     skillBtn.classList.toggle('active', activeSkillPaths.length > 0)
     skillBtn.addEventListener('click', (e) => {
       e.stopPropagation()
+      if (platformAi) return void chooseSkill()
       if (floatMenuOpenFor(skillBtn)) closeFloatMenu()
       else openFloatMenu(skillBtn, buildSkillsMenu())
     })
@@ -1677,7 +1757,7 @@ export function createAiPanel(deps) {
     // 整体排布：左组（模式 · 技能 · 模型）+ 右组（用量圆环 · 优化 · 语音 · 发送/停止）。
     // 圆环那条 margin-left:auto 吃掉中段留白，所以右组恒贴右边缘：优化与语音藏掉后
     // 圆环自己右移补位，不会在发送钮左边留出两个空档。
-    bar.append(buildModeMenu(), skillBtn, modelPill, ctxRing.el, ...(hideOptimize ? [] : [optBtn]), ...(hideVoice ? [] : [voiceBtn]), sendBtn, stopBtn)
+    bar.append(buildModeMenu(), ...(!platformAi || platformAi.pickSkill ? [skillBtn] : []), modelPill, ctxRing.el, ...(hideOptimize ? [] : [optBtn]), ...(hideVoice ? [] : [voiceBtn]), sendBtn, stopBtn)
 
     composer.append(skillChips, inputEl, bar)
 
@@ -1690,7 +1770,7 @@ export function createAiPanel(deps) {
     syncVoiceUi() // 换语言重建 DOM 时若还在录音 / 听写，新按钮要点回蓝色
 
     // 技能无感探测：面板建好就静默扫一次（本地几个目录，毫秒级）
-    aiSkillsScan().then((r) => {
+    if (!platformAi) aiSkillsScan().then((r) => {
       if (Array.isArray(r)) skills = r
       skillsLoaded = true
     }).catch(() => {
@@ -1813,6 +1893,8 @@ export function createAiPanel(deps) {
 
   mount()
   return {
+    stop,
+    resetScope,
     /** 侧栏切到本页签时让输入框可键入 */
     focus() {
       if (inputEl && !streaming) inputEl.focus()
@@ -1820,6 +1902,7 @@ export function createAiPanel(deps) {
     /** 切文档 / 换库后重算上下文圆环与模型胶囊（getDocContext 读的是焦点窗格活动标签，
      *  不重算圆环会停在上一篇文档的用量上） */
     refresh() {
+      if (platformAi && chatKey !== platformAi.chatKey()) resetScope()
       syncModelChip()
       updateCtxRing()
       syncRestoredRevert() // 切文档后按新文档 identity 重新决定是否展示恢复撤销入口

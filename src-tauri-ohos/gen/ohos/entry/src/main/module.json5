@@ -15,13 +15,41 @@
       "startWindowIcon": "$media:app_icon",
       "startWindowBackground": "$color:start_window_background",
       "exported": true,
+      "launchType": "singleton",
       "skills": [{
         "entities": ["entity.system.home"],
         "actions": ["ohos.want.action.home"]
+      }, {
+        "actions": ["ohos.want.action.sendData"],
+        "uris": [
+          { "scheme": "file", "utd": "general.plain-text", "maxFileSupported": 1 },
+          { "scheme": "file", "utd": "general.hyperlink", "maxFileSupported": 1 }
+        ]
+      }, {
+        "actions": ["ohos.want.action.sendData"],
+        "entities": ["entity.system.default"],
+        "uris": [
+          { "type": "text/plain" },
+          { "type": "text/uri-list" }
+        ]
+      }, {
+        "actions": ["ohos.want.action.viewData"],
+        "uris": [
+          { "scheme": "file", "utd": "general.markdown", "linkFeature": "FileOpen", "maxFileSupported": 1 },
+          { "scheme": "file", "utd": "org.openxmlformats.wordprocessingml.document", "linkFeature": "FileOpen", "maxFileSupported": 1 }
+        ]
+      }, {
+        "actions": ["ohos.want.action.viewData"],
+        "entities": ["entity.system.default"],
+        "uris": [
+          { "scheme": "file", "type": "text/markdown" },
+          { "scheme": "file", "type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }
+        ]
       }]
     }],
     "requestPermissions": [
-      { "name": "ohos.permission.FILE_ACCESS_PERSIST" }
+      { "name": "ohos.permission.FILE_ACCESS_PERSIST" },
+      { "name": "ohos.permission.INTERNET" }
     ]
   }
 }

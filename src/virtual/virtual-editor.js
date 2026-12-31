@@ -21,9 +21,9 @@
 // 装饰插件经 opts.plugins 进窗口 state。
 
 import { Fragment, Node, Schema, Slice } from 'prosemirror-model'
-import { EditorState, NodeSelection, TextSelection } from 'prosemirror-state'
-import { ReplaceStep } from 'prosemirror-transform'
-import { history, redo, undo } from 'prosemirror-history'
+import { AllSelection, EditorState, NodeSelection, TextSelection } from 'prosemirror-state'
+import { ReplaceStep, StepMap } from 'prosemirror-transform'
+import { closeHistory, history, redo, undo } from 'prosemirror-history'
 import { buildBlockIndex, blockRangePos, posToBlock } from './blocks.js'
 
 const SPACER = 'nl_spacer'
@@ -57,13 +57,6 @@ function stripSpacers(fragment, schema) {
   return Fragment.fromArray(out)
 }
 
-/** 剥 spacer 后的 slice（open depths 只会因剥顶层 spacer 出入，spacer 是 atom/open=0，无需调整） */
-function stripSpacersFromSlice(slice, schema) {
-  const frag = stripSpacers(slice.content, schema)
-  if (frag === slice.content) return slice
-  return new Slice(frag, slice.openStart, slice.openEnd)
-}
-
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v))
 
 /** step 里所有 pos 字段（ReplaceStep/ReplaceAroundStep/AddMarkStep/RemoveMarkStep/AttrStep） */
@@ -77,17 +70,15 @@ function stepPositions(st) {
 
 /** 把 step 的全部 pos 平移 delta（slice 原样携带，调用方保证 slice 已剥 spacer） */
 function translateStep(st, delta) {
-  const c = st.clone ? st.clone() : st
-  for (const k of ['from', 'to', 'gapFrom', 'gapTo', 'pos']) {
-    if (typeof c[k] === 'number') c[k] += delta
-  }
-  return c
+  // Steps are also referenced by history. Never change the caller's coordinates.
+  return st.map(StepMap.offset(delta))
 }
 
 /** 选区 -> master 坐标：夹进窗口实块区间再平移。NodeSelection 尽量保持，其余降级
  *  TextSelection；落点经 between() 收敛到最近文本位（夹取后可能贴 doc 边界） */
 function selectionToMaster(sel, delta, realStart, realEnd, masterDoc) {
-  if (sel instanceof NodeSelection && sel.from === sel.to && sel.from >= realStart && sel.from <= realEnd) {
+  if (sel instanceof AllSelection) return new AllSelection(masterDoc)
+  if (sel instanceof NodeSelection && sel.from >= realStart && sel.to <= realEnd) {
     return NodeSelection.create(masterDoc, sel.from + delta)
   }
   const f = clamp(sel.from, realStart, realEnd) + delta
@@ -207,6 +198,21 @@ export class VirtualEditor {
     return this.schema.topNodeType.create(null, kids)
   }
 
+  // Change only the layout placeholders. Recreating the window here would
+  // reset its selection, folds and plugin state on each viewport resize.
+  refreshSpacers() {
+    const tr = this.winState.tr
+    for (const [pos, height] of [[0, this.heightFor(0, this.i0)],
+      [tr.doc.content.size - 1, this.heightFor(this.i1, this.blockCount)]]) {
+      const node = tr.doc.nodeAt(pos)
+      if (node?.type.name === SPACER && node.attrs.height !== height) tr.setNodeMarkup(pos, null, { height })
+    }
+    if (tr.docChanged) {
+      this.winState = this.winState.apply(tr.setMeta('addToHistory', false))
+      this.emit()
+    }
+  }
+
   /**
    * (重)切窗口到实块区间 [i0, i1)。选区恢复：master 选区落在新窗口内则映射回窗口，
    * 否则落窗口首块开头（纯浏览滚动不保光标是可接受的；编辑处必可见由编辑路径保证）。
@@ -235,10 +241,14 @@ export class VirtualEditor {
     const size = winDoc.content.size
     if (size <= 2) return null // 空窗口（只剩首尾 spacer 或兜底段）
     const sel = this.masterState.selection
+    if (sel instanceof AllSelection) return new AllSelection(winDoc)
     // master 端窗口实块区间按「块 i0 起 + 窗口实块总 size」算，不依赖 i1——
     // Case B 里窗口 doc 已先 step，账本 i1 尚未重算，以窗口 doc 实际内容为准
     const mStart = this.blocks[this.i0].offset
     const mEnd = mStart + (size - 2)
+    if (sel instanceof NodeSelection && sel.from >= mStart && sel.to <= mEnd) {
+      return NodeSelection.create(winDoc, sel.from - this.delta)
+    }
     const f = clamp(clamp(sel.from, mStart, mEnd) - this.delta, 1, size - 1)
     const t = clamp(clamp(sel.to, mStart, mEnd) - this.delta, 1, size - 1)
     return TextSelection.between(winDoc.resolve(f), winDoc.resolve(t), 1)
@@ -298,6 +308,22 @@ export class VirtualEditor {
     const oldMasterWin = this.masterWinRange()
     const newState = this.winState.apply(tr)
     const mTr = this.masterState.tr
+    // A previously selected whole document is bigger than the DOM window.
+    // Only a replacement of that complete selection can remove hidden blocks.
+    const first = tr.steps[0]
+    if (this.masterState.selection instanceof AllSelection && this.winState.selection instanceof AllSelection &&
+        first instanceof ReplaceStep && first.from === 0 && first.to === this.winState.doc.content.size) {
+      const content = stripSpacers(newState.doc.content, this.schema)
+      mTr.replaceWith(0, this.doc.content.size, content)
+      mTr.setSelection(selectionToMaster(newState.selection, 0, 0, mTr.doc.content.size, mTr.doc))
+      this.masterState = this.masterState.apply(mTr)
+      this.doc = this.masterState.doc
+      this.blocks = buildBlockIndex(this.doc)
+      this.heights.clear()
+      const cursor = posToBlock(this.blocks, this.masterState.selection.head)
+      this.openWindow(Math.max(0, cursor - this.overscan), cursor + this.windowSize)
+      return
+    }
     let ok = true
     for (const st of tr.steps) {
       const shifted = this.shiftWinStepToMaster(st)
@@ -308,11 +334,13 @@ export class VirtualEditor {
       }
     }
     if (ok) {
-      const rr = this.winRealRange()
-      mTr.setSelection(selectionToMaster(tr.selection, this.delta, rr.realStart, rr.realEnd, mTr.doc))
+      mTr.setSelection(selectionToMaster(newState.selection, this.delta, 1, newState.doc.content.size - 1, mTr.doc))
       this.masterState = this.masterState.apply(mTr)
       this.doc = this.masterState.doc
-      this.blocks = buildBlockIndex(this.doc)
+      if (mTr.docChanged) {
+        if (newState.doc.childCount !== this.winState.doc.childCount) this.clearHeightsFrom(this.i0)
+        this.blocks = buildBlockIndex(this.doc)
+      }
       this.winState = newState
       this.recomputeBookkeepingFromWinDoc()
     } else {
@@ -340,26 +368,20 @@ export class VirtualEditor {
   /** master 端整窗替换：master[旧窗口区间] <- 窗口当前实块序列（空窗时区间删空） */
   fullWindowWriteback(newState, winTr, oldMasterWin) {
     const mTr = this.masterState.tr
-    const kids = []
-    newState.doc.forEach((child, _off, idx) => {
-      if (idx > 0 && idx < newState.doc.childCount - 1) kids.push(child)
-    })
+    const head = newState.doc.firstChild?.type.name === SPACER ? 1 : 0
+    const empty = !head && newState.doc.childCount === 1 && newState.doc.firstChild.type.name === 'paragraph' &&
+      !newState.doc.firstChild.content.size
+    const content = empty ? Fragment.empty : stripSpacers(newState.doc.content, this.schema)
     // 空窗（oldMasterWin 为 null，区间已在上一轮删空）时退化为插入点
     const at = oldMasterWin || { start: this.blocks[this.i0].offset, end: this.blocks[this.i0].offset }
-    mTr.replace(at.start, at.end, kids.length ? new Slice(Fragment.fromArray(kids), 0, 0) : Slice.empty)
+    mTr.replaceWith(at.start, at.end, content)
     // 选区跟窗口走：窗口选区夹进实块区再平移
-    const kidsSize = kids.reduce((s, k) => s + k.nodeSize, 0)
-    const rr = { realStart: 1, realEnd: Math.max(1, 1 + kidsSize) }
-    mTr.setSelection(selectionToMaster(winTr.selection, this.delta, rr.realStart, rr.realEnd, mTr.doc))
+    mTr.setSelection(selectionToMaster(winTr.selection, at.start - head, head, head + content.size, mTr.doc))
     this.masterState = this.masterState.apply(mTr)
     this.doc = this.masterState.doc
     this.blocks = buildBlockIndex(this.doc)
-    this.winState = newState
-    this.recomputeBookkeepingFromWinDoc()
-    // 空窗态写回后立即重切，让兜底空段被真实块取代（master 端已有对应内容）
-    if (newState.doc.childCount < 3) {
-      this.openWindow(this.i0, Math.min(this.blockCount, this.i0 + Math.max(1, this.windowSize)))
-    }
+    this.clearHeightsFrom(this.i0)
+    this.openWindow(this.i0, this.i0 + this.windowSize)
   }
 
   /** 窗口 doc 没动（或已定型）时，从窗口实块数反推 i1、从 master 首块 offset 反推 delta */
@@ -377,15 +399,20 @@ export class VirtualEditor {
     this.masterState = this.masterState.apply(tr)
     this.doc = this.masterState.doc
     this.blocks = buildBlockIndex(this.doc)
+    if (tr.docChanged) this.heights.clear()
     this.syncWindowFromMaster(tr, oldBlocks)
     this.emit()
   }
 
   syncWindowFromMaster(tr, oldBlocks) {
     const oldWin = blockRangePos(oldBlocks, this.i0, this.i1)
-    if (!oldWin) {
+    if (!oldWin || this.i0 >= this.blockCount || this.i1 > this.blockCount ||
+        (tr.steps[0] instanceof ReplaceStep && tr.steps[0].from === 0 &&
+          tr.steps[0].to === tr.before.content.size)) {
       // master 被清空等极端情况：重切到文档头
-      this.openWindow(0, Math.min(this.windowSize, this.blocks.length))
+      const cursor = posToBlock(this.blocks, this.masterState.selection.from)
+      const start = Math.max(0, cursor - this.overscan)
+      this.openWindow(start, start + this.windowSize)
       return
     }
     let allMin = Infinity
@@ -462,7 +489,7 @@ export class VirtualEditor {
   shiftMasterStepToWin(st) {
     const rr = this.winRealRange()
     const ps = stepPositions(st)
-    if (!ps.every((p) => p >= rr.realStart && p <= rr.realEnd)) return null
+    if (!ps.every((p) => p - this.delta >= rr.realStart && p - this.delta <= rr.realEnd)) return null
     return translateStep(st, -this.delta)
   }
 
@@ -483,6 +510,10 @@ export class VirtualEditor {
   }
 
   // ———— 历史 ————
+
+  closeHistoryGroup() {
+    this.masterState = this.masterState.apply(closeHistory(this.masterState.tr))
+  }
 
   /** 窗口事务平移后照常进 master 历史；undo/redo 在 master 执行、变化同步回窗口 */
   undo() {
