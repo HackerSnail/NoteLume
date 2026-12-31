@@ -70,7 +70,16 @@ function signer(env, cwd, operation, ...args) {
 export function verifySignature(env, hap) {
   const dir = mkdtempSync(join(tmpdir(), 'notelume-verify-'))
   try {
-    signer(env, dir, 'verify-app', '-inFile', hap, '-outCertChain', 'chain.cer', '-outProfile', 'profile.p7b')
+    const args = ['-inFile', hap, '-outCertChain', 'chain.cer', '-outProfile', 'profile.p7b']
+    try {
+      signer(env, dir, 'verify-app', ...args, '-outProof', 'proof.bin')
+    } catch (error) {
+      // API 26's signer requires outProof, while older DevEco SDKs reject the
+      // newer option. Retry only for that compatibility error, preserving all
+      // real HAP validation failures.
+      if (!/param is not trusted|outproof/i.test(error.message)) throw error
+      signer(env, dir, 'verify-app', ...args)
+    }
     const cert = certificates(join(dir, 'chain.cer')).find(cert => !cert.ca)
     if (!cert || Date.parse(cert.validFrom) > Date.now() || Date.parse(cert.validTo) < Date.now()) {
       throw new Error('应用签名证书无效或已过期。')
