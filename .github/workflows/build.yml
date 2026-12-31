@@ -364,6 +364,22 @@ jobs:
           export TARGET_TRIPLE=${{ matrix.triple }}
           source /opt/tauri-harmony/env.sh
           sign_dir="$RUNNER_TEMP/notelume-ohos-sign"
+          for name in OHOS_RELEASE_STORE_PASSWORD OHOS_RELEASE_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::缺少 GitHub Secret: $name"
+              exit 1
+            fi
+            case "${!name}" in
+              00000019*)
+                echo "::error::$name 不能填 DevEco build-profile.json5 里的 00000019... 加密值，请填 keystore/key 的明文密码"
+                exit 1
+                ;;
+            esac
+          done
+          if [ -z "${OHOS_RELEASE_KEY_ALIAS:-}" ]; then
+            echo "::error::缺少 GitHub Secret: OHOS_RELEASE_KEY_ALIAS"
+            exit 1
+          fi
           /usr/local/bin/node --input-type=module <<'NODE'
           import { signHarmonyRelease } from './src-tauri-ohos/tools/signature.mjs'
           import { verifyHap } from './src-tauri-ohos/tools/verify.mjs'
