@@ -18,6 +18,14 @@ const [action = 'doctor', ...args] = process.argv.slice(2)
 const kaihong = args.includes('--kaihong')
 const previewSizes = args.includes('--preview-sizes')
 const ci = args.includes('--ci')
+const archFlag = args.indexOf('--arch')
+const requestedArch = archFlag >= 0 ? args[archFlag + 1] : null
+const normalizedArch = requestedArch === 'arm64' || requestedArch === 'arm64-v8a' || requestedArch === 'aarch64'
+  ? 'aarch64' : requestedArch === 'x86_64' ? 'x86_64' : requestedArch == null ? null : (() => {
+    throw new Error('--arch 只支持 arm64 或 x86_64。')
+  })()
+if (normalizedArch && ci && normalizedArch !== 'aarch64') throw new Error('--ci 只支持 arm64。')
+if (normalizedArch && kaihong && normalizedArch !== 'x86_64') throw new Error('--kaihong 只支持 x86_64。')
 const template = join(root, 'tools/build-profile.template.json')
 const mainProject = join(root, 'gen/ohos')
 const project = ci ? join(root, 'gen/ci') : kaihong ? join(root, previewSizes ? 'gen/kaihong-preview' : 'gen/kaihong') : mainProject
@@ -50,7 +58,8 @@ const ohpm = cliRoot
   : join(ide, 'tools/ohpm/bin/pm-cli.js')
 const hdc = join(ohos, 'toolchains', exe('hdc'))
 const javaHome = cliRoot ? (env.JAVA_HOME || '/usr/lib/jvm/default-java') : join(ide, 'jbr')
-const targets = (ci ? ['aarch64'] : kaihong ? ['x86_64'] : ['aarch64', 'x86_64']).map(arch => arch + '-unknown-linux-ohos')
+const selectedArches = ci ? ['aarch64'] : normalizedArch ? [normalizedArch] : kaihong ? ['x86_64'] : ['aarch64', 'x86_64']
+const targets = selectedArches.map(arch => arch + '-unknown-linux-ohos')
 const path = env.PATH || env.Path || ''
 for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key]
 Object.assign(env, {
@@ -204,9 +213,10 @@ function build() {
   // single-target build must never be mistaken for an up-to-date universal HAP.
   const release = args.includes('--release')
   const libs = join(project, 'entry/libs')
-  // CI 冒烟只编 arm64（镜像的 env.sh 一次只设单个 TARGET_TRIPLE 的 CC/链接器）；本机仍出双 ABI。
-  const abis = kaihong ? ['x86_64'] : ci ? ['arm64-v8a'] : ['arm64-v8a', 'x86_64']
-  const arches = kaihong ? ['x86_64'] : ci ? ['arm64'] : ['arm64', 'x86_64']
+  // 每次构建只编当前选择的 ABI。CI 容器的 env.sh 一次只设置一个 TARGET_TRIPLE，
+  // 本机未指定 --arch 时仍保持双 ABI 构建。
+  const abis = selectedArches.map(arch => arch === 'aarch64' ? 'arm64-v8a' : 'x86_64')
+  const arches = selectedArches.map(arch => arch === 'aarch64' ? 'arm64' : 'x86_64')
   for (const abi of abis) rmSync(join(libs, abi, 'libnotelume_ohos.so'), { force: true })
   exec('ohrs', ['build', ...arches.flatMap(arch => ['--arch', arch]), '--dist', libs,
     ...(release ? ['--release'] : []), '--', '--locked'], root, false, nativeEnvironment())
@@ -284,7 +294,7 @@ try {
       spawn(ideExe, [project], { env, stdio: 'ignore', detached: true }).unref()
       break
     }
-    default: throw new Error('npm run harmony -- doctor|setup|build|verify|verify-release|test|devices|device-info|connect|sign|run|open [--offline] [--kaihong] [--ci]')
+    default: throw new Error('npm run harmony -- doctor|setup|build|verify|verify-release|test|devices|device-info|connect|sign|run|open [--offline] [--kaihong] [--ci] [--arch arm64|x86_64]')
   }
 } catch (error) {
   // execFileSync reports stderr as a Buffer unless an encoding is set.

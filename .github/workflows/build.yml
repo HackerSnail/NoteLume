@@ -218,15 +218,35 @@ jobs:
       - name: cargo test
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-  # ── 鸿蒙 Linux 交叉编译检查，API 20、arm64 单架构 ──
-  # gen/ci 使用独立包名和调试配置。始终校验未签名 HAP，配置示例密钥库后另验调试签名。
-  # API 26 主工程保留在 gen/ohos，发布签名和设备验收单独进行。
+  # ── 鸿蒙 / 深开鸿 HAP 构建 ──
+  # 每个矩阵项只编一个 Rust 目标，避免容器里的 TARGET_TRIPLE 与另一套链接器混用。
+  # CI 不携带本机 release 私钥，因此产物是未签名 HAP，下载后可在 DevEco Studio
+  # 或深开鸿签名工具中绑定对应证书再安装。
   harmony:
-    name: Harmony (ohos cross-compile smoke)
+    name: ${{ matrix.name }}
     if: >
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'pull_request' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Harmony HAP (arm64)
+            triple: aarch64-unknown-linux-ohos
+            flags: --arch arm64 --release
+            project: gen/ohos
+            artifact: NoteLume-Harmony-arm64
+          - name: Harmony HAP (x86_64)
+            triple: x86_64-unknown-linux-ohos
+            flags: --arch x86_64 --release
+            project: gen/ohos
+            artifact: NoteLume-Harmony-x86_64
+          - name: Kaihong HAP (x86_64)
+            triple: x86_64-unknown-linux-ohos
+            flags: --kaihong --arch x86_64
+            project: gen/kaihong
+            artifact: NoteLume-Kaihong-x86_64
     runs-on: ubuntu-latest
     container:
       # 每日重建，latest 会漂移；正式接法应固定成 workflow 汇报里的 @sha256:… digest。
@@ -249,25 +269,21 @@ jobs:
       - name: Test Harmony frontend and isolated build targets
         run: npm run test:harmony
 
-      # TARGET_TRIPLE 驱动 env.sh 设 aarch64 OHOS 的 CC/链接器（冒烟只编 arm64 单 ABI）。
+      # TARGET_TRIPLE 驱动 env.sh 设置当前 OHOS ABI 的 CC/链接器。
       # 前端工具用镜像的 host Node 24（/usr/local/bin/node）；Hvigor/OHPM 由 deveco.mjs 内部切到
       # command-line-tools 自带的 node。
-      - name: Build & debug-sign HAP (API 20 smoke)
-        env:
-          # OpenHarmony 示例密钥库密码：配了才做调试签名（多出 entry-default-signed.hap）；
-          # 没配就只出未签名包并在日志警告，不阻塞冒烟。产物只用于验证签名链，不是发布签名。
-          OHOS_SDK_TEST_PASSWORD: ${{ secrets.OHOS_SDK_TEST_PASSWORD }}
+      - name: Build HAP
         run: |
           set -euo pipefail
-          export TARGET_TRIPLE=aarch64-unknown-linux-ohos
+          export TARGET_TRIPLE=${{ matrix.triple }}
           source /opt/tauri-harmony/env.sh
-          /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs build --ci
+          /usr/local/bin/node src-tauri-ohos/tools/deveco.mjs build ${{ matrix.flags }}
 
-      - name: Upload HAP (unsigned, plus signed when debug-signing enabled)
+      - name: Upload HAP
         uses: actions/upload-artifact@v4
         with:
-          name: NoteLume-Harmony-hap
-          path: src-tauri-ohos/gen/ci/entry/build/default/outputs/default/*.hap
+          name: ${{ matrix.artifact }}
+          path: src-tauri-ohos/${{ matrix.project }}/entry/build/default/outputs/default/*.hap
           if-no-files-found: error
 
   # ── 打包（Linux）：AppImage + deb + rpm，在 ubuntu:22.04 容器内构建 ──
