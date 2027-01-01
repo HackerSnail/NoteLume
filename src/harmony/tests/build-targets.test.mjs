@@ -14,6 +14,25 @@ import { verifyHap, checkEmbedded } from '../../../src-tauri-ohos/tools/verify.m
 const tools = fileURLToPath(new URL('../../../src-tauri-ohos/tools/', import.meta.url))
 const template = join(tools, 'build-profile.template.json')
 const read = file => JSON.parse(readFileSync(file, 'utf8'))
+
+test('desktop, editor and HarmonyOS use the same application version', () => {
+  const repo = join(tools, '../..')
+  const version = read(join(repo, 'package.json')).version
+  const ohos = join(repo, 'src-tauri-ohos/gen/ohos')
+  for (const file of ['src/package.json', 'src-tauri/tauri.conf.json', 'src-tauri-ohos/tauri.conf.json']) {
+    assert.equal(read(join(repo, file)).version, version, file)
+  }
+  assert.equal(read(join(ohos, 'AppScope/app.json5')).app.versionName, version)
+  for (const dir of ['.', 'entry', 'entry/src/main/cpp/types/libnotelume_ohos']) {
+    assert.equal(read(join(ohos, dir, 'oh-package.json5')).version, version, dir)
+  }
+  for (const dir of ['src-tauri', 'src-tauri-ohos']) {
+    const manifest = readFileSync(join(repo, dir, 'Cargo.toml'), 'utf8')
+    const pkg = manifest.split('[package]')[1]?.split(/\r?\n\[/)[0]
+    assert.equal(pkg?.match(/^version\s*=\s*"([^"]+)"/m)?.[1], version, dir + '/Cargo.toml')
+  }
+})
+
 function fixture(t) {
   const root = realpathSync(tmpdir())
   const dir = mkdtempSync(join(root, 'notelume-test-targets-'))

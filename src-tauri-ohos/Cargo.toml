@@ -1,6 +1,6 @@
 [package]
 name = "notelume-harmony"
-version = "0.3.4"
+version = "0.4.0"
 description = "NoteLume for HarmonyOS phones and PCs"
 authors = ["NoteLume"]
 license = "Apache-2.0"
